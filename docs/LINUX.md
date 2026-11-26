@@ -118,6 +118,242 @@ ssh -N -L 7800:127.0.0.1:7800 user@被控端公网地址
 
 两边都加 `--signal 118.24.79.47:7801 --room <N> --p2p auto`，实测得到 `relay_udp`、udp_rtt 78–93 ms。
 
+## 控制面板（lrc-panel-linux）
+
+Linux 上也有一块和 Windows `lrc-panel` 对应的图形控制面板：普通用户不用记命令行，
+双击就能启动/暂停本机被控端、开关远程接入、打开远程画面。界面用 x11rb 直接画
+（不依赖 GTK/Qt），中文字体内嵌（不依赖系统已装字体）；监督逻辑复用跨平台的
+`lrc-supervisor`，按钮和状态文案与 Windows 面板同一套口径。
+
+| 项 | 值 |
+|---|---|
+| 源码 | `crates/lrc-panel-linux/`（只有 Linux 编 GUI；其它平台编成提示空壳） |
+| 产物 | `target/release/lrc-panel-linux` |
+| 配置 | `~/.config/lrc/config.txt`（`$XDG_CONFIG_HOME/lrc/config.txt`） |
+| 依赖 | 能连上 X11 即可；**不需要**单独起 supervisor/系统服务（面板进程内自带） |
+| 同目录配套 | `lrc-host-linux`（直接拉起模式用）、`lrc-client-linux`（远程视口用） |
+
+### 构建与安装
+
+在 yanfa2 上直接构建：
+
+```bash
+cd ~/mxx/lrc        # 源码目录；从 Windows 侧同步构建的是 ~/lrc-build
+cargo build --release -p lrc-linux --bin lrc-host-linux --bin lrc-client-linux \
+                      -p lrc-panel-linux --bin lrc-panel-linux
+mkdir -p ~/lrc/bin
+cp target/release/lrc-panel-linux target/release/lrc-host-linux \
+   target/release/lrc-client-linux ~/lrc/bin/
+```
+
+从 Windows 一键构建 + 安装（不用手工 scp）：
+
+```powershell
+# 构建三个二进制、装到 ~/lrc/bin/、写桌面入口，并保留原有 systemd 用户服务安装
+powershell -NoProfile -File scripts\remote\install-linux-clients.ps1 -Monitor DP-1
+# 只重装（复用上次构建产物）
+powershell -NoProfile -File scripts\remote\install-linux-clients.ps1 -SkipBuild
+```
+
+桌面入口：`~/.local/share/applications/lrc-panel.desktop`（`Exec` 是
+`~/lrc/bin/lrc-panel-linux` 的绝对路径、`Categories=Utility;`，装完应用菜单里可搜到）。
+
+### 启动
+
+- 桌面应用菜单里搜 **远程控制服务** 双击；或
+- 命令行（SSH 进来跑必须显式带 DISPLAY/XAUTHORITY）：
+
+```bash
+DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority ~/lrc/bin/lrc-panel-linux
+```
+
+第一次启动会自动生成带注释的配置模板（`~/.config/lrc/config.txt`，权限 0600）。
+
+排障/脚本用命令行开关：
+
+| 开关 | 作用 |
+|---|---|
+| `--hidden` | 启动时不显示窗口（开机自启用；之后双击图标唤回窗口） |
+| `--config` | 用 `xdg-open` 打开配置目录 |
+| `--reset-config` | 删除配置，下次启动重建默认模板 |
+| `--demo` | 演示模式：不连监督器，用假状态渲染界面（截图/验收用） |
+| `--dump-layout` | 打印每个控件的名字、坐标、尺寸后退出（验收脚本算点击坐标用） |
+
+### 界面说明
+
+窗口固定尺寸 660×600 逻辑像素（WM 标题「远程控制服务」，WM_CLASS `lrc-panel`/`LrcPanel`），
+DPI 跟随 `Xft.dpi`（96 时 1:1）。状态区先给结论再给细节：
+
+| 状态行 | 含义 |
+|---|---|
+| 服务运行中 | 被控端在跑，暂时没人连 |
+| 正在被远程控制 | 有客户端正连着——单流 host 的正常状态，不是故障 |
+| 服务已暂停 | 主开关关掉，被控端和隧道都停了 |
+| 已运行 | 监督器起来后经过的时长 |
+| 画面服务 | 正常 / 使用中 / 正在恢复 / 已暂停 |
+| 远程连接 | 未连接 / 已连接（`ssh_host:remote_port`）/ 正在连接… / 已暂停 |
+| 自动修复 | 被控端异常退出后被自动拉起的次数（为 0 时不显示） |
+| 提示 | 需要用户处理时才出现（例如“程序已更新，请点重启服务”） |
+| 详细信息 | 只在出错时出现：被控端/隧道最近一次失败原因 |
+
+按钮：
+
+| 控件 | 点击后 |
+|---|---|
+| 暂停服务 / 启动服务 | 主开关：暂停 = 停掉被控端并禁止自动重启；再点恢复 |
+| 重启服务 | 重启被控端（换了新二进制后点它生效） |
+| 允许远程接入 / 停止远程接入 | 开关反向 SSH 隧道（`ssh_host` 非空才可用）。和下面的“远程控制其他电脑”是两回事 |
+| 设置 | `xdg-open` 打开配置文件；改完重启面板生效 |
+| 地址输入框 + 打开远程画面 / 关闭远程画面 | 连到别的电脑：填 `host:port`，拉起同目录的 `lrc-client-linux` |
+| 开机自动启动 | 写/删 `~/.config/autostart/lrc-panel-linux.desktop` |
+| 退出 | 退出面板。systemd 模式下服务继续跑；直接拉起模式下同时停掉被控端和隧道 |
+
+### 两种被控端托管模式
+
+配置项 `systemd_unit` 决定面板怎么管被控端：
+
+| 模式 | 何时生效 | 面板实际执行 | 适合 |
+|---|---|---|---|
+| systemd 用户服务 | `systemd_unit=lrc-host-linux`（默认）且该服务存在 | `systemctl --user start/stop/restart lrc-host-linux`，状态也读它 | 已用安装脚本装过服务（现有部署，推荐） |
+| 直接拉起 | `systemd_unit=` 留空，或填的服务不存在 | 面板自己 spawn 同目录的 `lrc-host-linux`，参数取自本配置文件 | 没装服务，只想双击面板就用 |
+
+两种模式下面板上的按钮和状态一样，只是背后命令不同。**切换后要重启面板**：
+
+- 服务 → 直接拉起：`systemd_unit=` 留空，并先执行
+  `systemctl --user disable --now lrc-host-linux`（否则 systemd 服务和面板拉起的 host
+  会抢 `listen_port`）；
+- 直接拉起 → 服务：保留 `systemd_unit=lrc-host-linux`，用安装脚本装好服务后重启面板。
+
+注意：**systemd 模式下 host 的采集/端口/密码参数以 unit 文件为准**（配置里这些键不生效，
+只有“远程视口用的密码”仍读配置）。要改采集参数就改 unit（或重跑安装脚本带 `-Monitor`），
+要改端口/密码就同步改两边。
+
+退出语义：**systemd 模式下点「退出」只退出面板，systemd 服务继续跑**；直接拉起模式退出时才会
+一并停掉自己拉起的 host。详见下文「单实例、关窗后台与退出」。
+
+直接拉起模式下，面板传给 host 的参数和安装脚本/systemd unit 一致：
+
+```text
+--listen 127.0.0.1:<listen_port> --password <password> --display <display>
+[--monitor <monitor> | --region <region>] --video <video>
+--video-bitrate <video_bitrate> --video-max-fps <video_max_fps> --stats
+```
+
+### 配置文件
+
+位置 `$XDG_CONFIG_HOME/lrc/config.txt`（未设时 `~/.config/lrc/config.txt`），第一次启动
+自动生成（权限 0600，里面有密码）。改完需要重启面板；`lrc-panel-linux --config` 可直接
+打开目录，`--reset-config` 恢复默认模板。
+
+| 键 | Linux 默认 | 含义 |
+|---|---|---|
+| `password` | `1234` | 共享密码，对方连接时输入；**建议改掉** |
+| `listen_port` | `7800` | 被控端 TCP 监听端口（只绑 127.0.0.1） |
+| `display` | `:1` | X11 display 名（字符串，不是 Windows 版的 0/1 序号） |
+| `monitor` | 空 | RandR 输出名（如 `DP-1`）；留空 = 整张 X root |
+| `region` | 空 | 采集区域 `WxH+X+Y`；与 `monitor` 二选一（都填时以 `monitor` 为准），都空 = 整张 root |
+| `video` | `auto` | 视频通道：`off` 只用块模式 / `auto` 有 NVENC 就用 / `h264` 指定 H.264 |
+| `video_bitrate` | `4000000` | 视频目标码率（bit/s） |
+| `video_max_fps` | `30` | 视频模式帧率上限 |
+| `ssh_host` | 空 | 反向隧道的 SSH 主机名；留空 = 不开远程接入 |
+| `ssh_config` | 空 | `ssh -F` 的配置文件；留空自动找 `~/.ssh/lrc-ssh-config`、`~/.ssh/config` |
+| `remote_port` | `17800` | 隧道在远端监听的端口 |
+| `systemd_unit` | `lrc-host-linux` | 非空且服务存在 → systemd 托管；否则面板直接拉起 host |
+| `ipc_port` | `17899` | 面板和监督器之间的本地 IPC 端口，一般不用改 |
+
+### 单实例、关窗后台与退出
+
+- **单实例**：socket 在 `$XDG_RUNTIME_DIR/lrc-panel-<用户名>.sock`。重复启动只把已有窗口
+  叫到前台，然后以退出码 0 结束，不会起第二套监督器。
+- **关窗 = 缩后台**：点窗口的关闭按钮，窗口隐藏但面板进程和被控端继续跑（对应 Windows 版
+  “缩到托盘”）。Linux/GNOME 没有传统托盘，**唤回方式 = 从应用菜单/命令行再启动一次**，
+  单实例逻辑会把窗口弹回来。
+- **退出**：点「退出」按钮退出面板。
+  - **systemd 模式**：只退面板，**systemd 服务继续跑**（由 systemd 守护）；要停服务请点「暂停服务」
+    或执行 `systemctl --user stop lrc-host-linux`；
+  - **直接拉起模式**：退出时一并停掉面板自己拉起的 host（会等监督器清理完再退进程，不留孤儿）。
+- **`kill -9` 属于异常终止**：systemd 模式服务不受影响；直接拉起模式可能残留 host（不走退出清理），
+  用「暂停服务」或 `pkill -f lrc-host-linux` 清理。
+
+### 远程视口（从 yanfa2 看 Windows）
+
+面板只负责拉起/关掉一个独立的 `lrc-client-linux` 窗口（视口），两者互不影响。
+以现在的 Windows 反向隧道用法为例：
+
+1. Windows 侧把被控端端口映射到 yanfa2（见上文「从 yanfa2 控 Windows」）：
+   `ssh -F ... -N -R 17800:127.0.0.1:7805 yanfa2@127.0.0.1`；
+2. 面板「远程控制其他电脑」填 `127.0.0.1:17800`，点「打开远程画面」；
+3. 视口窗口出现，按钮变成「关闭远程画面」；再点一次（或直接关视口窗口）即关闭。
+
+密码不用手输：面板从配置的 `password` 读，通过环境变量 `LRC_PASSWORD` 传给客户端
+（命令行/`ps` 里看不到密码）。同机或内网直连时直接填 `<对方 IP>:<对方 listen_port>`。
+`lrc-client-linux` 必须和面板在**同一目录**（安装脚本会一起装到 `~/lrc/bin/`）。
+
+### 和 x11vnc / 远程桌面的关系
+
+- 面板管的是 lrc 自己的被控端（块差分 + 可选视频通道 + XTEST 注入）；`lrc-x11vnc` 是
+  另一条并行通道，两者互不影响；
+- x11vnc 适合“主控端没装 lrc 客户端 / 想用任意 VNC 客户端”的场合，带宽和输入体验不如
+  lrc 自己优化过的链路；
+- 安装脚本仍可选装 `lrc-x11vnc` 服务；面板**不负责**启动它，需要时用
+  `systemctl --user status lrc-x11vnc` 查看。
+
+### 排障
+
+| 现象 | 原因 / 处理 |
+|---|---|
+| 命令行起面板报 `cannot open display` 或窗口不出现 | 没有 `DISPLAY`/`XAUTHORITY`。当前桌面是 `DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority`，SSH 进来跑必须显式带上 |
+| 双击菜单图标没反应 | 先命令行跑一次看 stderr；确认 `~/.local/share/applications/lrc-panel.desktop` 的 `Exec` 指向存在的二进制 |
+| 状态区“无法连接后台服务” | 监督器线程没起来或 `ipc_port` 被占；改 `ipc_port` 后重启面板，并确认没有另一个面板实例 |
+| 状态区“服务正在恢复…”且详细信息有报错 | 按详细信息里的原因查：host 路径不对、`listen_port` 被占、systemd unit 不存在等 |
+| 改了配置不生效 | 配置只在面板启动时读一次，重启面板 |
+| 点「暂停服务」后服务又自己起来 | 还装着 systemd 服务（`systemctl --user status lrc-host-linux`），或另有一个面板实例；按“两种托管模式”处理 |
+| 只看到一台屏 / 画面被拉成 3840×1080 | 默认推整张 X root（yanfa2 双屏合成）；改 `monitor=DP-1` 或 `region=1920x1080+0+0` 后重启面板 |
+| 状态区中文变方框 | 正常不会（字体已内嵌）；出现请报告并附 `fc-list :lang=zh`、`echo $LANG` |
+| 脚本找不到窗口 | 标题是「远程控制服务」，`xdotool search --name 远程控制服务`；用 `--onlyvisible` 可过滤关窗缩后台后的隐藏窗口 |
+
+systemd 模式下的 host 日志：`journalctl --user -u lrc-host-linux`；直接拉起模式想看日志，
+可先退出面板，再用同样的参数手动跑一次 `lrc-host-linux`。
+
+### 已知限制
+
+- **只支持 X11**。Wayland 会话下采集/注入要换 PipeWire + portal，本期不做；
+- **没有系统托盘**（GNOME 已移除传统托盘）：关窗后只能“再次启动”唤回窗口；
+- 主控/被控都只支持单屏或整张 root，**运行中不能切显示器**（改 `monitor`/`region` 后重启）；
+- 界面固定尺寸、跟随 `Xft.dpi` 缩放，不跟系统主题（浅色/深色）；
+- 远程视口依赖同目录的 `lrc-client-linux`，只拷走面板会打不开画面。
+
+### 实测（yanfa2，X11 `:1`）
+
+验收脚本：`scripts/remote/verify-panel-linux.sh`（辅助 `panel_assert.py` 做像素断言、
+`wm_delete.py` 模拟点关闭按钮；隔离 HOME/XDG 与临时端口 17880/17898，每步打印 PASS/FAIL，
+可重复运行；截图输出到 `/tmp/lrc-panel-verify/`，不进仓库）。
+
+测试环境：Ubuntu 24.04.4 LTS、Xorg `:1`（3840×1080 双屏）、`Xft.dpi=96`、release 构建
+（脚本 `--build` 现场构建）。**2026-11-27 实测**：最终脚本连续跑 3 次（2 次干净 shell
+`env -i` + 1 次普通 shell）均为 **66 PASS / 0 FAIL / 0 SKIP**（单次约 92–93 s）。
+
+systemd 冒烟那一项只把 `HOME`/`XDG_CONFIG_HOME` 指到临时目录，`XDG_RUNTIME_DIR` 用
+真实会话值——否则面板内监督器执行 `systemctl --user` 找不到 user bus，会误判 unit
+不可用并回落 Direct 模式（验收脚本已把"没有回落 Direct"也作为断言）。
+
+| 验证项 | 操作 | 结果 |
+|---|---|---|
+| 构建 | `cargo build --release -p lrc-linux -p lrc-panel-linux --bins` | PASS |
+| 启动/窗口 | `--dump-layout` 9 个控件齐全；窗口 660×600（与布局一致，DPI=1）、标题「远程控制服务」；截图非纯色/非黑屏 | PASS |
+| 服务启停 | 点主开关 → host 进程出现（pid 3411538）、17880 监听、`service_enabled=true`；再点 → host 退出、端口关闭、`service_enabled=false`；状态区两态像素差异 1.5% | PASS |
+| 重启服务 | 点「重启服务」→ host PID 变化（3411538 → 3411740），端口持续监听 | PASS |
+| 远程视口 | 填 `127.0.0.1:17880` 点「打开远程画面」→ `lrc-client-linux` 进程 + 「lrc viewer」窗口出现并截图；再点关闭 → 进程/窗口消失 | PASS |
+| 单实例 | 第二次启动 2 ms 内退出码 0；面板进程数仍 1、窗口仍可见 | PASS |
+| 关窗后台 | `WM_DELETE_WINDOW` 后窗口 IsUnMapped、面板/host 存活、17880 仍监听；再启动 → 窗口 IsViewable 唤回 | PASS |
+| 开机自启 | 勾选 → `$XDG_CONFIG_HOME/autostart/lrc-panel-linux.desktop` 出现且 Exec 指向面板；取消 → 删除 | PASS |
+| 退出清理（直接拉起模式） | 点「退出」→ 面板/host 退出、17880 关闭、单实例 socket 删除 | PASS |
+| systemd 模式只读冒烟 | 临时 `HOME`/配置 + `systemd_unit=lrc-host-linux`：`host.running=true`、`service_enabled=true`、未回落 Direct；host 进程数 1→1、现有服务 `MainPID=1794264` 不变、7800 仍监听 | PASS |
+| systemd 模式退出 | 点「退出」→ 面板退出后服务仍 active、`MainPID=1794264` 未变、7800 仍监听、host 进程数 1→1、`$XDG_RUNTIME_DIR/lrc-panel-<user>.sock` 已清理（只读，未 stop/restart 现有服务） | PASS |
+
+截图（`/tmp/lrc-panel-verify/`，不提交仓库）：`panel_start.png`、`paused.png`、`running.png`、
+`viewer.png`、`single_instance.png`、`wake.png`、`hidden_wake.png`、`systemd_mode.png`。
+
 ## 链路语义契约：EOF ≠ 读超时（P0，必须两端都重新编译）
 
 `lrc-transport` 的 `LinkReader::recv_timeout` 从这次修复起严格区分两种"没拿到消息"：
@@ -178,8 +414,9 @@ sudo ip rule add sport 7801 lookup main pref 8998
 ## 本期没做
 
 - **音频**（lrc-audio 是 WASAPI，Linux 要重写 PulseAudio/PipeWire）
-- 视频通道（NVENC）、自适应降级、多显示器切换（Linux 端只有块模式；
-  多屏要么整张 root 一起推，要么用 --monitor / --region 定死一台，运行中不能切）
+- 视频通道的**自适应降级**（Linux 端有 `--video off|auto|h264` 可手动指定，
+  但不做 Windows 版那种按画面内容自动切换）和**运行中切换显示器**
+  （`--monitor` / `--region` 只能启动时定死；不指定时推整张 X root）
 - **Wayland**（只支持 X11；Wayland 会话下采集要换 PipeWire+portal）
 
 ## 构建/测试
@@ -188,6 +425,7 @@ sudo ip rule add sport 7801 lookup main pref 8998
 # 同步源码到 yanfa2 并构建
 powershell -NoProfile -File scripts\remote\linux-build.ps1
 powershell -NoProfile -File scripts\remote\linux-build.ps1 -CargoArgs "test -p lrc-linux"
-# 一键安装（构建 + 装 bin + systemd 用户服务）；只要一台屏时加 -Monitor
+# 一键安装（构建 + 装 bin + 桌面入口 + systemd 用户服务）；只要一台屏时加 -Monitor
+# 面板 lrc-panel-linux 也一并装上，默认接管这个 systemd 服务
 powershell -NoProfile -File scripts\remote\install-linux-clients.ps1 -Monitor DP-1
 ```
