@@ -179,7 +179,7 @@ fn supervise(
                     None => Err(String::from("未配置 --signal")),
                 },
                 P2pPath::Tcp => match params.tcp_addr.as_deref() {
-                    Some(addr) => match Conn::connect(addr) {
+                    Some(addr) => match Conn::connect_timeout(addr, CONNECT_TIMEOUT) {
                         Ok(conn) => match link::from_tcp(conn) {
                             Ok(link) => Ok(link),
                             Err(e) => Err(format!("TCP split 失败：{e}")),
@@ -315,6 +315,8 @@ fn disconnect_reason(err: &io::Error) -> String {
 
 /// 握手单条消息的等待上限（UDP 下对端可能刚打完洞，给宽一点）。
 const HANDSHAKE_MSG_TIMEOUT: Duration = Duration::from_secs(10);
+/// 建 TCP 连接的超时（默认系统超时要两分钟，期间窗口没有任何反馈）。
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 在统一链路上发一条握手消息。
 fn send_link(writer: &mut LinkWriter, payload: &[u8]) -> Result<(), HandshakeError> {
@@ -325,8 +327,8 @@ fn send_link(writer: &mut LinkWriter, payload: &[u8]) -> Result<(), HandshakeErr
 
 /// 在统一链路上读一条握手消息；超时返回 `Ok(None)`。
 ///
-/// TCP 用阻塞读（语义和旧版一致）；UDP 用 200ms 轮询凑出总超时——
-/// 这样"对端还没准备好"不会把整个握手卡死，也避免在 TCP 上留下读超时残影。
+/// 两条路径都按 200ms 粒度轮询凑出总超时：对端 accept 之后不说话时，
+/// 阻塞读会让客户端永久挂住（既不报错也不重连）。
 fn recv_link_msg<'a>(
     reader: &mut LinkReader,
     buf: &'a mut Vec<u8>,
@@ -346,10 +348,19 @@ fn recv_link_msg<'a>(
             }
         }
     } else {
-        match reader.recv(buf) {
-            Ok(Some(_)) => Ok(Some(())),
-            Ok(None) => Ok(None),
-            Err(e) => Err(e),
+        // TCP 也要尊重 timeout：直接阻塞 recv 会让客户端在对端 accept 后不说话时
+        // 永久挂住（既不报错也不重连）。
+        let deadline = Instant::now() + timeout;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                break Ok(None);
+            }
+            match reader.recv_timeout(buf, (deadline - now).min(Duration::from_millis(200))) {
+                Ok(Some(_)) => break Ok(Some(())),
+                Ok(None) => continue,
+                Err(e) => break Err(e),
+            }
         }
     };
     match read {
