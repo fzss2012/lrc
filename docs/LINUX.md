@@ -80,6 +80,40 @@ ssh -F ... -N -R 17800:127.0.0.1:7805 yanfa2@127.0.0.1   # 在 Windows 侧执行
 DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority ~/lrc/bin/lrc-client-linux --password 1234 --connect 127.0.0.1:17800 --stats
 ```
 
+### 从 Linux 控 Windows（控制端 = Linux，本次重点打磨的路径）
+
+被控端跑 Windows 版 `lrc-host.exe`，控制端跑 `lrc-client-linux`：
+
+```bash
+# 在 Linux 上（X11 会话；被控端在同一内网）
+DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority \
+  ~/lrc/bin/lrc-client-linux --password 1234 --connect 192.168.1.20:7800 --stats
+
+# 跨公网 / 只开了一个 SSH 端口时，先建隧道再连本地端口
+ssh -N -L 7800:127.0.0.1:7800 user@被控端公网地址
+~/lrc/bin/lrc-client-linux --password 1234 --connect 127.0.0.1:7800 --stats
+```
+
+这条链路上客户端做了三件和 Windows 版对齐的事（否则会"连上了但很难用"）：
+
+| 行为 | 为什么必须有 |
+|---|---|
+| 每 40 ms 回 `VideoAck`（`--stats` 里的 `acks=`） | host 靠它算"未确认字节"做背压；没有 ack 时流控整体关闭，拥塞退化成阻塞写（最长 15s），表现是画面卡住、鼠标也点不动 |
+| 1 s 一个 `Ping` + 3 次无响应判失联（`stalled=true`） | 对端休眠/半开连接时能自动重连，而不是画面永久冻住 |
+| 握手/连接都有超时（10 s / 5 s） | 对端卡住时快速报错重连，而不是永久挂住 |
+
+`--stats` 行里新增两个字段：`acks=`（已发 ack 条数）、`stalled=`（是否判定失联）。
+渲染改成了**只重绘脏矩形**（8 ms 合帧节拍、窗口与远端同尺寸时走纯拷贝、空闲 8 ms 轮询），
+静态桌面下 CPU 占用和 X 传输量都显著下降。
+
+已知限制（Linux 控制端特有）：
+
+- **Alt+Tab / Super 组合被本地窗口管理器截获**，送不到被控端；请在远端用鼠标切换窗口。
+- **Ctrl+Alt+Del 发不出去**（`SendInput` 本身受限，Windows 的 SAS 不接受模拟）。
+- **中文输入靠远端的输入法**：客户端只发扫描码，本地输入法的候选词不会传过去。
+  远端切换到中文输入法后，用 Shift / Ctrl+Space 这类标准热键切换即可。
+- 窗口失焦（Alt+Tab 走开）时会自动补发所有按键抬起，远端不会卡住 Shift/Ctrl。
+
 ### 跨公网 P2P（走 VPS 信令/中继）
 
 两边都加 `--signal 118.24.79.47:7801 --room <N> --p2p auto`，实测得到 `relay_udp`、udp_rtt 78–93 ms。

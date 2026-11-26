@@ -406,13 +406,16 @@ cargo run --release -p lrc-bench -- --frames 120                      # 离线�
 6. **client 的密码只能走命令行**（无环境变量），会出现在 `tasklist`/进程命令行里；host 可用 `LRC_PASSWORD` 规避。
 7. **`--audio-dump` 是调试口**：追加写、不轮转，长时间开机会撑大磁盘。
 8. **音频在 client 是一次失败永久关闭**（`audio=err`），设备后来插上也不会自动恢复，要重启 client。
-9. **host 单连接**：一个 host 进程同时只服务一个观看者，第二个客户端会一直连不上，直到第一个断开。
+9. **host 单连接**：一个 host 进程同时只服务一个观看者；第一个断开后 host 会自动回到监听，接下一个（之前 TCP 的 FIN 被当成"读超时"，客户端断开会让 host 空转且不再 accept，已修）。
 10. **HDR/10bit 桌面直接报错**，不会自动转 SDR。
 11. **无损/有损是按块选的**：同一画面里文字块走无损、照片块走 JPEG，所以整屏无损不是目标；`--quality` 只影响走 JPEG 的块。
 12. **`lrc-bench` 的数字依赖输入帧**：`captures/frame0.bgra` 换掉（或用全 0 占位帧）数字就不可比；bench 表头会打印 `xxh3_64` 指纹和合成帧兜底提示。
 13. **`captures/*.bgra` 容易变成全 0 占位帧**（历史踩过两次）：bench 会自动识别并回退合成桌面；自己导出帧文件后建议看表头指纹确认非空。
 14. **`--fps` 是上限不是保证**：真实帧率受采集和流控影响，静止时不发帧。
 15. **验收脚本默认抓第 2 块屏**（`-HostDisplay 1`），单屏机器不传参就会失败。
+16. **Linux 控制端按 40 ms 回 `VideoAck`**（`--stats` 里的 `acks=`）：这是 host 侧流控/自适应的输入，缺了它 host 会退化成阻塞写（最长 15s），表现为画面卡住、鼠标也点不动。
+17. **`sent_bytes` 与 ack 的口径是"payload 字节"**（不含 4 字节长度前缀）。历史版本 host 多算了前缀，`inflight` 会随消息条数缓慢虚高，长会话最终误判拥塞而丢帧；现在两端一致。
+18. **TCP 断开现在会立刻结束会话**：传输层把 EOF 和"读超时"分开上报，host 的读线程不会再空转，断开后马上回到监听。
 
 ---
 
@@ -425,6 +428,8 @@ cargo run --release -p lrc-bench -- --frames 120                      # 离线�
 | `LRC_VIDEO_DEBUG` | 存在即给视频通道 ffmpeg 打调试日志 |
 | `LRC_VIDEO_NO_AUD` | 存在即给视频通道 ffmpeg 加 `-an` |
 | `LRC_BLANK_RETRY_MS` | 采集：首帧全零的重试预算（毫秒） |
+| `LRC_FULL_RENDER` | **Linux 控制端**：存在即放弃脏区渲染，每帧重绘整窗（脏区出问题时的逃生开关） |
+| `LRC_NO_SHM` | **Linux 被控端**：存在即强制走普通 GetImage（不用 MIT-SHM） |
 | `RUST_LOG` | 日志级别，默认 `info`；`debug` 能看到每帧/每条消息细节 |
 
 ---
