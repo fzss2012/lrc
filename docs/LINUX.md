@@ -118,6 +118,49 @@ ssh -N -L 7800:127.0.0.1:7800 user@被控端公网地址
 
 两边都加 `--signal 118.24.79.47:7801 --room <N> --p2p auto`，实测得到 `relay_udp`、udp_rtt 78–93 ms。
 
+## 链路语义契约：EOF ≠ 读超时（P0，必须两端都重新编译）
+
+`lrc-transport` 的 `LinkReader::recv_timeout` 从这次修复起严格区分两种"没拿到消息"：
+
+| 结果 | 含义 | 上层该怎么处理 |
+|---|---|---|
+| `Ok(None)` | **真超时**，对端还活着 | 继续轮询（同时检查 stop/quit/看门狗） |
+| `Err(UnexpectedEof)` | **对端关闭**（TCP 收到 FIN） | 立刻结束会话、置 peer_gone、回 accept |
+
+以前两者都是 `Ok(None)`，被控端的 `reader_loop` 把 FIN 当"暂时没数据" `continue`，
+而 `read` 在 EOF 上会立刻返回 —— 没有阻塞点的纯忙循环。后果：一个 CPU 核 100%、
+`stop` 永不置位、会话不结束、单会话的 host 再也不 `accept`。**Linux 平台同样存在**
+（不是 Windows 独有）。改动在共享 crate，所以**任何一端都要重新编译**才生效，
+包括已经装在 `~/lrc/bin/` 的 `lrc-host-linux`。
+
+### 所有调用点（截至本次修复）
+
+| 位置 | 处理 | 结论 |
+|---|---|---|
+| `lrc-host-linux.rs` 握手 `recv_msg_timeout` | `Ok(None)`→握手超时；`Err`→读失败 | 正确 |
+| `lrc-host-linux.rs` `reader_loop` | `Ok(None)`→continue；`Err`→break + peer_gone + stop | 正确 |
+| `lrc-client-linux.rs` 握手 | `Ok(None)`→继续轮询；`Err`→Transient 重连 | 正确 |
+| `lrc-client-linux.rs` 会话循环 | `Ok(None)`→查 quit/stalled；`Err`→Disconnected | 正确 |
+
+新增调用点时请照此表处理：把 `Ok(None)` 当"断开"或把 `Err` 当"没数据"，都会重现问题。
+
+### 回归验证（不需要 Windows 端）
+
+`scripts/remote/eof_probe.py` 用纯 Python 走完握手后 `shutdown(SHUT_WR)`（只关写方向、
+进程继续存活），然后采样 host CPU 并尝试第二个客户端：
+
+```bash
+PID=$(systemctl --user show -p MainPID --value lrc-host-linux)
+python3 scripts/remote/eof_probe.py --port 7800 --pid "$PID" --seconds 4
+```
+
+实测对照（yanfa2，X11 :1，`--monitor DP-1`）：
+
+| 构建 | 半断开后 CPU | 日志 | 第二个客户端 |
+|---|---|---|---|
+| 修复前（线上旧二进制） | **104.4%**（占满一核） | 停在推流统计，**无**"会话结束" | **握手超时** |
+| 修复后 | **0.0%** | 立刻"客户端连接结束（对端关闭了连接）"→"会话结束"→"等待 TCP 客户端连接" | **握手成功** |
+
 ## ⚠️ VPS 上的一个坑（已修）
 
 VPS 上跑着 `sing-box-client.service`（TUN + 策略路由 table 2022，默认所有流量走隧道去首尔）。
