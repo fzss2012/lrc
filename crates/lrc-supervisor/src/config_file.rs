@@ -1,7 +1,9 @@
 //! 配置持久化：手写 key=value 文件（和 IPC 同一套格式，零依赖）。
 //!
-//! 位置：%APPDATA%\lrc\config.txt。第一次运行自动生成一个带注释的默认文件，
-//! 用户改完重启面板即可生效。密码不写进命令行（不出现在进程列表里）。
+//! 位置：Windows 是 %APPDATA%\lrc\config.txt；Linux 是 XDG 配置目录
+//! （$XDG_CONFIG_HOME/lrc，未设则 ~/.config/lrc）。第一次运行自动生成一个带
+//! 注释的默认文件，用户改完重启面板即可生效。密码不写进命令行（不出现在进程
+//! 列表里），Linux 上默认配置文件权限收紧到 0600。
 
 use std::path::{Path, PathBuf};
 
@@ -11,6 +13,9 @@ use crate::config::{Config, TunnelConfig};
 pub const FILE_NAME: &str = "config.txt";
 
 /// 默认配置内容（面向普通用户的中文说明）。
+///
+/// Windows 模板保持产品化以来的内容一字不改：面板逻辑和用户预期都绑着它。
+#[cfg(windows)]
 pub const DEFAULT_TEMPLATE: &str = concat!(
     "# ============================================", "\n",
     "#  远程控制服务 - 设置", "\n",
@@ -43,6 +48,57 @@ pub const DEFAULT_TEMPLATE: &str = concat!(
     "ipc_port=17899", "\n",
 );
 
+/// 默认配置内容（Linux：X11 被控端 + 可选 systemd 用户服务托管）。
+#[cfg(not(windows))]
+pub const DEFAULT_TEMPLATE: &str = concat!(
+    "# ============================================", "\n",
+    "#  远程控制服务 - 设置（Linux 版）", "\n",
+    "#  改完请关掉面板再重新打开，设置才会生效", "\n",
+    "# ============================================", "\n",
+    "", "\n",
+    "# 连接密码：对方连你时要输入它", "\n",
+    "# 建议改成自己记得住的，不要一直用默认的 1234", "\n",
+    "password=1234", "\n",
+    "", "\n",
+    "# 本机监听端口，一般不用改", "\n",
+    "listen_port=7800", "\n",
+    "", "\n",
+    "# X11 显示（图形界面的编号），一般桌面是 :0，多屏/远程登录可能是 :1", "\n",
+    "display=:1", "\n",
+    "", "\n",
+    "# 只推一台显示器时填显示器名（用 xrandr 查看，例如 DP-1）", "\n",
+    "# 留空 = 推整张 X root（双屏会被合成一张宽画面）", "\n",
+    "monitor=", "\n",
+    "", "\n",
+    "# 也可以直接给一块区域，例如 1920x1080+0+0", "\n",
+    "# 和 monitor 二选一（都填时以 monitor 为准；都留空 = 整屏）", "\n",
+    "region=", "\n",
+    "", "\n",
+    "# 视频通道：off = 只用块模式；auto = 有可用编码器就用；h264 = 强制 H.264", "\n",
+    "video=auto", "\n",
+    "", "\n",
+    "# 视频码率（bit/s，4000000 = 4 Mbps）和最大帧率", "\n",
+    "video_bitrate=4000000", "\n",
+    "video_max_fps=30", "\n",
+    "", "\n",
+    "# 远程中转服务器的 SSH 主机名（反向隧道的目标，和 Windows 版一样）", "\n",
+    "# 不需要远程连接就留空（留空 = 不开反向隧道）", "\n",
+    "ssh_host=", "\n",
+    "", "\n",
+    "# SSH 配置文件路径，留空 = 自动找 ~/.ssh/lrc-ssh-config 或 ~/.ssh/config", "\n",
+    "ssh_config=", "\n",
+    "", "\n",
+    "# 远程服务器上使用的端口，一般不用改", "\n",
+    "remote_port=17800", "\n",
+    "", "\n",
+    "# host 交给 systemd 用户服务托管时填服务名（例如 lrc-host-linux）", "\n",
+    "# 填了就改为启停该 systemd 用户服务；留空 = 面板直接拉起 host", "\n",
+    "systemd_unit=lrc-host-linux", "\n",
+    "", "\n",
+    "# 面板内部通信用，不要修改", "\n",
+    "ipc_port=17899", "\n",
+);
+
 /// 自动找 ssh 配置文件：优先 lrc 专用配置，其次系统默认。
 ///
 /// 用户在自己电脑上跑 ssh 时，配置文件名五花八门（config / lrc-ssh-config …），
@@ -61,15 +117,28 @@ fn detect_ssh_config() -> Option<PathBuf> {
     None
 }
 
-/// 取配置目录：%APPDATA%\lrc，没有 APPDATA 就用当前目录。
+/// 取配置目录：
+/// - Linux：$XDG_CONFIG_HOME/lrc（未设则 $HOME/.config/lrc）；
+/// - Windows：%APPDATA%\lrc；
+/// - 都拿不到时退回当前目录（老行为）。
 pub fn config_dir() -> PathBuf {
     #[cfg(windows)]
     {
         if let Ok(appdata) = std::env::var("APPDATA") {
             return PathBuf::from(appdata).join("lrc");
         }
+        PathBuf::from(".")
     }
-    PathBuf::from(".")
+    #[cfg(not(windows))]
+    {
+        if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(dir).join("lrc");
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(home).join(".config").join("lrc");
+        }
+        PathBuf::from(".")
+    }
 }
 
 pub fn config_path() -> PathBuf {
@@ -94,7 +163,35 @@ pub fn create_default(path: &Path) -> Result<(), String> {
             .map_err(|e| format!("创建配置目录 {} 失败: {e}", parent.display()))?;
     }
     std::fs::write(path, DEFAULT_TEMPLATE)
-        .map_err(|e| format!("写默认配置 {} 失败: {e}", path.display()))
+        .map_err(|e| format!("写默认配置 {} 失败: {e}", path.display()))?;
+    // Linux 上配置文件里有明文密码，权限收紧到仅本人可读写（0600）。
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("设置配置权限 {} 失败: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn parse_port(v: &str, line_no: usize, name: &str) -> Result<u16, String> {
+    v.parse().map_err(|_| format!("第 {line_no} 行 {name} 非法"))
+}
+
+/// display 的平台语义不同：Windows 是数字序号，Linux 是 ":1" 这样的 X11 display 名。
+fn set_display(cfg: &mut Config, v: &str, line_no: usize) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        cfg.display = v
+            .parse()
+            .map_err(|_| format!("第 {line_no} 行 display 非法"))?;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = line_no;
+        cfg.display_name = v.to_string();
+    }
+    Ok(())
 }
 
 /// 解析配置文本：跳过 # 注释和空行，key=value。
@@ -109,19 +206,55 @@ pub fn parse(text: &str) -> Result<Config, String> {
 
     for (i, line) in text.lines().enumerate() {
         let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() || line.starts_with("#") {
             continue;
         }
-        let Some((k, v)) = line.split_once('=') else {
+        let Some((k, v)) = line.split_once("=") else {
             return Err(format!("第 {} 行不是 key=value: {line}", i + 1));
         };
         let (k, v) = (k.trim(), v.trim());
         match k {
             "password" => password = v.to_string(),
-            "listen_port" => listen_port = v.parse().map_err(|_| format!("第 {} 行 listen_port 非法", i + 1))?,
-            "remote_port" => remote_port = v.parse().map_err(|_| format!("第 {} 行 remote_port 非法", i + 1))?,
-            "ipc_port" => ipc_port = v.parse().map_err(|_| format!("第 {} 行 ipc_port 非法", i + 1))?,
-            "display" => cfg.display = v.parse().map_err(|_| format!("第 {} 行 display 非法", i + 1))?,
+            "listen_port" => listen_port = parse_port(v, i + 1, "listen_port")?,
+            "remote_port" => remote_port = parse_port(v, i + 1, "remote_port")?,
+            "ipc_port" => ipc_port = parse_port(v, i + 1, "ipc_port")?,
+            "display" => set_display(&mut cfg, v, i + 1)?,
+            "monitor" => cfg.monitor = v.to_string(),
+            "region" => cfg.region = v.to_string(),
+            "video" => match v {
+                "off" | "auto" | "h264" => cfg.video = v.to_string(),
+                _ => {
+                    return Err(format!(
+                        "第 {} 行 video 非法：只支持 off|auto|h264，收到 {v}",
+                        i + 1
+                    ))
+                }
+            },
+            "video_bitrate" => {
+                let n: u32 = v
+                    .parse()
+                    .map_err(|_| format!("第 {} 行 video_bitrate 非法", i + 1))?;
+                if !(100_000..=100_000_000).contains(&n) {
+                    return Err(format!(
+                        "第 {} 行 video_bitrate 非法（应在 100000..=100000000）",
+                        i + 1
+                    ));
+                }
+                cfg.video_bitrate = n;
+            }
+            "video_max_fps" => {
+                let n: u32 = v
+                    .parse()
+                    .map_err(|_| format!("第 {} 行 video_max_fps 非法", i + 1))?;
+                if n == 0 || n > 240 {
+                    return Err(format!(
+                        "第 {} 行 video_max_fps 非法（应在 1..=240）",
+                        i + 1
+                    ));
+                }
+                cfg.video_max_fps = n;
+            }
+            "systemd_unit" => cfg.systemd_unit = v.to_string(),
             "ssh_host" => ssh_host = v.to_string(),
             "ssh_config" => ssh_config = v.to_string(),
             other => return Err(format!("第 {} 行未知配置项 {other}", i + 1)),
@@ -132,13 +265,13 @@ pub fn parse(text: &str) -> Result<Config, String> {
     }
     cfg.password = password;
 
-    // 单 exe 模式下没有 --host-exe 参数：默认取面板自己所在目录的 lrc-host.exe。
+    // 单 exe 模式下没有 --host-exe 参数：默认取面板/监督进程自己所在目录的 host。
     // 必须是绝对路径，否则 identify() 会拿相对路径去读、拿不到身份，
-    // 面板上"版本状态"就永远显示"未知"，旧 exe 检测形同虚设。
-    if cfg.host_exe == std::path::PathBuf::from("lrc-host.exe") {
+    // 面板上「版本状态」就永远显示「未知」，旧 exe 检测形同虚设。
+    if cfg.host_exe == PathBuf::from(crate::config::DEFAULT_HOST_EXE) {
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
-                cfg.host_exe = dir.join("lrc-host.exe");
+                cfg.host_exe = dir.join(crate::config::DEFAULT_HOST_EXE);
             }
         }
     }
@@ -172,12 +305,27 @@ mod tests {
     fn template_parses_into_defaults() {
         let cfg = parse(DEFAULT_TEMPLATE).expect("默认模板必须能解析");
         assert_eq!(cfg.password, "1234");
-        assert_eq!(cfg.listen, "127.0.0.1:7805");
         assert_eq!(cfg.ipc_port, 17899);
-        let t = cfg.tunnel.expect("模板里有 ssh_host");
-        assert_eq!(t.ssh_host, "yanfa2");
-        assert_eq!(t.remote_port, 17800);
-        assert_eq!(t.local_port, 7805);
+        #[cfg(windows)]
+        {
+            assert_eq!(cfg.listen, "127.0.0.1:7805");
+            let t = cfg.tunnel.expect("模板里有 ssh_host");
+            assert_eq!(t.ssh_host, "yanfa2");
+            assert_eq!(t.remote_port, 17800);
+            assert_eq!(t.local_port, 7805);
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(cfg.listen, "127.0.0.1:7800");
+            assert_eq!(cfg.display_name, ":1");
+            assert_eq!(cfg.systemd_unit, "lrc-host-linux");
+            assert!(cfg.tunnel.is_none(), "Linux 模板默认不开隧道");
+            assert!(cfg.monitor.is_empty());
+            assert!(cfg.region.is_empty());
+            assert_eq!(cfg.video, "auto");
+            assert_eq!(cfg.video_bitrate, 4_000_000);
+            assert_eq!(cfg.video_max_fps, 30);
+        }
     }
 
     #[test]
@@ -220,5 +368,89 @@ mod tests {
     #[test]
     fn empty_password_is_rejected() {
         assert!(parse("password=\n").is_err());
+    }
+
+    #[test]
+    fn unknown_key_is_rejected() {
+        let err = parse("password=p\nbogus=1\n").unwrap_err();
+        assert!(err.contains("未知配置项"), "{err}");
+    }
+
+    #[test]
+    fn new_linux_keys_are_parsed() {
+        let text = concat!(
+            "password=p\n",
+            "monitor=DP-1\n",
+            "region=1920x1080+0+0\n",
+            "video=h264\n",
+            "video_bitrate=6000000\n",
+            "video_max_fps=60\n",
+            "systemd_unit=lrc-test.service\n",
+        );
+        let cfg = parse(text).unwrap();
+        assert_eq!(cfg.monitor, "DP-1");
+        assert_eq!(cfg.region, "1920x1080+0+0");
+        assert_eq!(cfg.video, "h264");
+        assert_eq!(cfg.video_bitrate, 6_000_000);
+        assert_eq!(cfg.video_max_fps, 60);
+        assert_eq!(cfg.systemd_unit, "lrc-test.service");
+    }
+
+    #[test]
+    fn empty_systemd_unit_means_direct_spawn() {
+        let cfg = parse("password=p\nsystemd_unit=\n").unwrap();
+        assert_eq!(cfg.systemd_unit, "");
+    }
+
+    #[test]
+    fn invalid_new_values_are_rejected() {
+        assert!(parse("password=p\nvideo=mpeg4\n").is_err());
+        assert!(parse("password=p\nvideo_bitrate=abc\n").is_err());
+        assert!(parse("password=p\nvideo_bitrate=0\n").is_err());
+        assert!(parse("password=p\nvideo_max_fps=0\n").is_err());
+        assert!(parse("password=p\nvideo_max_fps=999\n").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_display_is_a_number() {
+        let cfg = parse("password=p\ndisplay=1\n").unwrap();
+        assert_eq!(cfg.display, 1);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn linux_display_is_a_string() {
+        let cfg = parse("password=p\ndisplay=:0\n").unwrap();
+        assert_eq!(cfg.display_name, ":0");
+        assert_eq!(cfg.display, 0, "Linux 不再使用数字序号");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn linux_default_host_exe_sits_next_to_panel() {
+        let cfg = parse("password=p\n").unwrap();
+        assert!(cfg.host_exe.is_absolute(), "host_exe 必须是绝对路径");
+        assert_eq!(
+            cfg.host_exe.file_name().unwrap().to_string_lossy(),
+            "lrc-host-linux"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_config_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("lrc-cfg-test-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.txt");
+        create_default(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "含密码的默认配置必须只有本人可读写");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

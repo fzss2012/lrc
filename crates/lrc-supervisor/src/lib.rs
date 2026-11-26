@@ -26,6 +26,7 @@ pub mod exe;
 pub mod ipc;
 pub mod probe;
 pub mod status;
+pub mod sys;
 
 pub use config::Config;
 pub use daemon::Daemon;
