@@ -1,0 +1,20 @@
+[package]
+name = "lrc-panel-linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "lrc-panel-linux"
+path = "src/main.rs"
+
+[dependencies]
+lrc-supervisor.workspace = true
+log.workspace = true
+env_logger.workspace = true
+
+# 只有 Linux 需要 GUI 依赖：其它平台编译成一个提示用的空壳，
+# 这样 Windows 的 `cargo build --workspace` 不会被 X11 依赖拖下水。
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13" }
+fontdue = "0.9"

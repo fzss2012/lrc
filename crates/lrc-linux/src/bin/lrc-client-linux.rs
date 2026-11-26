@@ -79,7 +79,10 @@ const USAGE: &str = "\
 ";
 
 fn parse_args() -> Result<Config, String> {
-    let mut password: Option<String> = None;
+    // 密码也可以走环境变量：面板拉起视口时用，避免密码出现在命令行里
+    // （命令行对同机其它用户可见）。
+    let mut password: Option<String> =
+        std::env::var("LRC_PASSWORD").ok().filter(|p| !p.is_empty());
     let mut connect: Option<String> = None;
     let mut signal: Option<String> = None;
     let mut room: u32 = 1;
@@ -148,7 +151,8 @@ fn parse_args() -> Result<Config, String> {
         }
     }
 
-    let password = password.ok_or_else(|| String::from("缺少 --password <密码>"))?;
+    let password =
+        password.ok_or_else(|| String::from("缺少 --password <密码>（或环境变量 LRC_PASSWORD）"))?;
     let p2p_available = signal.is_some() && p2p.enabled();
     if connect.is_none() && !p2p_available {
         return Err(String::from(

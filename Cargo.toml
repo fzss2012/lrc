@@ -17,6 +17,7 @@ members = [
     "crates/lrc-relay",
     "crates/lrc-supervisor",
     "crates/lrc-panel",
+    "crates/lrc-panel-linux",
 ]
 
 [workspace.package]
@@ -39,6 +40,7 @@ lrc-udp = { path = "crates/lrc-udp" }
 lrc-relay = { path = "crates/lrc-relay" }
 lrc-supervisor = { path = "crates/lrc-supervisor" }
 lrc-panel = { path = "crates/lrc-panel" }
+lrc-panel-linux = { path = "crates/lrc-panel-linux" }
 
 anyhow = "1"
 thiserror = "2"

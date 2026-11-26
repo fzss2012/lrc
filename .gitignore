@@ -5,3 +5,7 @@
 /tools/**/out
 /captures
 .deploy/
+
+# Python 小工具（scripts/*.py）的字节码缓存
+__pycache__/
+*.pyc
