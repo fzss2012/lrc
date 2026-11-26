@@ -123,12 +123,15 @@ impl Shared {
         }
     }
 
-    /// 写一条已编码消息（同时累计线上字节，供流控用）。
+    /// 写一条已编码消息（同时累计 payload 字节，供流控用）。
+    ///
+    /// **口径只算 payload**：客户端 ack 回的是它收到的 payload 字节数，这里多算
+    /// 4 字节长度前缀的话，`inflight = sent - ack` 会随消息条数线性漂移
+    /// （每条 +4），长会话最终必然越过流控阈值而误丢帧。
     pub(crate) fn send(&self, payload: &[u8]) -> io::Result<()> {
         self.writer_guard().send(payload)?;
-        // TCP 的 4 字节长度前缀也算；UDP 的分片头不精确统计（流控只需要量级）
         self.sent_bytes
-            .fetch_add(payload.len() as u64 + 4, Ordering::Relaxed);
+            .fetch_add(payload.len() as u64, Ordering::Relaxed);
         Ok(())
     }
 
@@ -248,7 +251,8 @@ impl Shared {
         let mut total = 0u64;
         for p in payloads {
             w.send(p)?;
-            total = total.saturating_add(p.len() as u64 + 4);
+            // 与 send()/客户端 ack 同一口径：只算 payload
+            total = total.saturating_add(p.len() as u64);
         }
         self.sent_bytes.fetch_add(total, Ordering::Relaxed);
         Ok(())
@@ -1828,6 +1832,9 @@ fn capture_loop(
             next_grab_at = t_cap + frame_interval;
             continue;
         }
+        // 块帧也记一次"刚发出"：ack RTT 采样只靠视频路径的话，块模式（最常见的
+        // 办公场景）下 rtt_ms 恒为 0，自适应控制器等于少了一路输入信号。
+        shared.note_send(seq);
         seq = seq.wrapping_add(1);
         sec.frames += 1;
         sec.blocks += used as u64;
