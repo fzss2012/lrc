@@ -487,11 +487,7 @@ impl Daemon {
                     && (sys::port_has_established(&addr) || !self.cfg.signal.trim().is_empty());
                 self.host.busy = serving;
                 self.host.healthy = serving;
-                self.host.last_error = if serving {
-                    None
-                } else {
-                    r.error.clone()
-                };
+                self.host.last_error = if serving { None } else { r.error.clone() };
                 if !serving {
                     log::warn!("host 探测失败: {:?}", r.error);
                 }
@@ -912,14 +908,22 @@ fn push_p2p_args(cfg: &Config, args: &mut Vec<String>) {
     if signal.is_empty() {
         return;
     }
-    args.push(String::from("--signal"));
-    args.push(signal.to_string());
-    args.push(String::from("--room"));
-    args.push(cfg.room.to_string());
-    args.push(String::from("--p2p"));
-    args.push(cfg.p2p.clone());
+    // Windows 被控端还没移植「等不到 peer 不算会话」的修复：lrc-host 在 Windows 上
+    // 等 peer 期间不 accept TCP，没客户端时会长时间不可连。所以 Windows 上配置里的
+    // signal/room 只作用于面板的「远程画面」（控制端），不给 host 传；等移植后再放开。
+    #[cfg(windows)]
+    {
+        let _ = (cfg, args);
+        return;
+    }
     #[cfg(not(windows))]
     {
+        args.push(String::from("--signal"));
+        args.push(signal.to_string());
+        args.push(String::from("--room"));
+        args.push(cfg.room.to_string());
+        args.push(String::from("--p2p"));
+        args.push(cfg.p2p.clone());
         args.push(String::from("--peer-wait"));
         args.push(cfg.peer_wait.to_string());
     }
@@ -1214,7 +1218,11 @@ mod tests {
         d.host.healthy = true;
         d.shutdown_children();
         assert!(d.host.systemd_active, "监督器退出后单元状态不能被清掉");
-        assert_eq!(d.host.pid, Some(4242), "监督器退出不该动 systemd 管着的 pid");
+        assert_eq!(
+            d.host.pid,
+            Some(4242),
+            "监督器退出不该动 systemd 管着的 pid"
+        );
         assert!(
             d.host.last_error.is_none(),
             "不该调用 systemctl stop: {:?}",
@@ -1272,7 +1280,10 @@ mod tests {
         let joined = args.join(" ");
         assert!(joined.contains("--display :1"), "{joined}");
         assert!(joined.contains("--region 1920x1080+0+0"), "{joined}");
-        assert!(!joined.contains("--monitor"), "region 模式不该带 monitor: {joined}");
+        assert!(
+            !joined.contains("--monitor"),
+            "region 模式不该带 monitor: {joined}"
+        );
         assert!(
             joined.contains("--video h264 --video-bitrate 6000000 --video-max-fps 60"),
             "{joined}"
@@ -1288,10 +1299,14 @@ mod tests {
         c.region = String::from("1920x1080+0+0");
         let joined = build_host_args(&c).join(" ");
         assert!(joined.contains("--monitor DP-1"), "{joined}");
-        assert!(!joined.contains("--region"), "monitor 优先，不该同时给 region: {joined}");
+        assert!(
+            !joined.contains("--region"),
+            "monitor 优先，不该同时给 region: {joined}"
+        );
     }
 
     #[test]
+    #[cfg(not(windows))]
     fn build_host_args_carries_p2p_settings() {
         let mut c = cfg();
         c.signal = String::from("118.24.79.47:7801");
@@ -1304,6 +1319,17 @@ mod tests {
         assert!(joined.contains("--p2p relay"), "{joined}");
         #[cfg(not(windows))]
         assert!(joined.contains("--peer-wait 9"), "{joined}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn build_host_args_never_pass_p2p_on_windows() {
+        // Windows 被控端 P2P 待移植；配置里的 signal 只给控制端（远程画面）用
+        let mut c = cfg();
+        c.signal = String::from("118.24.79.47:7801");
+        let joined = build_host_args(&c).join(" ");
+        assert!(!joined.contains("--signal"), "{joined}");
+        assert!(!joined.contains("--p2p"), "{joined}");
     }
 
     #[test]

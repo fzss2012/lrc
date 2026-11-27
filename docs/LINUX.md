@@ -315,8 +315,10 @@ peer_wait=3                # 仅 Linux host：等对端秒数，调小回退 TCP
   `systemctl --user daemon-reload && systemctl --user restart lrc-host-linux`。
 - **直接拉起模式**：上面 config.txt 里的 `signal/room/p2p/peer_wait` 会直接传给面板拉起的 host，
   不用改 unit。
-- **Windows 被控端**：Windows 面板接管 host 时也会把 config 里的 signal/room/p2p 传给
-  `lrc-host.exe`（启动日志/进程命令行可确认 `--signal`），改完配置**重启面板**生效。
+- **Windows 被控端（暂未启用 P2P）**：Windows 上的 `lrc-host.exe` 还没移植「等不到
+  peer 不算会话」的修复——它等 peer 时不 accept TCP，没有客户端时会长时间不可连。所以
+  Windows 面板配置里的 signal/room/p2p **只作用于「远程画面」控制端**，不会传给
+  lrc-host.exe；从 Linux 控 Windows 目前仍走 TCP 隧道，等 Windows host 移植后再放开。
 - **控制端**：Linux 面板的「远程画面」会自动带上 P2P 参数（不填 signal 时只 `--connect` 走 TCP）；
   Windows 客户端/面板同理。命令行等价写法：
 
