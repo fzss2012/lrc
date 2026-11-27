@@ -28,6 +28,10 @@ const USAGE: &str = "\
   --ssh-config <PATH>    可选，ssh -F 使用的配置文件
   --remote-port <PORT>   隧道在远端的监听端口，默认 17800
   --local-port <PORT>    隧道转发的本地端口，默认等于 host 端口
+  --signal <IP:PORT>     P2P 信令/中继服务器（VPS 上的 lrc-relay）；留空 = 只走 TCP
+  --room <N>             P2P 房间号（host/client 一致），默认 1
+  --p2p <MODE>           auto|off|direct|relay，默认 auto
+  --peer-wait <SECS>     P2P 等对端登记的秒数（仅 Linux host），默认 60
   --install-autostart    把自己登记到当前用户登录启动项
   --uninstall-autostart  取消登录自启动
   -h, --help             显示本帮助
@@ -49,13 +53,17 @@ const USAGE: &str = "\
   --video <MODE>         视频通道 off|auto|h264，默认 auto
   --video-bitrate <N>    视频码率 bit/s，默认 4000000
   --video-max-fps <N>    视频最大帧率，默认 30
-  --systemd-unit <UNIT>  交给该系统d 用户服务托管（留空 = 直接拉起 host）
+  --systemd-unit <UNIT>  交给该 systemd 用户服务托管（留空 = 直接拉起 host）
   --ipc-port <PORT>      IPC 监听端口（固定 127.0.0.1），默认 17899
   --no-supervise         只启动 host，退出后不自动重启
   --ssh-host <HOST>      启用反向隧道，并给出 ssh 目标主机名
   --ssh-config <PATH>    可选，ssh -F 使用的配置文件
   --remote-port <PORT>   隧道在远端的监听端口，默认 17800
   --local-port <PORT>    隧道转发的本地端口，默认等于 host 端口
+  --signal <IP:PORT>     P2P 信令/中继服务器（VPS 上的 lrc-relay）；留空 = 只走 TCP
+  --room <N>             P2P 房间号（host/client 一致），默认 1
+  --p2p <MODE>           auto|off|direct|relay，默认 auto
+  --peer-wait <SECS>     P2P 等对端登记的秒数（仅 Linux host），默认 60
   --install-autostart    把面板登记到当前用户登录启动项
   --uninstall-autostart  取消登录自启动
   -h, --help             显示本帮助
@@ -139,6 +147,32 @@ fn parse_args(argv: Vec<String>) -> Result<Option<Args>, String> {
             }
             #[cfg(not(windows))]
             "--systemd-unit" => cfg.systemd_unit = take("--systemd-unit")?,
+            "--signal" => {
+                let v = take("--signal")?;
+                if !v.trim().is_empty() && v.parse::<std::net::SocketAddr>().is_err() {
+                    return Err(format!("--signal 需要 IP:PORT（例如 118.24.79.47:7801），收到 {v}"));
+                }
+                cfg.signal = v;
+            }
+            "--room" => {
+                cfg.room = take("--room")?
+                    .parse()
+                    .map_err(|_| String::from("--room 需要非负整数"))?
+            }
+            "--p2p" => {
+                let v = take("--p2p")?;
+                match v.as_str() {
+                    "auto" | "off" | "direct" | "relay" => cfg.p2p = v,
+                    other => {
+                        return Err(format!("--p2p 只支持 auto|off|direct|relay，收到 {other}"));
+                    }
+                }
+            }
+            "--peer-wait" => {
+                cfg.peer_wait = take("--peer-wait")?
+                    .parse()
+                    .map_err(|_| String::from("--peer-wait 需要整数秒"))?
+            }
             "--ipc-port" => {
                 cfg.ipc_port = take("--ipc-port")?
                     .parse()

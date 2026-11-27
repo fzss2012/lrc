@@ -627,6 +627,7 @@ pub fn establish_cancellable(
                     dst_tag: RELAY_DST_TAG_ROOM,
                 },
                 direct_peer: None,
+                peer_seen: false,
             });
         };
         match hs.punch(peer, punch_timeout)? {
@@ -634,6 +635,7 @@ pub fn establish_cancellable(
                 socket: hs.take_socket(),
                 mode: lrc_udp::PeerMode::Direct,
                 direct_peer: Some(p),
+                peer_seen: true,
             }),
             PunchResult::Failed => Ok(Established {
                 socket: hs.take_socket(),
@@ -643,6 +645,7 @@ pub fn establish_cancellable(
                     dst_tag: RELAY_DST_TAG_ROOM,
                 },
                 direct_peer: None,
+                peer_seen: true,
             }),
         }
     } else {
@@ -653,6 +656,7 @@ pub fn establish_cancellable(
                 socket: cs.take_socket(),
                 mode: lrc_udp::PeerMode::Direct,
                 direct_peer: Some(p),
+                peer_seen: true,
             }),
             PunchResult::Failed => Ok(Established {
                 socket: cs.take_socket(),
@@ -662,6 +666,7 @@ pub fn establish_cancellable(
                     dst_tag: RELAY_DST_TAG_ROOM,
                 },
                 direct_peer: None,
+                peer_seen: true,
             }),
         }
     }
@@ -673,6 +678,8 @@ pub struct Established {
     pub mode: lrc_udp::PeerMode,
     /// 直连成功时是对方公网地址；走 relay 时为 None
     pub direct_peer: Option<SocketAddr>,
+    /// host 侧是否等到了客户端（client 侧恒为 true；host 侧无 peer 时为 false）
+    pub peer_seen: bool,
 }
 
 impl Established {
@@ -683,6 +690,15 @@ impl Established {
                 lrc_udp::PeerMode::Relay { relay, .. } => relay,
                 lrc_udp::PeerMode::Direct => SocketAddr::from(([0, 0, 0, 0], 0)),
             })
+    }
+
+    /// host 侧是否真的等到了客户端（relay 配对成功）。
+    ///
+    /// 没有 peer 时 establish_cancellable 仍会返回一个 relay 模式的 Established
+    /// 用来保活，但拿它去开会话会白等握手超时、把单流 host 卡住；
+    /// host 侧应该据此继续等待/回退，而不是开始会话。
+    pub fn peer_seen(&self) -> bool {
+        self.peer_seen
     }
 }
 

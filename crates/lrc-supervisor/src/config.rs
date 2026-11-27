@@ -67,6 +67,17 @@ pub struct Config {
     /// 交给哪个 systemd 用户服务托管（Linux；空 = 面板直接拉起 host）
     #[cfg_attr(windows, allow(dead_code))]
     pub systemd_unit: String,
+    /// P2P 信令/中继服务器（VPS 上的 lrc-relay，例如 "118.24.79.47:7801"）。
+    /// 空 = 不启用 P2P（只走 TCP）；host 和 client 必须填同一个。
+    pub signal: String,
+    /// P2P 房间号（host/client 相同），默认 1。
+    pub room: u32,
+    /// P2P 模式："auto" | "off" | "direct" | "relay"（默认 auto）。
+    pub p2p: String,
+    /// P2P 模式下 host 等对端登记的秒数（Linux host 的 --peer-wait；
+    /// Windows host 没有这个参数）。调小可以更快回退 TCP。
+    #[cfg_attr(windows, allow(dead_code))]
+    pub peer_wait: u32,
     /// 是否常驻（false = 只启动 host，不守）
     pub supervise_host: bool,
     /// 隧道配置；None = 不启用隧道
@@ -134,6 +145,10 @@ impl Default for Config {
             video_bitrate: 4_000_000,
             video_max_fps: 30,
             systemd_unit: String::from(DEFAULT_SYSTEMD_UNIT),
+            signal: String::new(),
+            room: 1,
+            p2p: String::from("auto"),
+            peer_wait: 60,
             supervise_host: true,
             tunnel: None,
             ipc_port: DEFAULT_IPC_PORT,

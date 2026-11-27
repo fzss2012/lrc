@@ -28,6 +28,8 @@ const TICK: Duration = Duration::from_millis(100);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(800);
 /// 重启退避上限。
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// 启用 P2P 时的最小健康探测间隔（TCP 探测会打断 host 的 P2P 等待）。
+const PROBE_INTERVAL_P2P: Duration = Duration::from_secs(15);
 /// 准备重启前的等待，避免「启动即失败」死循环打满 CPU。
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 
@@ -138,8 +140,14 @@ pub struct Daemon {
 }
 
 impl Daemon {
-    pub fn new(cfg: Config) -> Self {
+    pub fn new(mut cfg: Config) -> Self {
         let host_mode = choose_host_mode(&cfg);
+        // 开了 P2P 时把健康探测间隔放长：每次 TCP 探测都会打断 host 的 P2P 等待
+        // （host 是单流设计，TCP 连接一到就取消 relay 登记/打洞），探测太勤会把
+        // 客户端刚建立的 P2P 配对冲掉、还会在 relay 上留下大量无效登记。
+        if !cfg.signal.trim().is_empty() && cfg.probe_interval < PROBE_INTERVAL_P2P {
+            cfg.probe_interval = PROBE_INTERVAL_P2P;
+        }
         let expected_exe = expected_exe_for(&cfg, &host_mode);
         Self {
             cfg,
@@ -197,7 +205,11 @@ impl Daemon {
             self.start_tunnel();
         }
 
-        let mut last_probe = Instant::now();
+        // 启动后立刻探测一次：开了 P2P 时探测间隔是 15s，否则面板会先显示
+        // 15 秒“服务正在恢复…”，看起来像启动失败。
+        let mut last_probe = Instant::now()
+            .checked_sub(self.cfg.probe_interval)
+            .unwrap_or_else(Instant::now);
         while !self.shutting_down {
             self.handle_ipc(&listener);
             self.host.poll_exit();
@@ -468,7 +480,11 @@ impl Daemon {
                 //
                 // 之前没区分这两种情况，探测一失败就当成 host 挂了并重启，
                 // 等于把用户正在用的远程会话直接掐断（实测复现）。
-                let serving = self.host_alive() && sys::port_has_established(&addr);
+                // host 单流：TCP 客户端占着连接时探测必失败（端口上有 ESTABLISHED）。
+                // 开了 P2P 时客户端走 UDP，端口上根本没有 ESTABLISHED，所以
+                // “进程还活着 + 探测失败”按“正在服务”处理，避免误报故障。
+                let serving = self.host_alive()
+                    && (sys::port_has_established(&addr) || !self.cfg.signal.trim().is_empty());
                 self.host.busy = serving;
                 self.host.healthy = serving;
                 self.host.last_error = if serving {
@@ -845,15 +861,17 @@ impl Daemon {
 pub fn build_host_args(cfg: &Config) -> Vec<String> {
     #[cfg(windows)]
     {
-        vec![
+        let mut args = vec![
             String::from("--listen"),
             cfg.listen.clone(),
             String::from("--password"),
             cfg.password.clone(),
             String::from("--display"),
             cfg.display.to_string(),
-            String::from("--stats"),
-        ]
+        ];
+        push_p2p_args(cfg, &mut args);
+        args.push(String::from("--stats"));
+        args
     }
     #[cfg(not(windows))]
     {
@@ -879,8 +897,31 @@ pub fn build_host_args(cfg: &Config) -> Vec<String> {
         args.push(cfg.video_bitrate.to_string());
         args.push(String::from("--video-max-fps"));
         args.push(cfg.video_max_fps.to_string());
+        push_p2p_args(cfg, &mut args);
         args.push(String::from("--stats"));
         args
+    }
+}
+
+/// P2P 相关参数：只有配置了信令服务器（signal 非空）才传给 host。
+///
+/// 两端（host/client）要填同一个 signal + room 才能打洞；--p2p 决定
+/// auto/direct/relay。--peer-wait 只有 Linux host 有（Windows host 没有这个参数）。
+fn push_p2p_args(cfg: &Config, args: &mut Vec<String>) {
+    let signal = cfg.signal.trim();
+    if signal.is_empty() {
+        return;
+    }
+    args.push(String::from("--signal"));
+    args.push(signal.to_string());
+    args.push(String::from("--room"));
+    args.push(cfg.room.to_string());
+    args.push(String::from("--p2p"));
+    args.push(cfg.p2p.clone());
+    #[cfg(not(windows))]
+    {
+        args.push(String::from("--peer-wait"));
+        args.push(cfg.peer_wait.to_string());
     }
 }
 
@@ -1031,6 +1072,10 @@ mod tests {
             // 单测绝不能碰真实 systemd：空 unit 强制 Direct 模式，
             // 这样 Daemon::new 不会调用 systemctl，也不会启停机器上现有的服务。
             systemd_unit: String::new(),
+            signal: String::new(),
+            room: 1,
+            p2p: String::from("auto"),
+            peer_wait: 60,
             // 单测绝不能真的拉起子进程：SetAccept(true) 会 spawn lrc-host，
             // 测试进程结束后它就变成孤儿，占着端口和 CPU（实测泄漏过）。
             supervise_host: false,
@@ -1244,6 +1289,30 @@ mod tests {
         let joined = build_host_args(&c).join(" ");
         assert!(joined.contains("--monitor DP-1"), "{joined}");
         assert!(!joined.contains("--region"), "monitor 优先，不该同时给 region: {joined}");
+    }
+
+    #[test]
+    fn build_host_args_carries_p2p_settings() {
+        let mut c = cfg();
+        c.signal = String::from("118.24.79.47:7801");
+        c.room = 7;
+        c.p2p = String::from("relay");
+        c.peer_wait = 9;
+        let joined = build_host_args(&c).join(" ");
+        assert!(joined.contains("--signal 118.24.79.47:7801"), "{joined}");
+        assert!(joined.contains("--room 7"), "{joined}");
+        assert!(joined.contains("--p2p relay"), "{joined}");
+        #[cfg(not(windows))]
+        assert!(joined.contains("--peer-wait 9"), "{joined}");
+    }
+
+    #[test]
+    fn build_host_args_omits_p2p_when_signal_empty() {
+        let c = cfg();
+        let joined = build_host_args(&c).join(" ");
+        assert!(!joined.contains("--signal"), "{joined}");
+        assert!(!joined.contains("--room"), "{joined}");
+        assert!(!joined.contains("--p2p"), "{joined}");
     }
 
     #[cfg(not(windows))]

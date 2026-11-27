@@ -5,6 +5,7 @@
 //! 注释的默认文件，用户改完重启面板即可生效。密码不写进命令行（不出现在进程
 //! 列表里），Linux 上默认配置文件权限收紧到 0600。
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use crate::config::{Config, TunnelConfig};
@@ -43,6 +44,12 @@ pub const DEFAULT_TEMPLATE: &str = concat!(
     "", "\n",
     "# 远程服务器上使用的端口，一般不用改", "\n",
     "remote_port=17800", "\n",
+    "", "\n",
+    "# P2P（UDP 直连/中继）：两端都填同一个信令服务器和房间号才会走 P2P", "\n",
+    "# 留空 = 不启用，只走 TCP；服务器是 VPS 上的 lrc-relay", "\n",
+    "signal=", "\n",
+    "room=1", "\n",
+    "p2p=auto", "\n",
     "", "\n",
     "# 程序内部通信用，不要修改", "\n",
     "ipc_port=17899", "\n",
@@ -90,6 +97,15 @@ pub const DEFAULT_TEMPLATE: &str = concat!(
     "", "\n",
     "# 远程服务器上使用的端口，一般不用改", "\n",
     "remote_port=17800", "\n",
+    "", "\n",
+    "# P2P（UDP 直连/中继）：两端都填同一个信令服务器和房间号才会走 P2P", "\n",
+    "# 留空 = 不启用，只走 TCP；服务器是 VPS 上的 lrc-relay", "\n",
+    "signal=", "\n",
+    "room=1", "\n",
+    "p2p=auto", "\n", "
+",
+    "# P2P 模式下 host 等对端登记的秒数；调小可以更快回退 TCP（等待期间不 accept）", "\n",
+    "peer_wait=3", "\n",
     "", "\n",
     "# host 交给 systemd 用户服务托管时填服务名（例如 lrc-host-linux）", "\n",
     "# 填了就改为启停该 systemd 用户服务；留空 = 面板直接拉起 host", "\n",
@@ -255,6 +271,38 @@ pub fn parse(text: &str) -> Result<Config, String> {
                 cfg.video_max_fps = n;
             }
             "systemd_unit" => cfg.systemd_unit = v.to_string(),
+            "signal" => {
+                if !v.is_empty() && v.parse::<SocketAddr>().is_err() {
+                    return Err(format!(
+                        "第 {} 行 signal 非法：应形如 118.24.79.47:7801，收到 {v}",
+                        i + 1
+                    ));
+                }
+                cfg.signal = v.to_string();
+            }
+            "room" => {
+                cfg.room = v
+                    .parse()
+                    .map_err(|_| format!("第 {} 行 room 非法（应为非负整数）", i + 1))?;
+            }
+            "p2p" => match v {
+                "auto" | "off" | "direct" | "relay" => cfg.p2p = v.to_string(),
+                _ => {
+                    return Err(format!(
+                        "第 {} 行 p2p 非法：只支持 auto|off|direct|relay，收到 {v}",
+                        i + 1
+                    ))
+                }
+            },
+            "peer_wait" => {
+                let n: u32 = v
+                    .parse()
+                    .map_err(|_| format!("第 {} 行 peer_wait 非法（应为秒数）", i + 1))?;
+                if n > 600 {
+                    return Err(format!("第 {} 行 peer_wait 非法（0..=600）", i + 1));
+                }
+                cfg.peer_wait = n;
+            }
             "ssh_host" => ssh_host = v.to_string(),
             "ssh_config" => ssh_config = v.to_string(),
             other => return Err(format!("第 {} 行未知配置项 {other}", i + 1)),
@@ -325,7 +373,12 @@ mod tests {
             assert_eq!(cfg.video, "auto");
             assert_eq!(cfg.video_bitrate, 4_000_000);
             assert_eq!(cfg.video_max_fps, 30);
+            assert_eq!(cfg.peer_wait, 3, "Linux 模板默认 peer_wait=3");
         }
+        // 两个平台模板默认都不启用 P2P（signal 留空 = 只走 TCP）
+        assert!(cfg.signal.is_empty(), "模板默认不启用 P2P");
+        assert_eq!(cfg.room, 1);
+        assert_eq!(cfg.p2p, "auto");
     }
 
     #[test]
@@ -409,6 +462,53 @@ mod tests {
         assert!(parse("password=p\nvideo_bitrate=0\n").is_err());
         assert!(parse("password=p\nvideo_max_fps=0\n").is_err());
         assert!(parse("password=p\nvideo_max_fps=999\n").is_err());
+    }
+
+    #[test]
+    fn p2p_keys_are_parsed() {
+        let text = concat!(
+            "password=p
+",
+            "signal=118.24.79.47:7801
+",
+            "room=42
+",
+            "p2p=relay
+",
+            "peer_wait=5
+",
+        );
+        let cfg = parse(text).unwrap();
+        assert_eq!(cfg.signal, "118.24.79.47:7801");
+        assert_eq!(cfg.room, 42);
+        assert_eq!(cfg.p2p, "relay");
+        assert_eq!(cfg.peer_wait, 5);
+    }
+
+    #[test]
+    fn p2p_invalid_values_are_rejected() {
+        assert!(parse("password=p
+signal=not-an-addr
+").is_err());
+        assert!(parse("password=p
+p2p=turbo
+").is_err());
+        assert!(parse("password=p
+room=-1
+").is_err());
+        assert!(parse("password=p
+peer_wait=9999
+").is_err());
+    }
+
+    #[test]
+    fn p2p_defaults_are_off() {
+        let cfg = parse("password=p
+").unwrap();
+        assert!(cfg.signal.is_empty(), "默认不启用 P2P（只走 TCP）");
+        assert_eq!(cfg.room, 1);
+        assert_eq!(cfg.p2p, "auto");
+        assert_eq!(cfg.peer_wait, 60);
     }
 
     #[cfg(windows)]
