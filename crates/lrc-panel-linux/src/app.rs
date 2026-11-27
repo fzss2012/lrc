@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use lrc_supervisor::{autostart, ipc, Config};
 
-use crate::panel::{self, Action, Panel, PanelStatus};
+use crate::panel::{self, Action, Panel, PanelStatus, ViewerInfo};
 use crate::text::TextRenderer;
 use crate::window::{Cursor, Event, Window, WindowConfig};
 
@@ -55,12 +55,15 @@ pub fn run(opts: AppOptions) -> Result<(), String> {
         text,
         panel: Panel::new(),
         viewer: None,
+        viewer_stats: Arc::new(Mutex::new(ViewerInfo::default())),
+        viewer_stats_handle: None,
         last_cursor: None,
         status_snapshot: Arc::new(Mutex::new(String::new())),
         status_stop: Arc::new(AtomicBool::new(false)),
         status_thread: None,
         last_raw: String::from("\u{0}never"),
         last_viewer: false,
+        last_viewer_summary: String::from("never"),
         last_autostart: false,
         demo_enabled: true,
         demo_tunnel: false,
@@ -79,6 +82,9 @@ struct App {
     text: TextRenderer,
     panel: Panel,
     viewer: Option<Child>,
+    /// 视口客户端 --stats 输出的最新一行（链路/帧率）
+    viewer_stats: Arc<Mutex<ViewerInfo>>,
+    viewer_stats_handle: Option<JoinHandle<()>>,
     last_cursor: Option<Cursor>,
     /// 后台线程写、UI 线程读的状态快照
     status_snapshot: Arc<Mutex<String>>,
@@ -86,6 +92,8 @@ struct App {
     status_thread: Option<JoinHandle<()>>,
     last_raw: String,
     last_viewer: bool,
+    /// 视口摘要（"P2P 中继 · 27 fps · 74 ms"），用来判断要不要重画
+    last_viewer_summary: String,
     last_autostart: bool,
     demo_enabled: bool,
     demo_tunnel: bool,
@@ -196,18 +204,32 @@ impl App {
                 .unwrap_or_default()
         };
         let viewer_running = self.viewer.is_some();
+        let viewer_info = if viewer_running {
+            self.viewer_stats
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default()
+        } else {
+            ViewerInfo::default()
+        };
+        let viewer_summary = viewer_info.summary();
         let autostart_on = matches!(autostart::query(), autostart::Autostart::Enabled { .. });
 
-        if raw == self.last_raw && viewer_running == self.last_viewer && autostart_on == self.last_autostart
+        if raw == self.last_raw
+            && viewer_running == self.last_viewer
+            && viewer_summary == self.last_viewer_summary
+            && autostart_on == self.last_autostart
         {
             return;
         }
         self.last_raw = raw.clone();
         self.last_viewer = viewer_running;
+        self.last_viewer_summary = viewer_summary;
         self.last_autostart = autostart_on;
         self.panel.update_status(PanelStatus {
             raw,
             viewer_running,
+            viewer: viewer_running.then_some(viewer_info),
             autostart: autostart_on,
         });
         self.needs_redraw = true;
@@ -346,10 +368,7 @@ impl App {
 
     fn toggle_viewer(&mut self, addr: &str) {
         if self.viewer.is_some() {
-            if let Some(mut child) = self.viewer.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
+            self.stop_viewer();
             self.panel.show_hint("已关闭远程画面");
             self.needs_redraw = true;
             self.refresh_status();
@@ -362,18 +381,65 @@ impl App {
             );
             return;
         };
+        let signal = self.opts.config.signal.trim().to_string();
         let mut cmd = Command::new(&client);
+        // P2P：面板配置了信令服务器才加；host/client 两端 signal+room 一致才通。
+        // 同时仍然给 --connect，P2P 失败时客户端会回退 TCP（不会直接连不上）。
+        if !signal.is_empty() {
+            cmd.arg("--signal")
+                .arg(&signal)
+                .arg("--room")
+                .arg(self.opts.config.room.to_string())
+                .arg("--p2p")
+                .arg(&self.opts.config.p2p);
+        }
         cmd.arg("--connect")
             .arg(addr)
+            .arg("--stats")
             .env("LRC_PASSWORD", &self.opts.config.password)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null());
         match cmd.spawn() {
-            Ok(child) => {
-                log::info!("已打开远程画面：{addr}（pid={}）", child.id());
+            Ok(mut child) => {
+                log::info!(
+                    "已打开远程画面：{addr}（pid={}，P2P={}）",
+                    child.id(),
+                    if signal.is_empty() {
+                        String::from("关")
+                    } else {
+                        signal.clone()
+                    }
+                );
+                // 客户端每秒往 stdout 打一行 stats；读出来显示在面板上，
+                // 让用户一眼看到“是 P2P 还是 TCP、多少帧”
+                if let Some(stdout) = child.stdout.take() {
+                    if let Ok(mut stats) = self.viewer_stats.lock() {
+                        *stats = ViewerInfo::default();
+                    }
+                    let slot = Arc::clone(&self.viewer_stats);
+                    let handle = std::thread::Builder::new()
+                        .name("lrc-viewer-stats".to_string())
+                        .spawn(move || {
+                            use std::io::BufRead;
+                            let reader = std::io::BufReader::new(stdout);
+                            for line in reader.lines().map_while(Result::ok) {
+                                if let Some(info) = App::parse_viewer_stats(&line) {
+                                    if let Ok(mut g) = slot.lock() {
+                                        *g = info;
+                                    }
+                                }
+                            }
+                        })
+                        .ok();
+                    self.viewer_stats_handle = handle;
+                }
                 self.viewer = Some(child);
-                self.panel.show_hint(format!("已打开远程画面：{addr}"));
+                self.panel.show_hint(if signal.is_empty() {
+                    format!("已打开远程画面：{addr}")
+                } else {
+                    format!("已打开远程画面：{addr}（P2P 优先）")
+                });
             }
             Err(e) => {
                 self.panel.show_hint(format!("打开远程画面失败：{e}"));
@@ -381,6 +447,41 @@ impl App {
         }
         self.needs_redraw = true;
         self.refresh_status();
+    }
+
+    /// 杀掉视口进程并清掉它的链路统计。
+    fn stop_viewer(&mut self) {
+        if let Some(mut child) = self.viewer.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.viewer_stats_handle.take();
+        if let Ok(mut stats) = self.viewer_stats.lock() {
+            *stats = ViewerInfo::default();
+        }
+    }
+
+    /// 解析 lrc-client-linux --stats 的一行输出（key=value 空格分隔）。
+    ///
+    /// 只取面板要显示的：path（链路）/fps/udp_rtt/mode。
+    fn parse_viewer_stats(line: &str) -> Option<ViewerInfo> {
+        if !line.contains("fps=") || !line.contains("path=") {
+            return None;
+        }
+        let mut info = ViewerInfo::default();
+        for token in line.split_whitespace() {
+            let Some((k, v)) = token.split_once('=') else {
+                continue;
+            };
+            match k {
+                "fps" => info.fps = v.parse().unwrap_or(0.0),
+                "path" => info.path = v.to_string(),
+                "udp_rtt" => info.udp_rtt_ms = v.parse().unwrap_or(0.0),
+                "mode" => info.mode = v.to_string(),
+                _ => {}
+            }
+        }
+        Some(info)
     }
 
     fn poll_viewer(&mut self) {
@@ -391,6 +492,10 @@ impl App {
             Ok(None) => {}
             Ok(Some(_)) | Err(_) => {
                 self.viewer = None;
+                self.viewer_stats_handle.take();
+                if let Ok(mut stats) = self.viewer_stats.lock() {
+                    *stats = ViewerInfo::default();
+                }
                 self.needs_redraw = true;
                 self.refresh_status();
             }
@@ -429,10 +534,7 @@ impl App {
         if let Some(h) = self.status_thread.take() {
             let _ = h.join();
         }
-        if let Some(mut child) = self.viewer.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.stop_viewer();
         if !self.opts.demo && self.opts.owns_daemon {
             shutdown_daemon(self.opts.ipc_addr);
         }
@@ -542,5 +644,35 @@ pub fn find_client_exe() -> Option<PathBuf> {
         None
     } else {
         Some(PathBuf::from(path))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_client_stats_line() {
+        let line = "fps=27 recv_kbps=4591.4 decoded_blocks=349 mode=blocks video_fps=0.0 \
+rtt_ms=0.00 path=relay_udp udp_rtt=74.7 udp_loss=31 window=960x540 decode_ms=0.00 \
+render_ms=0.37 reconnects=0 acks=25 stalled=false";
+        let info = App::parse_viewer_stats(line).expect("应能解析 stats 行");
+        assert_eq!(info.path, "relay_udp");
+        assert!((info.fps - 27.0).abs() < 0.01);
+        assert!((info.udp_rtt_ms - 74.7).abs() < 0.01);
+        assert_eq!(info.mode, "blocks");
+        assert!(info.summary().contains("P2P 中继"), "{}", info.summary());
+    }
+
+    #[test]
+    fn ignores_non_stats_lines() {
+        assert!(App::parse_viewer_stats("").is_none());
+        assert!(App::parse_viewer_stats("2026-11-27T01:00:00Z INFO lrc_client_linux 已连接").is_none());
+    }
+
+    #[test]
+    fn tcp_path_is_reported_as_not_p2p() {
+        let info = App::parse_viewer_stats("fps=24 path=tcp mode=video udp_rtt=0.0").unwrap();
+        assert!(info.summary().contains("TCP（未走 P2P）"), "{}", info.summary());
     }
 }

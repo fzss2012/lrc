@@ -50,6 +50,17 @@ const ID_TRAY_SETTINGS: usize = 301;
 const ID_TRAY_AUTOSTART: usize = 302;
 const ID_TRAY_EXIT: usize = 303;
 
+/// 远程视口的 P2P 参数（来自配置文件：signal/room/p2p）。
+///
+/// signal 为空 = 不启用 P2P（只走 TCP）。host 和 client 两端必须填同一个
+/// signal + room 才能打洞；--p2p 决定 auto/direct/relay。
+#[derive(Clone, Debug, Default)]
+pub struct ViewerP2p {
+    pub signal: String,
+    pub room: u32,
+    pub p2p: String,
+}
+
 struct App {
     ipc_addr: SocketAddr,
     config_path: PathBuf,
@@ -57,6 +68,8 @@ struct App {
     icon_added: bool,
     /// 远程视口进程（lrc-client）。None = 没打开。
     viewer: std::cell::RefCell<Option<std::process::Child>>,
+    /// 远程视口的 P2P 参数
+    viewer_p2p: ViewerP2p,
 }
 
 fn window_class() -> PCWSTR {
@@ -67,13 +80,19 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-pub fn run(ipc_addr: SocketAddr, config_path: PathBuf, tray: bool) -> Result<(), String> {
+pub fn run(
+    ipc_addr: SocketAddr,
+    config_path: PathBuf,
+    tray: bool,
+    viewer_p2p: ViewerP2p,
+) -> Result<(), String> {
     let app = Box::new(App {
         ipc_addr,
         config_path,
         tray,
         icon_added: false,
         viewer: std::cell::RefCell::new(None),
+        viewer_p2p,
     });
     let app_ptr: *mut App = Box::into_raw(app);
 
@@ -428,7 +447,18 @@ fn toggle_viewer(hwnd: HWND) {
         .and_then(|_| read_config_password())
         .unwrap_or_default();
 
+    // P2P：配置里 signal 非空才加；同时仍然给 --connect，P2P 失败回退 TCP。
+    let p2p = unsafe { app_of(hwnd) }.viewer_p2p.clone();
+    let signal = p2p.signal.trim().to_string();
     let mut cmd = std::process::Command::new(&client);
+    if !signal.is_empty() {
+        cmd.arg("--signal")
+            .arg(&signal)
+            .arg("--room")
+            .arg(p2p.room.to_string())
+            .arg("--p2p")
+            .arg(&p2p.p2p);
+    }
     cmd.arg("--connect").arg(&addr);
     if !password.is_empty() {
         cmd.env("LRC_PASSWORD", &password);

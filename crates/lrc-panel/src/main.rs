@@ -25,6 +25,10 @@ fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let argv: Vec<String> = std::env::args().skip(1).collect();
 
+    if argv.iter().any(|a| a == "--print-default-config") {
+        print!("{}", config_file::DEFAULT_TEMPLATE);
+        return ExitCode::SUCCESS;
+    }
     if argv.iter().any(|a| a == "--reset-config") {
         let p = config_file::config_path();
         if p.exists() {
@@ -84,6 +88,12 @@ fn main() -> ExitCode {
         }
     };
     let ipc_addr = cfg.ipc_addr();
+    // 远程视口的 P2P 参数要在把 cfg move 进监督器之前先拷出来
+    let viewer_p2p = ui::ViewerP2p {
+        signal: cfg.signal.clone(),
+        room: cfg.room,
+        p2p: cfg.p2p.clone(),
+    };
 
     // 2) 启动监督器：优先连已有实例；连不上就在本进程里起一个
     if lrc_supervisor::ipc::call(ipc_addr, "ping", Duration::from_millis(600)).is_err() {
@@ -107,7 +117,7 @@ fn main() -> ExitCode {
     }
 
     // 3) 跑窗口
-    match ui::run(ipc_addr, config_file::config_path(), !no_tray) {
+    match ui::run(ipc_addr, config_file::config_path(), !no_tray, viewer_p2p) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("lrc-panel 失败：{e}");

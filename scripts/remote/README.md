@@ -60,6 +60,9 @@ powershell -NoProfile -File scripts\remote\connect-yanfa2.ps1 -Vnc
 ```powershell
 # 构建 host/client/panel 三件套 + 装 bin + 写桌面入口 + 装 systemd 用户服务
 powershell -NoProfile -File scripts\remote\install-linux-clients.ps1 -Monitor DP-1
+# 同时开 P2P（UDP 直连/中继）：会写进 host 的 systemd 单元和面板 config.txt，
+# 控制端要用同一个 signal + room 才连得上（房间号别和别人共用）
+powershell -NoProfile -File scripts\remote\install-linux-clients.ps1 -Monitor DP-1 -Signal 118.24.79.47:7801 -Room 1
 # 只重装（复用上次构建产物）
 powershell -NoProfile -File scripts\remote\install-linux-clients.ps1 -SkipBuild
 ```

@@ -28,6 +28,13 @@ fn main() -> std::process::ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let argv: Vec<String> = std::env::args().skip(1).collect();
 
+    // 安装脚本/文档用：把默认配置模板打到 stdout（不连 X、不建配置文件）。
+    // 例：lrc-panel-linux --print-default-config > ~/.config/lrc/config.txt
+    if argv.iter().any(|a| a == "--print-default-config") {
+        print!("{}", config_file::DEFAULT_TEMPLATE);
+        return ExitCode::SUCCESS;
+    }
+
     // 验收/自动化用：把控件逻辑坐标打出来（脚本据此算点击位置），不连 X/监督器。
     if argv.iter().any(|a| a == "--dump-layout") {
         println!("window {} {}", lrc_panel_linux::panel::WINDOW_W, lrc_panel_linux::panel::WINDOW_H);

@@ -151,6 +151,8 @@ cp target/release/lrc-panel-linux target/release/lrc-host-linux \
 ```powershell
 # 构建三个二进制、装到 ~/lrc/bin/、写桌面入口，并保留原有 systemd 用户服务安装
 powershell -NoProfile -File scripts\remote\install-linux-clients.ps1 -Monitor DP-1
+# 顺带把 P2P 参数写进 host 的 systemd 单元和面板配置（两端 signal+room 要一致）
+powershell -NoProfile -File scripts\remote\install-linux-clients.ps1 -Monitor DP-1 -Signal 118.24.79.47:7801 -Room 1
 # 只重装（复用上次构建产物）
 powershell -NoProfile -File scripts\remote\install-linux-clients.ps1 -SkipBuild
 ```
@@ -178,6 +180,7 @@ DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority ~/lrc/bin/lrc-panel-linux
 | `--reset-config` | 删除配置，下次启动重建默认模板 |
 | `--demo` | 演示模式：不连监督器，用假状态渲染界面（截图/验收用） |
 | `--dump-layout` | 打印每个控件的名字、坐标、尺寸后退出（验收脚本算点击坐标用） |
+| `--print-default-config` | 把默认配置模板打到 stdout（安装脚本/自动化首次落盘用，不连 X） |
 
 ### 界面说明
 
@@ -255,6 +258,10 @@ DPI 跟随 `Xft.dpi`（96 时 1:1）。状态区先给结论再给细节：
 | `video` | `auto` | 视频通道：`off` 只用块模式 / `auto` 有 NVENC 就用 / `h264` 指定 H.264 |
 | `video_bitrate` | `4000000` | 视频目标码率（bit/s） |
 | `video_max_fps` | `30` | 视频模式帧率上限 |
+| `signal` | 空 | P2P 信令/中继服务器（VPS 上的 lrc-relay，如 `118.24.79.47:7801`）；**留空 = 只走 TCP** |
+| `room` | `1` | P2P 房间号：被控端和控制端必须填同一个 |
+| `p2p` | `auto` | P2P 模式：`auto`（失败回退 TCP）/ `off` / `direct` / `relay` |
+| `peer_wait` | `3` | P2P 等对端登记的秒数；调小可以更快回退 TCP（等待期间不 accept） |
 | `ssh_host` | 空 | 反向隧道的 SSH 主机名；留空 = 不开远程接入 |
 | `ssh_config` | 空 | `ssh -F` 的配置文件；留空自动找 `~/.ssh/lrc-ssh-config`、`~/.ssh/config` |
 | `remote_port` | `17800` | 隧道在远端监听的端口 |
@@ -274,6 +281,64 @@ DPI 跟随 `Xft.dpi`（96 时 1:1）。状态区先给结论再给细节：
   - **直接拉起模式**：退出时一并停掉面板自己拉起的 host（会等监督器清理完再退进程，不留孤儿）。
 - **`kill -9` 属于异常终止**：systemd 模式服务不受影响；直接拉起模式可能残留 host（不走退出清理），
   用「暂停服务」或 `pkill -f lrc-host-linux` 清理。
+
+### P2P（UDP 直连/中继）：先看是不是 P2P，再决定开不开
+
+被控端相同时，**TCP（尤其是 TCP over SSH 隧道/VPS）在跨公网、高 RTT 下帧率会明显偏低**：
+TCP 的丢包重传/队头阻塞会让画面卡顿，而块模式/视频通道都是"实时"数据，宁可丢帧也不该等重传。
+P2P 走 UDP（直连或经 VPS 的 lrc-relay 中转），实测帧率/延迟都比 TCP 隧道好。
+
+**怎么确认当前链路是不是 P2P**（面板已内置，不用抓包）：
+
+| 位置 | 显示 | 含义 |
+|---|---|---|
+| 面板状态区「远程画面」行 | `P2P 中继 · 27 fps · 55 ms · 块模式` | 走 VPS 中转的 UDP |
+| | `P2P 直连 · …` | 打洞成功，端到端 UDP |
+| | `TCP（未走 P2P）· …` | 当前是 TCP（含 SSH 隧道），P2P 没启用或没打通 |
+| `lrc-client-linux --stats` | `path=relay_udp` / `direct_udp` / `tcp`，`udp_rtt=…` | 同上，字段级 |
+
+**开启条件：两端都必须填同一个 `signal` + `room`**（只开一端 = 永远 P2P 不通，会回退 TCP）：
+
+```ini
+# ~/.config/lrc/config.txt（Linux 面板，两端一致；Windows 面板在 %APPDATA%\lrc\config.txt）
+signal=118.24.79.47:7801   # VPS 上 lrc-relay 的地址；留空 = 只走 TCP
+room=1                     # 房间号，被控端/控制端必须相同（不同客户端请用不同 room）
+p2p=auto                   # auto（失败回退 TCP，推荐）/ direct / relay / off
+peer_wait=3                # 仅 Linux host：等对端秒数，调小回退 TCP 更快
+```
+
+- **Linux 被控端（systemd 托管）**：host 的参数以 unit 为准，配置里的 signal/room 只作用于
+  「远程画面」（面板自己是控制端时）。装/改 unit 用安装脚本的
+  `-Signal 118.24.79.47:7801 -Room 1 -P2p auto -PeerWait 3`；或者手动在 unit 的
+  `ExecStart=…lrc-host-linux` 末尾加
+  `--signal 118.24.79.47:7801 --room 1 --p2p auto --peer-wait 3`，然后
+  `systemctl --user daemon-reload && systemctl --user restart lrc-host-linux`。
+- **直接拉起模式**：上面 config.txt 里的 `signal/room/p2p/peer_wait` 会直接传给面板拉起的 host，
+  不用改 unit。
+- **Windows 被控端**：Windows 面板接管 host 时也会把 config 里的 signal/room/p2p 传给
+  `lrc-host.exe`（启动日志/进程命令行可确认 `--signal`），改完配置**重启面板**生效。
+- **控制端**：Linux 面板的「远程画面」会自动带上 P2P 参数（不填 signal 时只 `--connect` 走 TCP）；
+  Windows 客户端/面板同理。命令行等价写法：
+
+```powershell
+# Windows 控制 Linux（保留 --connect 作为 TCP 兜底；SSH 隧道仍然可开着）
+target\release\lrc-client.exe --password 1234 ^
+  --signal 118.24.79.47:7801 --room 1 --p2p auto ^
+  --connect 127.0.0.1:7800 --stats
+```
+
+**实测（2026-11-27，yanfa2 ↔ VPS relay，1920×1080 块模式 + NVENC 就绪）**：
+`path=relay_udp`，客户端 fps 27–29、`udp_rtt` 40–90 ms，host 侧 `fps≈28`、`kbps≈0.4–4.6 Mbps`
+（静止桌面几乎不发送）；同一时刻走 SSH 隧道的 TCP 路径明显更容易卡顿。
+relay_udp 在 UdpConn 统计里 `udp_loss` 会有一定丢包（实测几十‰），属于正常——UDP 不做重传，
+画面卡顿时优先看 fps/udp_rtt 而不是丢包率。
+
+注意：
+- host 的 fps 上限由 `--fps 30` / `video_max_fps=30` 决定；**静止画面 fps 显示 0 是正常的**
+  （没有变化就不发帧）。
+- P2P 开启后健康探测间隔会自动放长到 15 s（TCP 探测会打断 host 的 P2P 等待）；
+  面板状态最多晚 15 s 更新，属正常。
+- 房间号 `room` 不要和别人共用：同一房间内 relay 只配对一对 host/client。
 
 ### 远程视口（从 yanfa2 看 Windows）
 
@@ -350,6 +415,8 @@ systemd 冒烟那一项只把 `HOME`/`XDG_CONFIG_HOME` 指到临时目录，`XDG
 | 退出清理（直接拉起模式） | 点「退出」→ 面板/host 退出、17880 关闭、单实例 socket 删除 | PASS |
 | systemd 模式只读冒烟 | 临时 `HOME`/配置 + `systemd_unit=lrc-host-linux`：`host.running=true`、`service_enabled=true`、未回落 Direct；host 进程数 1→1、现有服务 `MainPID=1794264` 不变、7800 仍监听 | PASS |
 | systemd 模式退出 | 点「退出」→ 面板退出后服务仍 active、`MainPID=1794264` 未变、7800 仍监听、host 进程数 1→1、`$XDG_RUNTIME_DIR/lrc-panel-<user>.sock` 已清理（只读，未 stop/restart 现有服务） | PASS |
+| 面板显示 P2P 链路 | 面板拉起的视口连上后，状态区「远程画面」行显示 `P2P 中继 · 29 fps · 48 ms · 块模式`；被控中时标题为「正在被远程控制」；关掉视口后恢复「服务运行中」 | PASS |
+| 本机 host 的 P2P 链路 | host unit 加 `--signal 118.24.79.47:7801 --room 1 --p2p auto --peer-wait 2`；Linux 控制端带同参数连接 → host 日志 `第 N 条链路接入：path=relay_udp`、客户端 `path=relay_udp`、fps 27–29、`udp_rtt` 40–90 ms；空闲时 host 停在「等客户端登记」，不占会话 | PASS |
 
 截图（`/tmp/lrc-panel-verify/`，不提交仓库）：`panel_start.png`、`paused.png`、`running.png`、
 `viewer.png`、`single_instance.png`、`wake.png`、`hidden_wake.png`、`systemd_mode.png`。

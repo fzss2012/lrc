@@ -196,6 +196,50 @@ pub enum Action {
     Quit,
 }
 
+/// 远程视口（lrc-client-linux）的实时链路数据。
+///
+/// 面板显示它是为了回答用户最常问的两个问题：现在到底是不是 P2P？帧率多少？
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ViewerInfo {
+    /// 链路：direct_udp / relay_udp / tcp（空 = 还没连上）
+    pub path: String,
+    /// 客户端统计的帧率
+    pub fps: f64,
+    /// P2P 的 UDP RTT（毫秒）
+    pub udp_rtt_ms: f64,
+    /// blocks / video 等
+    pub mode: String,
+}
+
+impl ViewerInfo {
+    /// 面向普通用户的一行摘要。例如：
+    /// "P2P 中继 · 27 fps · 74 ms · 块模式" / "TCP（未走 P2P）· 24 fps"
+    pub fn summary(&self) -> String {
+        if self.path.is_empty() {
+            return String::from("正在连接…");
+        }
+        let mut parts: Vec<String> = Vec::new();
+        parts.push(match self.path.as_str() {
+            "direct_udp" => String::from("P2P 直连"),
+            "relay_udp" => String::from("P2P 中继"),
+            "tcp" => String::from("TCP（未走 P2P）"),
+            other => other.to_string(),
+        });
+        if self.fps > 0.0 {
+            parts.push(format!("{:.0} fps", self.fps));
+        }
+        if self.udp_rtt_ms > 0.0 {
+            parts.push(format!("{:.0} ms", self.udp_rtt_ms));
+        }
+        match self.mode.as_str() {
+            "video" => parts.push(String::from("视频")),
+            "blocks" => parts.push(String::from("块模式")),
+            _ => {}
+        }
+        parts.join(" · ")
+    }
+}
+
 /// 一次状态刷新需要的全部输入。
 #[derive(Clone, Debug, Default)]
 pub struct PanelStatus {
@@ -203,6 +247,8 @@ pub struct PanelStatus {
     pub raw: String,
     /// 远程视口进程是否在跑
     pub viewer_running: bool,
+    /// 远程视口最近的链路/帧率数据
+    pub viewer: Option<ViewerInfo>,
     /// 当前是否已登记开机自启
     pub autostart: bool,
 }
@@ -363,6 +409,16 @@ pub fn render_status(st: &PanelStatus, hint: Option<&str>) -> Vec<StatusLine> {
         String::from("未连接")
     };
     lines.push(StatusLine::labeled("远程连接", remote));
+
+    // 我连别人的那条链路（远程视口）：直接显示是不是 P2P、帧率多少
+    if st.viewer_running {
+        let summary = st
+            .viewer
+            .as_ref()
+            .map(|v| v.summary())
+            .unwrap_or_else(|| String::from("正在连接…"));
+        lines.push(StatusLine::labeled("远程画面", summary));
+    }
 
     // 自动修复次数只在异常时显示，避免噪音
     let restarts = parse_value(raw, "host.restarts")
@@ -1145,6 +1201,7 @@ host.exe_built=2026-01-01T00:00
         PanelStatus {
             raw: raw.to_string(),
             viewer_running: false,
+            viewer: None,
             autostart: false,
         }
     }
@@ -1253,6 +1310,42 @@ host.exe_built=2026-01-01T00:00
             assert!(hit(cx, cy).is_some(), "{name} 中心点没命中: {r:?}");
         }
         assert_eq!(hit(-5.0, -5.0), None);
+    }
+
+    #[test]
+    fn viewer_row_shows_p2p_path_and_fps() {
+        let mut st = status(&raw(""));
+        st.viewer_running = true;
+        st.viewer = Some(ViewerInfo {
+            path: String::from("relay_udp"),
+            fps: 27.4,
+            udp_rtt_ms: 74.0,
+            mode: String::from("blocks"),
+        });
+        let s = text_of(&render_status(&st, None));
+        assert!(s.contains("远程画面"), "{s}");
+        assert!(s.contains("P2P 中继"), "要明确告诉用户是 P2P: {s}");
+        assert!(s.contains("27 fps"), "{s}");
+        assert!(s.contains("74 ms"), "{s}");
+    }
+
+    #[test]
+    fn viewer_row_warns_when_tcp_fallback() {
+        let mut st = status(&raw(""));
+        st.viewer_running = true;
+        st.viewer = Some(ViewerInfo {
+            path: String::from("tcp"),
+            fps: 24.0,
+            ..ViewerInfo::default()
+        });
+        let s = text_of(&render_status(&st, None));
+        assert!(s.contains("TCP（未走 P2P）"), "{s}");
+    }
+
+    #[test]
+    fn viewer_row_hidden_when_viewer_closed() {
+        let st = status(&raw(""));
+        assert!(!text_of(&render_status(&st, None)).contains("远程画面"));
     }
 
     #[test]

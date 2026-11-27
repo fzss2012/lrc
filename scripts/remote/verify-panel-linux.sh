@@ -218,6 +218,10 @@ shot() { # 名字 [窗口 id] -> 打印 PPM 路径
   local wid=${2:-$WIN}
   local out="$SHOT_DIR/$name"
   if [ -z "$wid" ]; then return 1; fi
+  # 先激活/置顶：XGetImage 对被遮挡区域拿到的是屏幕像素（不是窗口自己的内容），
+  # 桌面上同时开着正式面板时，不置顶会截到别人的画面（实测两态截图一模一样）。
+  xdotool windowactivate --sync "$wid" 2>/dev/null || xdotool windowraise "$wid" 2>/dev/null
+  sleep 0.15
   xwd -id "$wid" -silent -out "$out.xwd" 2>/dev/null || return 1
   ffmpeg -v error -y -i "$out.xwd" "$out.png" >/dev/null 2>&1 || return 1
   ffmpeg -v error -y -i "$out.xwd" "$out.ppm" >/dev/null 2>&1 || return 1
