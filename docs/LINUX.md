@@ -114,3 +114,78 @@ powershell -NoProfile -File scripts\remote\linux-build.ps1 -CargoArgs "test -p l
 # 一键安装（构建 + 装 bin + systemd 用户服务）；只要一台屏时加 -Monitor
 powershell -NoProfile -File scripts\remote\install-linux-clients.ps1 -Monitor DP-1
 ```
+## 排障：远程键盘打不进去（IBus 抢键）
+
+**现象**：鼠标能正常操作、画面正常，但键盘完全没反应——打字、回车、方向键都没反应。
+**lrc 和 ToDesk 两个工具同时都这样**，说明不是远控软件的问题。
+
+### 根因
+
+GNOME 桌面默认输入法处于 **IBus + libpinyin（中文拼音）** 引擎时，XTEST 注入的按键会被
+IBus 的输入法预编辑层截获并缓存，不会送到应用。表现就是「按了没反应」，
+切回英文引擎的一瞬间，之前缓存的按键才一起提交（实测 `GOT:focusonlyafteribus`）。
+
+关键点：**输入法引擎状态是全局的**，它同时影响 lrc、ToDesk、VNC 等所有走 XTEST 注入的工具。
+
+### 诊断（30 秒）
+
+```bash
+# 1) 看当前 IBus 引擎——如果是 libpinyin/其他中文引擎，基本就中招了
+DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority ibus engine
+
+# 2) 看默认输入源顺序（第一项就是默认）
+gsettings get org.gnome.desktop.input-sources sources
+```
+
+典型「有问题」的配置：`[('xkb', 'cn'), ('ibus', 'libpinyin')]` —— 默认是 cn 布局 + 拼音引擎。
+
+### 修复
+
+```bash
+# 把英文设为第一输入源（默认），中文拼音保留为第二项，用户仍可用 Super+Space 切换
+gsettings set org.gnome.desktop.input-sources sources "[('xkb', 'us'), ('ibus', 'libpinyin')]"
+gsettings set org.gnome.desktop.input-sources current 0
+
+# 重启 ibus 让引擎与 gsettings 重新同步
+systemctl --user restart org.freedesktop.IBus.session.GNOME.service
+```
+
+验证：`ibus engine` 应输出 `xkb:us::eng`。
+
+### 验证方法（不依赖 lrc，排除法）
+
+```bash
+# 开个终端，用 XTEST 注入文字，看能否收到
+DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus \
+  gnome-terminal --title=VERIFY -- bash -c 'read -r l; echo "GOT:$l" > /tmp/verify.txt; sleep 30' &
+sleep 5
+W=$(DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority xdotool search --name VERIFY | tail -1)
+DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority xdotool windowactivate --sync $W
+DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority xdotool type --clearmodifiers 'hello123'
+DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority xdotool key --clearmodifiers Return
+sleep 2; cat /tmp/verify.txt   # 期望：GOT:hello123
+```
+
+### 已排除的原因（本次排查记录）
+
+| 怀疑点 | 实测结论 |
+|---|---|
+| XTEST 扩展缺失 | 排除：`xdpyinfo` 有 XTEST，`xinput list` 有 Virtual core XTEST keyboard |
+| 键盘被独占 grab | 排除：`XGrabKeyboard` 返回 `Success`，没人抢 |
+| 键盘布局错乱 | 排除：keymap 正常，`xdotool type` 能注入 |
+| 屏幕锁定 | 排除：`ScreenSaver.GetActive` = false |
+| 窗口无焦点 | 部分相关：焦点确实要正确，但焦点正确时仍打不进去 |
+| lrc 客户端 bug | 排除：debug 日志显示 `input -> Key` 正常发出；**ToDesk 同样失败** |
+| lrc host 未注入 | 排除：host debug 日志有 `输入注入 Key { scancode: ... }` |
+| **IBus 引擎 = libpinyin** | **根因**：A/B 对照可稳定复现 |
+
+### A/B 对照实验（结论来源）
+
+| 组 | IBus 引擎 | 注入 `aaa111` 的结果 |
+|---|---|---|
+| A | `libpinyin` | `GOT:啊啊啊11` —— 字母被当成拼音转成了汉字 |
+| B | `xkb:us::eng` | `GOT:bbb222` —— 完全正确 |
+| C | 再切回 `libpinyin` | `GOT:从此次33` —— 复现 |
+
+> 注意 A 组不是「没收到」而是「被转成了汉字」：拼音引擎会把 `aaa` 解释成拼音并在候选框中处理，
+> 字母被吃掉、只漏出数字。这也解释了为什么用户会觉得「完全打不进去」。

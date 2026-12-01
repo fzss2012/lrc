@@ -9,17 +9,20 @@
 //!   lrc-panel.exe --no-tray  关窗即退出（调试用）
 //!   lrc-panel.exe --reset-config  删除配置，下次运行重建默认模板
 
+mod devices;
 mod ui;
+mod viewer;
 
 use std::process::ExitCode;
 use std::thread;
-use std::time::Duration;
 
 use lrc_supervisor::{config_file, Daemon};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::GetLastError;
 use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+};
 
 fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -59,7 +62,10 @@ fn main() -> ExitCode {
             // ERROR_ALREADY_EXISTS：已有实例。把它的窗口叫到前台。
             let cls = windows::core::w!("lrc_panel_window_v3");
             let title = windows::core::w!("远程控制服务");
-            if let Ok(hwnd) = FindWindowW(PCWSTR::from_raw(cls.as_ptr()), PCWSTR::from_raw(title.as_ptr())) {
+            if let Ok(hwnd) = FindWindowW(
+                PCWSTR::from_raw(cls.as_ptr()),
+                PCWSTR::from_raw(title.as_ptr()),
+            ) {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
                 let _ = SetForegroundWindow(hwnd);
             }
@@ -83,35 +89,24 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let ipc_addr = cfg.ipc_addr();
-
-    // 2) 启动监督器：优先连已有实例；连不上就在本进程里起一个
-    if lrc_supervisor::ipc::call(ipc_addr, "ping", Duration::from_millis(600)).is_err() {
-        // 先试着看清是不是别的进程占着 IPC 端口
-        let mut daemon = Daemon::new(cfg);
-        thread::Builder::new()
-            .name("lrc-supervisor".to_string())
-            .spawn(move || {
-                if let Err(e) = daemon.run() {
-                    log::error!("监督器退出：{e}");
-                }
-            })
-            .expect("启动监督线程失败");
-        // 等 IPC 就绪
-        for _ in 0..50 {
-            if lrc_supervisor::ipc::call(ipc_addr, "ping", Duration::from_millis(200)).is_ok() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-    }
-
-    // 3) 跑窗口
-    match ui::run(ipc_addr, config_file::config_path(), !no_tray) {
-        Ok(()) => ExitCode::SUCCESS,
+    let (mut daemon, personal) = match Daemon::personal(cfg) {
+        Ok(pair) => pair,
         Err(e) => {
-            eprintln!("lrc-panel 失败：{e}");
-            ExitCode::FAILURE
+            ui::startup_error(&e);
+            return ExitCode::FAILURE;
         }
+    };
+    let worker = thread::spawn(move || daemon.run());
+    let result = ui::run(personal.clone(), config_file::config_path(), !no_tray);
+    let _ = personal.shutdown();
+    let backend = worker.join();
+    if let Err(e) = result {
+        ui::startup_error(&e);
+        return ExitCode::FAILURE;
     }
+    if !matches!(backend, Ok(Ok(()))) {
+        ui::startup_error("后台意外退出，请重新打开 LRC。");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }

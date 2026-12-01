@@ -12,7 +12,9 @@
 mod audio;
 mod auth;
 mod cli;
+mod integrity;
 mod input;
+mod managed;
 mod path;
 mod session;
 mod stats;
@@ -70,6 +72,17 @@ fn init_logger() {
 ///
 /// 路径优先级：P2P 直连 → relay → TCP（具体取舍见 crate::path）。
 fn serve(args: &Args) -> Result<(), String> {
+    // 进程完整性级别（UIPI 边界）：只读一次，进 --stats 也进日志。
+    // medium = 普通用户启动 → 任务管理器/UAC 窗口点不动；high = 已提权。
+    let integrity = integrity::current();
+    if integrity.is_elevated() {
+        log::info!("进程完整性：{}（已提权，可以操作高完整性窗口）", integrity.label());
+    } else {
+        log::warn!(
+            "进程完整性：{}（未提权：任务管理器 / UAC 等窗口会拒绝输入，需要时请以管理员身份运行）",
+            integrity.label()
+        );
+    }
     // direct/relay 模式失败即报错，不需要 TCP 监听；auto/off 需要 TCP 兜底
     let need_tcp = path::need_tcp_listener(args.p2p, args.signal);
     let listener = if need_tcp {
@@ -110,15 +123,32 @@ fn serve(args: &Args) -> Result<(), String> {
         (None, _) => log::info!("未配置 --signal：只走 TCP"),
     }
 
+    let managed = args.managed.then(managed::Managed::start);
+    let managed_links = if managed.is_some() {
+        Some(path::managed_links(
+            listener.as_ref(),
+            args.signal,
+            args.room,
+            args.p2p,
+        )?)
+    } else {
+        None
+    };
     let mut nonce_seq: u64 = 0;
     let mut accepted: u64 = 0;
     loop {
-        let link = match path::acquire_link(&path::LinkConfig {
-            listener: listener.as_ref(),
-            signal: args.signal,
-            room: args.room,
-            p2p: args.p2p,
-        }) {
+        let incoming = if let Some(links) = &managed_links {
+            links.recv().map_err(|_| String::from("接入线程已退出"))
+        } else {
+            path::acquire_link(&path::LinkConfig {
+                listener: listener.as_ref(),
+                signal: args.signal,
+                room: args.room,
+                p2p: args.p2p,
+            })
+            .map(|link| (link, None))
+        };
+        let (link, slot) = match incoming {
             Ok(l) => l,
             Err(e) => {
                 if path::can_retry(args.p2p) && listener.is_some() {
@@ -134,9 +164,10 @@ fn serve(args: &Args) -> Result<(), String> {
         let path_name = link.path;
         log::info!("第 {accepted} 条链路接入：path={path_name}");
 
-        if let Err(e) = session::run(link, args, nonce_seq) {
+        if let Err(e) = session::run(link, args, nonce_seq, integrity, managed.as_deref()) {
             log::error!("会话异常结束：{e}");
         }
+        drop(slot);
         log::info!("第 {accepted} 条链路结束（path={path_name}），继续接入");
     }
 }

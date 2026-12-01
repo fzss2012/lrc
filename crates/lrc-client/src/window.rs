@@ -31,11 +31,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowRect, KillTimer, LoadCursorW,
-    PostQuitMessage, RegisterClassW, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, TranslateMessage, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWL_STYLE,
     GWLP_USERDATA, HICON, IDC_ARROW, MSG, SetCursor, SetWindowTextW, SW_SHOWNORMAL,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, WM_CREATE, WM_DESTROY,
-    WM_ERASEBKGND, WM_KEYDOWN,
+    WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN,
     WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE,
     WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
@@ -63,6 +63,21 @@ fn window_class() -> PCWSTR {
 /// 创建窗口、启动接收线程、跑消息循环，直到窗口销毁。
 pub fn run(cfg: &Config) -> anyhow::Result<()> {
     let shared = Arc::new(Shared::new());
+    if cfg.grant.is_some() {
+        let control = shared.clone();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::stdin().lock().lines() {
+                match line {
+                    Ok(line) if line == "ended" => control.end_by_remote(),
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            // The panel owns this viewport and its session allocation.
+            std::process::exit(0);
+        });
+    }
     let mut app = Box::new(AppState::new(shared.clone(), cfg));
     let app_ptr: *mut AppState = &mut *app;
 
@@ -133,7 +148,11 @@ fn create_window(app_ptr: *mut AppState, cfg: &Config) -> anyhow::Result<HWND> {
     }
 
     // 让"客户区"正好是 1280x720（窗口边框/标题栏额外占的那圈不算）。
-    let style = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+    let style = if cfg.grant.is_some() {
+        WS_OVERLAPPEDWINDOW
+    } else {
+        WS_OVERLAPPEDWINDOW | WS_VISIBLE
+    };
     let mut frame = RECT {
         left: 0,
         top: 0,
@@ -162,9 +181,11 @@ fn create_window(app_ptr: *mut AppState, cfg: &Config) -> anyhow::Result<HWND> {
     }
     .map_err(|e| anyhow::anyhow!("CreateWindowExW 失败: {e}"))?;
 
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
-        let _ = UpdateWindow(hwnd);
+    if cfg.grant.is_none() {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+            let _ = UpdateWindow(hwnd);
+        }
     }
     Ok(hwnd)
 }
@@ -310,6 +331,8 @@ struct AppState {
     shared: Arc<Shared>,
     /// 命令行给的基础标题（重连/错误提示在它后面加后缀）
     base_title: String,
+    managed: bool,
+    shown: bool,
     /// 当前已经设到窗口上的标题（避免每 tick 都 SetWindowText）
     title_applied: String,
     /// 窗口内叠加的状态提示（重连中/认证失败）；None = 不显示
@@ -366,6 +389,8 @@ impl AppState {
             hwnd: HWND(std::ptr::null_mut()),
             shared,
             base_title: cfg.title.clone(),
+            managed: cfg.grant.is_some(),
+            shown: cfg.grant.is_none(),
             title_applied: cfg.title.clone(),
             status_text: None,
             pending_switch_vk: None,
@@ -976,11 +1001,28 @@ impl AppState {
     /// - 认证失败：标题显示原因，窗口内叠加一行提示（不再弹 MessageBox 阻塞）。
     fn sync_status(&mut self) {
         let status = self.shared.status();
+        if !self.shown && self.managed {
+            match &status {
+                ConnStatus::Connected => {
+                    self.shown = true;
+                    let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWNORMAL) };
+                }
+                ConnStatus::Terminal { .. } => {
+                    let _ =
+                        unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+                }
+                ConnStatus::Reconnecting { .. } => {}
+            }
+        }
         let (desired, overlay) = match &status {
             ConnStatus::Terminal { message } => (
                 format!("{} — {message}", self.base_title),
                 Some(message.clone()),
             ),
+            ConnStatus::Reconnecting { .. } if self.managed => {
+                let text = format!("正在重新连接{}（关闭窗口可取消）", self.base_title);
+                (text.clone(), Some(text))
+            }
             ConnStatus::Reconnecting { attempt } => (
                 format!("{} — 重连中(第 {attempt} 次)", self.base_title),
                 Some(format!("连接断开，重连中（第 {attempt} 次）…")),

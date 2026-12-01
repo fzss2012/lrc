@@ -408,6 +408,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lrc-directory"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "lrc-host"
 version = "0.1.0"
 dependencies = [
@@ -454,6 +461,7 @@ version = "0.1.0"
 dependencies = [
  "env_logger",
  "log",
+ "lrc-directory",
  "lrc-supervisor",
  "windows",
 ]
@@ -490,15 +498,19 @@ version = "0.1.0"
 dependencies = [
  "env_logger",
  "log",
+ "lrc-directory",
+ "windows",
 ]
 
 [[package]]
 name = "lrc-transport"
 version = "0.1.0"
 dependencies = [
+ "hmac",
  "log",
  "lrc-proto",
  "lrc-udp",
+ "sha2",
  "thiserror",
 ]
 

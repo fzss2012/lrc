@@ -18,6 +18,7 @@ pub use message::{
     MSG_SELECT_DISPLAY, MSG_SERVER_HELLO, MSG_VIDEO_ACK, MSG_VIDEO_AU, MSG_VIDEO_FRAME,
 };
 pub use wire::{ProtoError, Reader, Writer};
+pub use message::SessionRoute;
 
 /// 协议版本。握手双方都必须一致。
 pub const PROTO_VERSION: u16 = 1;
@@ -48,9 +49,16 @@ pub mod frame_flags {
 }
 
 /// AuthResult.reason
+///
+/// 这些值是**信息性**的：客户端用它决定「提示什么、要不要重连」。
+/// 0–3 是握手期的原因，4 是「握手通过了，但服务端现在没法工作」
+/// （采集器打不开、桌面格式不支持等）——这种既不是密码问题也不是限流，
+/// 不能复用 3（客户端会显示「尝试过于频繁」并放弃重连，误导性极强）。
 pub mod auth_reason {
     pub const OK: u8 = 0;
     pub const BAD_PASSWORD: u8 = 1;
     pub const VERSION_MISMATCH: u8 = 2;
     pub const RATE_LIMITED: u8 = 3;
+    /// 服务端环境暂不可用（采集失败 / 桌面不支持），换台机器或调整后再试。
+    pub const SERVER_UNAVAILABLE: u8 = 4;
 }

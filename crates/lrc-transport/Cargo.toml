@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+hmac.workspace = true
+sha2.workspace = true
 lrc-proto.workspace = true
 lrc-udp.workspace = true
 log.workspace = true

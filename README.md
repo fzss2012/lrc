@@ -37,6 +37,15 @@
 
 ## 快速开始
 
+Windows 面板支持用一个个人账号连接自己的多台电脑。先部署账号与设备目录，再把同一次构建生成的 `lrc-panel.exe`、`lrc-host.exe`、`lrc-client.exe` 放到每台电脑的同一目录。在两端打开面板并登录，从「我的其他电脑」选中对方，点击「连接」。[账号与目录部署](docs/PERSONAL-DIRECTORY-DEPLOY.md) · [面板使用说明](docs/USAGE.md#个人账号面板)
+
+```powershell
+cargo build --release --locked -p lrc-panel -p lrc-host -p lrc-client
+target\release\lrc-panel.exe
+```
+
+独立运行主控端和被控端时，也可以按地址连接。
+
 ```powershell
 cargo build --release
 # 被控端（需要能看到桌面/被采集的屏）

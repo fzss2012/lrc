@@ -1,0 +1,21 @@
+[Unit]
+Description=LRC personal device directory
+After=network.target
+
+[Service]
+User=lrc-directory
+Group=lrc-directory
+StateDirectory=lrc-directory
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/bin/python3 /opt/lrc-directory/directory.py --db /var/lib/lrc-directory/accounts.sqlite serve
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_INET AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

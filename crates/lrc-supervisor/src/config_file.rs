@@ -17,20 +17,29 @@ pub const DEFAULT_TEMPLATE: &str = concat!(
     "#  改完请关掉程序再重新打开，设置才会生效", "\n",
     "# ============================================", "\n",
     "", "\n",
-    "# 连接密码：对方连接时需要输入这个密码", "\n",
-    "# 建议改成你自己记得住的密码，不要用默认的 1234", "\n",
-    "password=1234", "\n",
-    "", "\n",
     "# 本机端口，一般不用改", "\n",
     "listen_port=7805", "\n",
+    "# 有可拨的 TCP 地址时配置监听 IP 与对外地址，如 192.168.1.3:7805", "\n",
+    "listen_ip=127.0.0.1", "\n",
+    "public_tcp=", "\n",
     "", "\n",
     "# 采集哪块屏幕（多显示器时：主屏填 0，第二块填 1）", "\n",
     "display=0", "\n",
     "", "\n",
-    "# 远程中转服务器的 SSH 主机名", "\n",
-    "# 也就是「对方通过哪台服务器找到这台电脑」", "\n",
-    "# 不需要远程连接就留空", "\n",
-    "ssh_host=yanfa2", "\n",
+    "# 可选的 SSH 反向转发，填本机 SSH 配置中的主机名", "\n",
+    "ssh_host=", "\n",
+    "# 可选：给其他电脑拨入的 SSH 转发地址，需服务器允许 GatewayPorts", "\n",
+    "public_tunnel=", "\n",
+    "", "\n",
+    "# 目录为每台设备分配信令房间；auto 优先尝试 UDP 直连与中继", "\n",
+    "# off 使用配置的 TCP 或 SSH 入口，direct 使用 UDP 直连，relay 使用 UDP 中继", "\n",
+    "p2p=auto", "\n",
+    "", "\n",
+    "# 画面编码：auto=有 N 卡就用硬编 / off=只用普通模式（最省事，兼容性最好）", "\n",
+    "video=auto", "\n",
+    "", "\n",
+    "# 是否传声音", "\n",
+    "audio=on", "\n",
     "", "\n",
     "# SSH 配置文件路径", "\n",
     "# 留空 = 自动使用 ~/.ssh/config", "\n",
@@ -104,8 +113,16 @@ pub fn parse(text: &str) -> Result<Config, String> {
     let mut ssh_host = String::new();
     let mut ssh_config = String::new();
     let mut listen_port = crate::config::DEFAULT_HOST_PORT;
+    let mut listen_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
     let mut remote_port = crate::config::DEFAULT_REMOTE_PORT;
     let mut ipc_port = crate::config::DEFAULT_IPC_PORT;
+    let mut signal: Option<String> = None;
+    let mut room = crate::config::DEFAULT_ROOM;
+    let mut p2p = String::from("auto");
+    let mut video = String::from("auto");
+    let mut video_bitrate = crate::config::DEFAULT_VIDEO_BITRATE;
+    let mut audio = true;
+    let mut budget_bps: u32 = 0;
 
     for (i, line) in text.lines().enumerate() {
         let line = line.trim();
@@ -119,18 +136,61 @@ pub fn parse(text: &str) -> Result<Config, String> {
         match k {
             "password" => password = v.to_string(),
             "listen_port" => listen_port = v.parse().map_err(|_| format!("第 {} 行 listen_port 非法", i + 1))?,
+            "listen_ip" => listen_ip = v.parse().map_err(|_| format!("第 {} 行 listen_ip 非法", i + 1))?,
+            "public_tcp" => cfg.public_tcp = (!v.is_empty()).then(|| v.to_owned()),
+            "public_tunnel" => cfg.public_tunnel = (!v.is_empty()).then(|| v.to_owned()),
             "remote_port" => remote_port = v.parse().map_err(|_| format!("第 {} 行 remote_port 非法", i + 1))?,
             "ipc_port" => ipc_port = v.parse().map_err(|_| format!("第 {} 行 ipc_port 非法", i + 1))?,
             "display" => cfg.display = v.parse().map_err(|_| format!("第 {} 行 display 非法", i + 1))?,
             "ssh_host" => ssh_host = v.to_string(),
             "ssh_config" => ssh_config = v.to_string(),
+            "signal" => {
+                signal = if v.is_empty() {
+                    None
+                } else {
+                    if v.parse::<std::net::SocketAddr>().is_err() {
+                        return Err(format!("第 {} 行 signal 需要 IP:端口 形式: {v}", i + 1));
+                    }
+                    Some(v.to_string())
+                };
+            }
+            "room" => room = v.parse().map_err(|_| format!("第 {} 行 room 非法", i + 1))?,
+            "p2p" => {
+                if !crate::config::P2P_MODES.contains(&v) {
+                    return Err(format!("第 {} 行 p2p 只能是 auto/off/direct/relay: {v}", i + 1));
+                }
+                p2p = v.to_string();
+            }
+            "video" => {
+                if !crate::config::VIDEO_MODES.contains(&v) {
+                    return Err(format!("第 {} 行 video 只能是 auto/off/hevc/h264: {v}", i + 1));
+                }
+                video = v.to_string();
+            }
+            "video_bitrate" => {
+                video_bitrate = v.parse().map_err(|_| format!("第 {} 行 video_bitrate 非法", i + 1))?;
+            }
+            "audio" => {
+                audio = match v {
+                    "on" | "true" | "1" => true,
+                    "off" | "false" | "0" => false,
+                    _ => return Err(format!("第 {} 行 audio 只能是 on/off: {v}", i + 1)),
+                };
+            }
+            "budget_bps" => {
+                budget_bps = v.parse().map_err(|_| format!("第 {} 行 budget_bps 非法", i + 1))?;
+            }
             other => return Err(format!("第 {} 行未知配置项 {other}", i + 1)),
         }
     }
-    if password.is_empty() {
-        return Err(String::from("配置里 password 不能为空"));
-    }
     cfg.password = password;
+    cfg.signal = signal;
+    cfg.room = room;
+    cfg.p2p = p2p;
+    cfg.video = video;
+    cfg.video_bitrate = video_bitrate;
+    cfg.audio = audio;
+    cfg.budget_bps = budget_bps;
 
     // 单 exe 模式下没有 --host-exe 参数：默认取面板自己所在目录的 lrc-host.exe。
     // 必须是绝对路径，否则 identify() 会拿相对路径去读、拿不到身份，
@@ -142,7 +202,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
             }
         }
     }
-    cfg.listen = format!("127.0.0.1:{listen_port}");
+    cfg.listen = std::net::SocketAddr::new(listen_ip, listen_port).to_string();
     cfg.ipc_port = ipc_port;
 
     if !ssh_host.is_empty() {
@@ -171,13 +231,42 @@ mod tests {
     #[test]
     fn template_parses_into_defaults() {
         let cfg = parse(DEFAULT_TEMPLATE).expect("默认模板必须能解析");
-        assert_eq!(cfg.password, "1234");
+        assert!(cfg.password.is_empty());
         assert_eq!(cfg.listen, "127.0.0.1:7805");
         assert_eq!(cfg.ipc_port, 17899);
-        let t = cfg.tunnel.expect("模板里有 ssh_host");
-        assert_eq!(t.ssh_host, "yanfa2");
-        assert_eq!(t.remote_port, 17800);
-        assert_eq!(t.local_port, 7805);
+        assert!(cfg.tunnel.is_none());
+        // 模板里 signal 留空 = 默认不启用 P2P，老用户升级后零行为变化
+        assert!(cfg.signal.is_none());
+        assert_eq!(cfg.p2p, "auto");
+        assert_eq!(cfg.video, "auto");
+        assert!(cfg.audio);
+        assert_eq!(cfg.budget_bps, 0);
+    }
+
+    #[test]
+    fn signal_and_switches_parse_into_config() {
+        let text = "password=p\nsignal=1.2.3.4:7801\nroom=7\np2p=relay\nvideo=off\naudio=off\nbudget_bps=3000000\n";
+        let cfg = parse(text).expect("应能解析");
+        assert_eq!(cfg.signal.as_deref(), Some("1.2.3.4:7801"));
+        assert_eq!(cfg.room, 7);
+        assert_eq!(cfg.p2p, "relay");
+        assert_eq!(cfg.video, "off");
+        assert!(!cfg.audio);
+        assert_eq!(cfg.budget_bps, 3_000_000);
+        assert!(cfg.p2p_enabled(), "signal 给了、p2p 不是 off 就该启用 P2P");
+    }
+
+    #[test]
+    fn bad_signal_format_is_rejected() {
+        let e = parse("password=p\nsignal=not-an-addr\n").unwrap_err();
+        assert!(e.contains("signal"), "错误信息要提到字段名: {e}");
+    }
+
+    #[test]
+    fn bad_enum_values_are_rejected() {
+        assert!(parse("password=p\np2p=maybe\n").is_err());
+        assert!(parse("password=p\nvideo=vp9\n").is_err());
+        assert!(parse("password=p\naudio=please\n").is_err());
     }
 
     #[test]
@@ -218,7 +307,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_password_is_rejected() {
-        assert!(parse("password=\n").is_err());
+    fn account_mode_does_not_require_a_device_password() {
+        assert!(parse("password=\n").unwrap().password.is_empty());
     }
 }

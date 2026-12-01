@@ -15,3 +15,7 @@ path = "src/bin/lrc-ctl.rs"
 [dependencies]
 log.workspace = true
 env_logger.workspace = true
+lrc-directory = { path = "../lrc-directory" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Security_Credentials", "Win32_System_JobObjects"] }

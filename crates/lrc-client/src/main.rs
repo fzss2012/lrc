@@ -29,8 +29,21 @@ fn main() -> ExitCode {
         }
     }
 
-    let env_password = std::env::var("LRC_PASSWORD").ok();
-    let cfg = match cli::Config::parse_with(std::env::args().skip(1), env_password.as_deref()) {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let parsed = if args.first().is_some_and(|arg| arg == "--managed") {
+        let title = match &args[1..] {
+            [flag, name] if flag == "--title" => name.as_str(),
+            _ => return ExitCode::from(2),
+        };
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).is_err() {
+            return ExitCode::FAILURE;
+        }
+        cli::managed_config(title, &line).map(cli::Parsed::Run)
+    } else {
+        cli::Config::parse_with(args, std::env::var("LRC_PASSWORD").ok().as_deref())
+    };
+    let cfg = match parsed {
         Ok(cli::Parsed::Run(cfg)) => cfg,
         Ok(cli::Parsed::Help) => {
             print!("{}", cli::USAGE);
@@ -43,7 +56,12 @@ fn main() -> ExitCode {
     };
 
     match window::run(&cfg) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => {
+            if cfg.grant.is_some() {
+                println!("closed");
+            }
+            ExitCode::SUCCESS
+        }
         Err(e) => {
             eprintln!("lrc-client 失败：{e:#}");
             ExitCode::FAILURE

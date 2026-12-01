@@ -68,6 +68,11 @@ fn now_ms() -> u64 {
 }
 
 /// SysV 共享内存的最小 FFI（不引 libc crate，直接链 glibc 的符号）。
+///
+/// **只在 Linux 上声明真符号**：shmget/shmat/shmdt/shmctl 是 glibc 特有的，
+/// 在 Windows/macOS 上链接会直接 LNK2019「无法解析的外部符号」，把整个 workspace
+/// 的 cargo build --workspace 拖垮（X11 采集本来就只在 Linux 上跑）。
+#[cfg(target_os = "linux")]
 mod sysv {
     use std::ffi::c_void;
 
@@ -82,6 +87,30 @@ mod sysv {
     pub const IPC_PRIVATE: i32 = 0;
     pub const IPC_CREAT: i32 = 0o1000;
     pub const IPC_RMID: i32 = 0;
+}
+
+/// 非 Linux：提供同样签名的桩，永不成功。这样 ShmSegment 的 Drop 照样能编译，
+/// 但链接期不会再去找 glibc 的符号；try_init_shm 在非 Linux 上直接返回 None。
+#[cfg(not(target_os = "linux"))]
+mod sysv {
+    use std::ffi::c_void;
+
+    pub const IPC_PRIVATE: i32 = 0;
+    pub const IPC_CREAT: i32 = 0o1000;
+    pub const IPC_RMID: i32 = 0;
+
+    pub unsafe fn shmget(_key: i32, _size: usize, _shmflg: i32) -> i32 {
+        -1
+    }
+    pub unsafe fn shmat(_shmid: i32, _shmaddr: *const c_void, _shmflg: i32) -> *mut c_void {
+        std::ptr::null_mut()
+    }
+    pub unsafe fn shmdt(_shmaddr: *const c_void) -> i32 {
+        -1
+    }
+    pub unsafe fn shmctl(_shmid: i32, _cmd: i32, _buf: *mut c_void) -> i32 {
+        -1
+    }
 }
 
 /// MIT-SHM 共享段：GetImage 直接写进这块内存，省掉 X socket 上的 16 MB 传输。
@@ -367,6 +396,7 @@ impl X11Capturer {
 }
 
 /// 尝试建立 MIT-SHM 段；任何一步失败都返回 None（调用方自动回退 GetImage）。
+#[cfg(target_os = "linux")]
 fn try_init_shm(conn: &RustConnection, size: usize) -> Option<ShmSegment> {
     let ver = match conn.shm_query_version().ok()?.reply() {
         Ok(v) => v,
@@ -429,6 +459,13 @@ fn try_init_shm(conn: &RustConnection, size: usize) -> Option<ShmSegment> {
         ptr: ptr as *mut u8,
         size,
     })
+}
+
+/// 非 Linux：没有 SysV 共享内存，始终回退普通 GetImage。
+#[cfg(not(target_os = "linux"))]
+fn try_init_shm(_conn: &RustConnection, size: usize) -> Option<ShmSegment> {
+    log::debug!("非 Linux 平台：跳过 MIT-SHM（{size} 字节），走普通 GetImage");
+    None
 }
 
 /// 慢路径：按行/像素拷（行有 padding 或位深不是 32 时走这里）。

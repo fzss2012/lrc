@@ -24,6 +24,8 @@ pub mod config_file;
 pub mod daemon;
 pub mod exe;
 pub mod ipc;
+pub mod personal;
+mod personal_store;
 pub mod probe;
 pub mod status;
 

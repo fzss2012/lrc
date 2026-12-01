@@ -14,6 +14,13 @@ pub const MAC_LEN: usize = 32;
 /// nonce 的字节数。
 pub const NONCE_LEN: usize = 16;
 
+pub fn session_nonce() -> Result<[u8; NONCE_LEN], windows::core::Error> {
+    use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+    let mut nonce = [0u8; NONCE_LEN];
+    unsafe { BCryptGenRandom(None, &mut nonce, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.ok()?;
+    Ok(nonce)
+}
+
 /// 鉴权过程里的错误（正常流程下不应出现）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthError {
@@ -71,6 +78,32 @@ pub fn verify(
 ) -> Result<bool, AuthError> {
     let expect = compute_mac(password, nonce_c, nonce_s)?;
     Ok(ct_eq(&expect, got))
+}
+
+/// 连续鉴权失败计数（单流 host：用来给暴力破解加退避）。
+static AUTH_FAILURES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// 记一次鉴权失败（密码错 / 版本不符 / 握手垃圾都算）。
+pub fn note_auth_failure() {
+    AUTH_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 鉴权成功：清零退避。
+pub fn note_auth_success() {
+    AUTH_FAILURES.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 下一次 accept 之前要等多久（防止弱口令被在线暴力试）。
+///
+/// 前 3 次不加延迟（正常的输错密码不该被罚），之后指数退避 1/2/4/8 秒封顶。
+/// host 是单流的，所以这条退避直接卡住所有后续连接——正是想要的效果。
+pub fn auth_backoff() -> std::time::Duration {
+    let n = AUTH_FAILURES.load(std::sync::atomic::Ordering::Relaxed);
+    if n <= 3 {
+        return std::time::Duration::ZERO;
+    }
+    let secs = 1u64 << (n - 4).min(3);
+    std::time::Duration::from_secs(secs)
 }
 
 /// 生成服务端 nonce。
@@ -157,6 +190,30 @@ mod tests {
         let c = make_nonce(8);
         assert_ne!(a, b);
         assert_ne!(b, c);
+    }
+
+    #[test]
+    fn backoff_is_zero_for_normal_typos_then_grows() {
+        // 单独用一个进程内计数器不能直接重置（它是全局的），所以这里只验语义：
+        // 前几次不罚、之后单调增长且有上限。用 saturating 断言避免和别的用例抢状态。
+        note_auth_success();
+        assert_eq!(auth_backoff(), std::time::Duration::ZERO);
+        for _ in 0..3 {
+            note_auth_failure();
+        }
+        assert_eq!(auth_backoff(), std::time::Duration::ZERO, "前 3 次输错不该罚");
+        note_auth_failure();
+        assert_eq!(auth_backoff(), std::time::Duration::from_secs(1));
+        note_auth_failure();
+        assert_eq!(auth_backoff(), std::time::Duration::from_secs(2));
+        note_auth_failure();
+        assert_eq!(auth_backoff(), std::time::Duration::from_secs(4));
+        for _ in 0..10 {
+            note_auth_failure();
+        }
+        assert_eq!(auth_backoff(), std::time::Duration::from_secs(8), "退避要封顶");
+        note_auth_success();
+        assert_eq!(auth_backoff(), std::time::Duration::ZERO, "成功一次就清零");
     }
 
     #[test]

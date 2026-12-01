@@ -17,6 +17,7 @@ members = [
     "crates/lrc-relay",
     "crates/lrc-supervisor",
     "crates/lrc-panel",
+    "crates/lrc-directory",
 ]
 
 [workspace.package]
@@ -39,6 +40,7 @@ lrc-udp = { path = "crates/lrc-udp" }
 lrc-relay = { path = "crates/lrc-relay" }
 lrc-supervisor = { path = "crates/lrc-supervisor" }
 lrc-panel = { path = "crates/lrc-panel" }
+lrc-directory = { path = "crates/lrc-directory" }
 
 anyhow = "1"
 thiserror = "2"
@@ -51,7 +53,9 @@ windows = { version = "0.62", features = [
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_System_SystemInformation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",

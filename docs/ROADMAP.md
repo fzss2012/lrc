@@ -43,6 +43,18 @@
 - [ ] LTR / 丢包时重发缓存帧，而不是请求 IDR
 - [ ] 剪贴板
 
+## M5 被控端产品化（本轮完成）
+
+- [x] Windows 上 `cargo build/test --workspace` 恢复绿（`lrc-linux` 的 SysV shm FFI 按 `target_os` 门控）
+- [x] 面板（单 exe）拉起的 host 带全量开关：`--signal/--room/--p2p/--video/--video-bitrate/--audio/--budget-bps`
+      （`Config::host_args()`，有单测；之前面板出来的 host 只有 TCP + 隧道，M4 能力完全闲置）
+- [x] 锁屏 / UAC 安全桌面 / 切换用户：DXGI `ACCESS_LOST` 进入挂起态每秒重试，解锁后整帧重同步，
+      **不再**按"连败 N 次"结束会话
+- [x] TCP 路径补「对端静默」判死（默认 30s，`LRC_TCP_DEAD_MS` 可调），与 UDP 的 `DEAD_AFTER` 对齐
+- [x] 完整性级别进 `--stats` 的 `integrity=` 与启动日志；UIPI 拒绝输入时告警一次并给提权提示
+- [x] 连续鉴权失败退避（前 3 次不罚，之后 1/2/4/8s），弱口令在线爆破被压到每分钟个位数
+- [x] `AuthResult.reason` 新增 4 = `SERVER_UNAVAILABLE`（采集器起不来不再误报成"被限流"）
+
 ## M4 传输层（已按自研方案完成 —— 没用 QUIC/ICE，而是更轻的等价物）
 
 - [x] 可靠有序 UDP 消息传输（`lrc-udp`：分片/ACK/NACK/RTO 重传/保活，语义等价 TCP 流）

@@ -26,7 +26,8 @@ use std::net::SocketAddr;
 use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
 
 use crate::audio::AudioSink;
-use crate::cli::{Config, P2pMode};
+use crate::cli::{Config, Grant, P2pMode};
+use lrc_transport::account::{self, Role};
 use crate::state::{
     backoff_delay, host_clock_ms, BlockUpdate, ConnStatus, CursorShapeOwned, Shared,
     VideoFrameUpdate,
@@ -36,6 +37,7 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// 会话结束原因（供重连逻辑判断）。
 enum SessionEnd {
+    Ended,
     /// 窗口关闭，接收线程直接退出
     Quit,
     /// 连接断了（可以重连）
@@ -52,6 +54,8 @@ enum HandshakeError {
 
 /// 建连参数：TCP 兜底地址 + P2P 信令。
 struct ConnParams {
+    grant: Option<Grant>,
+    target_name: String,
     /// TCP 直连地址（--connect；没给时 P2P 失败就没有兜底）
     tcp_addr: Option<String>,
     /// relay 信令地址（--signal；None = 不启用 P2P）
@@ -71,12 +75,14 @@ enum P2pPath {
     Udp,
     /// TCP 直连（最终兜底）
     Tcp,
+    Tunnel,
 }
 
 fn path_label(kind: P2pPath) -> &'static str {
     match kind {
         P2pPath::Udp => "p2p/udp",
         P2pPath::Tcp => "tcp",
+        P2pPath::Tunnel => "ssh_tunnel",
     }
 }
 
@@ -87,13 +93,15 @@ fn attempt_order(p2p_enabled: bool, preferred: P2pPath) -> Vec<P2pPath> {
     }
     match preferred {
         P2pPath::Udp => vec![P2pPath::Udp, P2pPath::Tcp],
-        P2pPath::Tcp => vec![P2pPath::Tcp, P2pPath::Udp],
+        P2pPath::Tcp | P2pPath::Tunnel => vec![P2pPath::Tcp, P2pPath::Udp],
     }
 }
 
 /// 启动接收线程：连接 → 握手 → 收流；断线自动退避重连，直到窗口关闭。
 pub fn spawn(cfg: &Config, shared: Arc<Shared>) -> io::Result<()> {
     let params = ConnParams {
+        grant: cfg.grant.clone(),
+        target_name: cfg.title.clone(),
         tcp_addr: cfg.connect.clone(),
         signal: cfg.signal.clone(),
         room: cfg.room,
@@ -109,18 +117,50 @@ pub fn spawn(cfg: &Config, shared: Arc<Shared>) -> io::Result<()> {
 }
 
 /// 用 lrc-relay 建立 UDP 链路：打洞成功 = direct_udp，失败自动 relay_udp。
-fn open_udp(signal: &str, room: u32, mode: P2pMode) -> Result<(LinkWriter, LinkReader), String> {
-    let relay: SocketAddr = signal
-        .parse()
-        .map_err(|e| format!("--signal 地址非法（{signal}）：{e}"))?;
-    // --p2p relay：不打洞，直接让 establish 走 relay（punch 超时给 0）
-    let punch_timeout = match mode {
-        P2pMode::Relay => Duration::from_millis(0),
-        _ => Duration::from_secs(2),
+fn open_udp(
+    signal: &str,
+    room: u32,
+    mode: P2pMode,
+    deadline: Option<Instant>,
+) -> Result<(LinkWriter, LinkReader), String> {
+    let relay: SocketAddr = signal.parse().map_err(|e| format!("信令地址无效：{e}"))?;
+    let punch = if mode == P2pMode::Relay {
+        Duration::ZERO
+    } else {
+        Duration::from_secs(2)
     };
-    let established =
-        lrc_relay::establish(false, relay, room, None, Duration::from_secs(2), punch_timeout)
-            .map_err(|e| format!("P2P 建立失败：{e}"))?;
+    let established = match deadline {
+        None => lrc_relay::establish(false, relay, room, None, Duration::from_secs(2), punch),
+        Some(until) => {
+            let mut client = lrc_relay::ClientSession::connect_until(
+                relay,
+                room,
+                None,
+                until.min(Instant::now() + Duration::from_secs(3)),
+            )
+            .map_err(|e| e.to_string())?;
+            let result = client
+                .punch(punch.min(until.saturating_duration_since(Instant::now())))
+                .map_err(|e| e.to_string())?;
+            let (peer_mode, direct_peer) = match result {
+                lrc_relay::PunchResult::Direct(peer) => (PeerMode::Direct, Some(peer)),
+                lrc_relay::PunchResult::Failed => (
+                    PeerMode::Relay {
+                        relay,
+                        src_tag: client.tag(),
+                        dst_tag: lrc_relay::RELAY_DST_TAG_ROOM,
+                    },
+                    None,
+                ),
+            };
+            Ok(lrc_relay::Established {
+                socket: client.take_socket(),
+                mode: peer_mode,
+                direct_peer,
+            })
+        }
+    }
+    .map_err(|e| format!("P2P 建立失败：{e}"))?;
     if mode == P2pMode::Direct && established.mode != PeerMode::Direct {
         return Err(String::from("--p2p direct 要求打洞成功，但已降级 relay"));
     }
@@ -136,91 +176,101 @@ fn open_udp(signal: &str, room: u32, mode: P2pMode) -> Result<(LinkWriter, LinkR
 ///
 /// 路径优先级：上次成功的路径先试（P2P 成功过就继续 P2P），失败再降级；
 /// `--signal` 没给或 `--p2p off` 时只有 TCP。
-fn supervise(
-    params: ConnParams,
-    audio_on: bool,
-    audio_dump: Option<String>,
-    shared: &Arc<Shared>,
-) {
+fn supervise(params: ConnParams, audio_on: bool, audio_dump: Option<String>, shared: &Arc<Shared>) {
     let p2p_enabled = params.signal.is_some() && params.p2p.enabled();
-    // 没给 --connect：P2P 失败就没有 TCP 兜底了，要提前说清楚
-    if params.tcp_addr.is_none() {
-        log::warn!("未给 --connect：P2P 失败后无法回退 TCP");
-    }
+    let managed = params.grant.is_some();
+    let new_deadline = || managed.then(|| Instant::now() + Duration::from_secs(30));
+    let mut deadline = new_deadline();
     let mut attempt: u32 = 0;
     let mut ever_connected = false;
-    // 上次成功的路径：P2P 可用时先试 P2P
     let mut preferred = if p2p_enabled {
         P2pPath::Udp
     } else {
         P2pPath::Tcp
     };
-    // 音频线程跟进程同寿命（跨重连保留设备）；--audio off 时是 None
     let mut audio = AudioSink::start(audio_on, shared.clone(), audio_dump);
     loop {
         if shared.is_quit() {
             return;
         }
-
-        // ---- 1) 建连：按优先级依次尝试（P2P/relay → TCP 兜底）----
-        let mut opened: Option<(LinkWriter, LinkReader, &'static str)> = None;
-        let mut last_error = String::new();
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            let message = format!("暂时连不上{}", params.target_name);
+            println!("failed {message}");
+            shared.set_status(ConnStatus::Terminal { message });
+            return;
+        }
         let mut order = attempt_order(p2p_enabled, preferred);
         if params.tcp_addr.is_none() {
             order.retain(|kind| *kind != P2pPath::Tcp);
         }
+        if params.grant.as_ref().is_some_and(|g| g.tunnel.is_some()) {
+            if preferred == P2pPath::Tunnel {
+                order.insert(0, P2pPath::Tunnel);
+            } else {
+                order.push(P2pPath::Tunnel);
+            }
+        }
+        let mut authenticated = None;
         for kind in order {
-            if shared.is_quit() {
-                return;
+            if shared.is_quit() || deadline.is_some_and(|end| Instant::now() >= end) {
+                break;
             }
             let result = match kind {
-                P2pPath::Udp => match params.signal.as_deref() {
-                    Some(signal) => open_udp(signal, params.room, params.p2p),
-                    None => Err(String::from("未配置 --signal")),
-                },
-                P2pPath::Tcp => match params.tcp_addr.as_deref() {
-                    Some(addr) => match Conn::connect(addr) {
-                        Ok(conn) => match link::from_tcp(conn) {
-                            Ok(link) => Ok(link),
-                            Err(e) => Err(format!("TCP split 失败：{e}")),
-                        },
-                        Err(e) => Err(format!("TCP 连接 {addr} 失败：{e}")),
-                    },
-                    None => Err(String::from("未给 --connect：P2P 失败后无法回退 TCP")),
-                },
-            };
-            match result {
-                Ok((writer, reader)) => {
-                    let path = writer.path();
-                    preferred = kind;
-                    opened = Some((writer, reader, path));
-                    break;
+                P2pPath::Udp => open_udp(
+                    params.signal.as_deref().unwrap(),
+                    params.room,
+                    params.p2p,
+                    deadline,
+                ),
+                P2pPath::Tcp | P2pPath::Tunnel => {
+                    let addr = match kind {
+                        P2pPath::Tunnel => params.grant.as_ref().and_then(|g| g.tunnel.as_deref()),
+                        _ => params.tcp_addr.as_deref(),
+                    };
+                    let Some(addr) = addr else { continue };
+                    open_tcp(addr, deadline)
                 }
+            };
+            let (writer, reader) = match result {
+                Ok(pair) => pair,
                 Err(e) => {
                     log::warn!("路径 {} 不可用：{e}", path_label(kind));
-                    last_error = e;
+                    continue;
                 }
+            };
+            let path = if kind == P2pPath::Tunnel {
+                "ssh_tunnel"
+            } else {
+                writer.path()
+            };
+            // A dialable address is only a candidate. Try the next target-bound
+            // path when this peer cannot prove possession of the session secret.
+            let attempt_deadline =
+                deadline.map(|end| end.min(Instant::now() + Duration::from_secs(8)));
+            match handshake(writer, reader, &params, shared, attempt_deadline, path) {
+                Ok((writer, reader)) if !deadline.is_some_and(|end| Instant::now() >= end) => {
+                    preferred = kind;
+                    authenticated = Some((writer, reader, path));
+                    break;
+                }
+                Err(HandshakeError::Terminal(message)) if !managed => {
+                    log::error!("{message}");
+                    shared.set_status(ConnStatus::Terminal { message });
+                    return;
+                }
+                Err(HandshakeError::Terminal(e) | HandshakeError::Transient(e)) => {
+                    log::warn!("路径 {} 握手失败：{e}", path_label(kind));
+                }
+                Ok(_) => {}
             }
         }
 
-        let Some((writer, reader, path)) = opened else {
-            attempt = attempt.saturating_add(1);
-            shared.set_status(ConnStatus::Reconnecting { attempt });
-            let delay = backoff_delay(attempt);
-            log::warn!(
-                "连接失败（第 {attempt} 次）：{last_error}；{}s 后重试",
-                delay.as_secs()
-            );
-            if !sleep_backoff(shared, attempt) {
-                return;
-            }
-            continue;
-        };
-        shared.set_link_path(path);
-
-        // ---- 2) 握手 ----
-        match handshake(writer, reader, &params.password, shared) {
-            Ok((writer, mut reader)) => {
+        if shared.is_quit() {
+            return;
+        }
+        match authenticated {
+            Some((writer, mut reader, path)) => {
+                shared.set_link_path(path);
                 if ever_connected {
                     shared.bump_reconnects();
                 }
@@ -233,6 +283,9 @@ fn supervise(
                 shared.set_out_tx(Some(tx.clone()));
                 shared.set_connected(true);
                 shared.set_status(ConnStatus::Connected);
+                if managed {
+                    println!("connected {path}");
+                }
                 log::info!("已连接（{path}），开始接收");
                 // 首帧要整屏；被控端收到会回一整帧
                 send(&tx, Message::RequestFull.encode());
@@ -240,7 +293,7 @@ fn supervise(
                 if let Some(sink) = audio.as_mut() {
                     sink.reset();
                 }
-                let end = session_loop(&mut reader, shared, &tx, &mut audio);
+                let end = session_loop(&mut reader, shared, &tx, &mut audio, managed);
                 shared.set_out_tx(None);
                 shared.set_connected(false);
                 shared.clear_session_state();
@@ -248,7 +301,15 @@ fn supervise(
 
                 match end {
                     SessionEnd::Quit => return,
+                    SessionEnd::Ended => {
+                        shared.end_by_remote();
+                        return;
+                    }
                     SessionEnd::Disconnected(reason) => {
+                        deadline = new_deadline();
+                        if managed {
+                            println!("disconnected");
+                        }
                         if shared.is_quit() {
                             return;
                         }
@@ -259,26 +320,16 @@ fn supervise(
                             "连接断开（{reason}）；第 {attempt} 次重连，{}s 后重试",
                             delay.as_secs()
                         );
-                        if !sleep_backoff(shared, attempt) {
+                        if !sleep_backoff(shared, attempt, deadline) {
                             return;
                         }
                     }
                 }
             }
-            Err(HandshakeError::Terminal(message)) => {
-                log::error!("{message}（不再重连）");
-                shared.set_out_tx(None);
-                shared.set_connected(false);
-                shared.clear_session_state();
-                shared.set_status(ConnStatus::Terminal { message });
-                return;
-            }
-            Err(HandshakeError::Transient(e)) => {
+            None => {
                 attempt = attempt.saturating_add(1);
                 shared.set_status(ConnStatus::Reconnecting { attempt });
-                let delay = backoff_delay(attempt);
-                log::warn!("握手失败（第 {attempt} 次）: {e}；{}s 后重试", delay.as_secs());
-                if !sleep_backoff(shared, attempt) {
+                if !sleep_backoff(shared, attempt, deadline) {
                     return;
                 }
             }
@@ -287,8 +338,11 @@ fn supervise(
 }
 
 /// 退避等待；窗口关闭时立刻返回 false。
-fn sleep_backoff(shared: &Shared, attempt: u32) -> bool {
-    let mut left = backoff_delay(attempt);
+fn sleep_backoff(shared: &Shared, attempt: u32, deadline: Option<Instant>) -> bool {
+    let mut left = match deadline {
+        Some(until) => Duration::from_secs(1).min(until.saturating_duration_since(Instant::now())),
+        None => backoff_delay(attempt),
+    };
     while !left.is_zero() {
         if shared.is_quit() {
             return false;
@@ -298,6 +352,21 @@ fn sleep_backoff(shared: &Shared, attempt: u32) -> bool {
         left -= step;
     }
     !shared.is_quit()
+}
+
+fn open_tcp(addr: &str, deadline: Option<Instant>) -> Result<(LinkWriter, LinkReader), String> {
+    let connection = match deadline {
+        Some(until) => {
+            let addr = addr.parse::<SocketAddr>().map_err(|e| e.to_string())?;
+            let timeout =
+                Duration::from_secs(2).min(until.saturating_duration_since(Instant::now()));
+            std::net::TcpStream::connect_timeout(&addr, timeout).and_then(Conn::from_tcp)
+        }
+        None => Conn::connect(addr),
+    };
+    connection
+        .and_then(link::from_tcp)
+        .map_err(|e| format!("TCP 连接失败：{e}"))
 }
 
 /// 把读错误翻译成断线原因；UDP 的保活超时单独说明，方便排查。
@@ -325,35 +394,31 @@ fn send_link(writer: &mut LinkWriter, payload: &[u8]) -> Result<(), HandshakeErr
 
 /// 在统一链路上读一条握手消息；超时返回 `Ok(None)`。
 ///
-/// TCP 用阻塞读（语义和旧版一致）；UDP 用 200ms 轮询凑出总超时——
-/// 这样"对端还没准备好"不会把整个握手卡死，也避免在 TCP 上留下读超时残影。
+/// Standalone TCP retains its blocking semantics. In managed mode all messages
+/// share one deadline, including partial frames and the final acceptance.
 fn recv_link_msg<'a>(
     reader: &mut LinkReader,
     buf: &'a mut Vec<u8>,
-    timeout: Duration,
+    deadline: Option<Instant>,
 ) -> Result<Option<Message<'a>>, HandshakeError> {
-    let is_udp = matches!(reader, LinkReader::Udp(_));
-    let read = if is_udp {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if Instant::now() >= deadline {
+    let read = match (reader, deadline) {
+        (LinkReader::Tcp(reader), None) => reader.recv(buf),
+        (LinkReader::Tcp(reader), Some(end)) => loop {
+            if Instant::now() >= end {
                 break Ok(None);
             }
-            match reader.recv_timeout(buf, Duration::from_millis(200)) {
-                Ok(Some(_)) => break Ok(Some(())),
-                Ok(None) => continue,
-                Err(e) => break Err(e),
+            match reader.try_recv(buf) {
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                result => break result,
             }
-        }
-    } else {
-        match reader.recv(buf) {
-            Ok(Some(_)) => Ok(Some(())),
-            Ok(None) => Ok(None),
-            Err(e) => Err(e),
+        },
+        (reader, end) => {
+            let until = end.unwrap_or_else(|| Instant::now() + HANDSHAKE_MSG_TIMEOUT);
+            reader.recv_timeout(buf, until.saturating_duration_since(Instant::now()))
         }
     };
     match read {
-        Ok(Some(())) => Message::decode(buf)
+        Ok(Some(_)) => Message::decode(buf)
             .map(Some)
             .map_err(|e| HandshakeError::Transient(format!("握手消息解码失败: {e}"))),
         Ok(None) => Ok(None),
@@ -367,20 +432,33 @@ fn recv_link_msg<'a>(
 fn handshake(
     mut writer: LinkWriter,
     mut reader: LinkReader,
-    password: &str,
+    params: &ConnParams,
     shared: &Shared,
+    deadline: Option<Instant>,
+    path: &str,
 ) -> Result<(LinkWriter, LinkReader), HandshakeError> {
-    let client_id = random_id().map_err(|e| HandshakeError::Transient(format!("{e:#}")))?;
+    let client_id = match params.grant.as_ref() {
+        Some(grant) => grant.id,
+        None => random_id().map_err(|e| HandshakeError::Transient(format!("{e:#}")))?,
+    };
     let nonce_c = random_id().map_err(|e| HandshakeError::Transient(format!("{e:#}")))?;
-    let hello = Message::ClientHello(ClientHello {
+    let hello = ClientHello {
         version: PROTO_VERSION,
         client_id,
         nonce_c,
-    });
-    send_link(&mut writer, &hello.encode())?;
+    };
+    let route = lrc_proto::SessionRoute::from_label(path)
+        .ok_or_else(|| HandshakeError::Terminal("未知传输路径".into()))?;
+    let opening = if params.grant.is_some() {
+        let _ = writer.set_write_timeout(Some(Duration::from_secs(1)));
+        Message::SessionHello(hello, route)
+    } else {
+        Message::ClientHello(hello)
+    };
+    send_link(&mut writer, &opening.encode())?;
 
     let mut buf = Vec::with_capacity(4096);
-    let server = match recv_link_msg(&mut reader, &mut buf, HANDSHAKE_MSG_TIMEOUT) {
+    let server = match recv_link_msg(&mut reader, &mut buf, deadline) {
         Ok(Some(Message::ServerHello(hello))) => hello,
         Ok(Some(other)) => {
             return Err(HandshakeError::Transient(format!(
@@ -401,7 +479,6 @@ fn handshake(
             server.version, PROTO_VERSION
         )));
     }
-    shared.set_remote_size(server.width, server.height);
     log::info!(
         "ServerHello: {}x{} rotation={} 协议 v{}",
         server.width,
@@ -410,18 +487,26 @@ fn handshake(
         server.version
     );
 
-    // mac = HMAC-SHA256(key = password, msg = nonce_c || nonce_s)
-    let mut mac_input = [0u8; 32];
-    mac_input[..16].copy_from_slice(&nonce_c);
-    mac_input[16..].copy_from_slice(&server.nonce_s);
-    let mac = hmac_sha256(password.as_bytes(), &mac_input)
-        .map_err(|e| HandshakeError::Transient(format!("{e:#}")))?;
+    let mac = if params.grant.is_some() {
+        match recv_link_msg(&mut reader, &mut buf, deadline)? {
+            Some(Message::HostProof(tag))
+                if account::verify(&params.password, Role::Host, hello, server, route, &tag) => {}
+            _ => return Err(HandshakeError::Transient("目标设备身份验证失败".into())),
+        }
+        account::proof(&params.password, Role::Controller, hello, server, route)
+    } else {
+        let mut input = [0u8; 32];
+        input[..16].copy_from_slice(&hello.nonce_c);
+        input[16..].copy_from_slice(&server.nonce_s);
+        hmac_sha256(params.password.as_bytes(), &input)
+            .map_err(|e| HandshakeError::Transient(format!("{e:#}")))?
+    };
     send_link(
         &mut writer,
         &Message::AuthRequest(lrc_proto::AuthRequest { mac }).encode(),
     )?;
 
-    match recv_link_msg(&mut reader, &mut buf, HANDSHAKE_MSG_TIMEOUT) {
+    match recv_link_msg(&mut reader, &mut buf, deadline) {
         Ok(Some(Message::AuthResult(result))) => {
             if !result.ok {
                 return Err(HandshakeError::Terminal(format!(
@@ -443,6 +528,7 @@ fn handshake(
         }
         Err(e) => return Err(e),
     }
+    shared.set_remote_size(server.width, server.height);
     log::info!("认证通过");
 
     Ok((writer, reader))
@@ -454,16 +540,27 @@ fn session_loop(
     shared: &Arc<Shared>,
     tx: &Sender<Vec<u8>>,
     audio: &mut Option<AudioSink>,
+    managed: bool,
 ) -> SessionEnd {
     let mut buf: Vec<u8> = Vec::with_capacity(128 * 1024);
     // 解码器跟着会话走：断线时随 VideoRx drop 掉，重连后重新建（不串台）
     let mut video = VideoRx::new();
+    let mut last_packet = Instant::now();
     loop {
         if shared.is_quit() {
             return SessionEnd::Quit;
         }
-        let n = match reader.recv(&mut buf) {
-            Ok(Some(n)) => n,
+        let read = if managed {
+            reader.recv_timeout(&mut buf, Duration::from_secs(1))
+        } else {
+            reader.recv(&mut buf)
+        };
+        let n = match read {
+            Ok(Some(n)) => {
+                last_packet = Instant::now();
+                n
+            }
+            Ok(None) if managed && last_packet.elapsed() < Duration::from_secs(7) => continue,
             Ok(None) => {
                 if shared.is_quit() {
                     return SessionEnd::Quit;
@@ -485,6 +582,7 @@ fn session_loop(
         }
 
         match Message::decode(&buf) {
+            Ok(Message::SessionEnded) if managed => return SessionEnd::Ended,
             Ok(Message::VideoFrame(frame)) => {
                 if shared.is_video_mode() {
                     log::info!("从视频模式切回块模式");
@@ -887,6 +985,7 @@ fn auth_reason_text(reason: u8) -> &'static str {
         auth_reason::BAD_PASSWORD => "密码错误",
         auth_reason::VERSION_MISMATCH => "协议版本不匹配",
         auth_reason::RATE_LIMITED => "尝试过于频繁，被限流",
+        auth_reason::SERVER_UNAVAILABLE => "被控端暂时无法采集画面（锁屏/桌面格式不支持/显示输出不可用），请稍后重试",
         _ => "未知原因",
     }
 }
@@ -894,6 +993,102 @@ fn auth_reason_text(reason: u8) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_tcp_verifies_target_before_sending_proof_and_stops_on_end() {
+        for correct_target in [false, true] {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let key = "ab".repeat(32);
+            let host_key = if correct_target {
+                key.clone()
+            } else {
+                "cd".repeat(32)
+            };
+            let server = std::thread::spawn(move || {
+                let mut conn = Conn::accept(&listener).unwrap();
+                let mut buf = Vec::new();
+                conn.recv(&mut buf).unwrap().unwrap();
+                let Message::SessionHello(client, route) = Message::decode(&buf).unwrap() else {
+                    panic!("expected session hello")
+                };
+                assert_eq!(client.client_id, [7; 16]);
+                assert_eq!(route, lrc_proto::SessionRoute::Tunnel);
+                let server = lrc_proto::ServerHello {
+                    version: PROTO_VERSION,
+                    width: 640,
+                    height: 480,
+                    rotation: 0,
+                    nonce_s: [2; 16],
+                };
+                conn.send(&Message::ServerHello(server).encode()).unwrap();
+                let tag = account::proof(&host_key, Role::Host, client, server, route);
+                conn.send(&Message::HostProof(tag).encode()).unwrap();
+                if !correct_target {
+                    // The controller drops this candidate without disclosing its proof.
+                    assert!(!matches!(conn.recv(&mut buf), Ok(Some(_))));
+                    return;
+                }
+                conn.recv(&mut buf).unwrap().unwrap();
+                let Message::AuthRequest(req) = Message::decode(&buf).unwrap() else {
+                    panic!("expected controller proof")
+                };
+                assert!(account::verify(
+                    &host_key,
+                    Role::Controller,
+                    client,
+                    server,
+                    route,
+                    &req.mac
+                ));
+                conn.send(
+                    &Message::AuthResult(lrc_proto::AuthResult {
+                        ok: true,
+                        reason: auth_reason::OK,
+                    })
+                    .encode(),
+                )
+                .unwrap();
+                conn.send(&Message::SessionEnded.encode()).unwrap();
+            });
+            let params = ConnParams {
+                target_name: "家里电脑".into(),
+                grant: Some(Grant {
+                    id: [7; 16],
+                    tunnel: None,
+                }),
+                tcp_addr: None,
+                signal: None,
+                room: 2,
+                p2p: P2pMode::Off,
+                password: key,
+            };
+            let shared = Arc::new(Shared::new());
+            let (writer, reader) =
+                link::from_tcp(Conn::connect(&addr.to_string()).unwrap()).unwrap();
+            let result = handshake(
+                writer,
+                reader,
+                &params,
+                &shared,
+                Some(Instant::now() + Duration::from_secs(3)),
+                "ssh_tunnel",
+            );
+            if correct_target {
+                let Ok((_w, mut reader)) = result else {
+                    panic!("authorized target rejected")
+                };
+                let (tx, _rx) = channel();
+                assert!(matches!(
+                    session_loop(&mut reader, &shared, &tx, &mut None, true),
+                    SessionEnd::Ended
+                ));
+            } else {
+                assert!(matches!(result, Err(HandshakeError::Transient(_))));
+            }
+            server.join().unwrap();
+        }
+    }
 
     #[test]
     fn hmac_matches_rfc4231_test_case_2() {
@@ -942,6 +1137,10 @@ mod tests {
     fn auth_reason_text_covers_known_codes() {
         assert_eq!(auth_reason_text(auth_reason::BAD_PASSWORD), "密码错误");
         assert_eq!(auth_reason_text(auth_reason::RATE_LIMITED), "尝试过于频繁，被限流");
+        // 采集失败不能被说成「被限流」，否则用户不知道该去关 HDR/解锁
+        let unavailable = auth_reason_text(auth_reason::SERVER_UNAVAILABLE);
+        assert!(unavailable.contains("无法采集"), "{unavailable}");
+        assert_ne!(unavailable, auth_reason_text(auth_reason::RATE_LIMITED));
         assert_eq!(auth_reason_text(99), "未知原因");
     }
 

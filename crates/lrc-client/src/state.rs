@@ -220,7 +220,24 @@ impl Shared {
     // ---- 连接状态 / 发送端 ----
 
     pub fn set_status(&self, status: ConnStatus) {
-        *lock_or_recover(&self.status) = status;
+        let mut current = lock_or_recover(&self.status);
+        if !self.is_quit() {
+            *current = status;
+        }
+    }
+
+    /// A host or local supervisor can signal termination. Process it once even
+    /// when the directory and the live link deliver the notice simultaneously.
+    pub fn end_by_remote(&self) {
+        if self.quit.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.set_out_tx(None);
+        self.set_connected(false);
+        *lock_or_recover(&self.status) = ConnStatus::Terminal {
+            message: "对方已结束会话".into(),
+        };
+        println!("ended");
     }
 
     pub fn status(&self) -> ConnStatus {
@@ -242,6 +259,9 @@ impl Shared {
 
     /// 往当前会话发一条已编码消息；没连接就丢掉（断线期间的输入/ack 不需要排队）。
     pub fn send(&self, payload: Vec<u8>) -> bool {
+        if self.is_quit() {
+            return false;
+        }
         let tx = lock_or_recover(&self.out_tx).clone();
         match tx {
             Some(tx) => tx.send(payload).is_ok(),

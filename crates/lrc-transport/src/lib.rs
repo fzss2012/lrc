@@ -11,6 +11,7 @@
 //! - sent_bytes / recv_bytes 统计线上字节数（含 4 字节长度前缀）。
 
 pub mod link;
+pub mod account;
 
 use std::io::{self, IoSlice, Read, Write};
 use std::net::{TcpListener, TcpStream};

@@ -8,6 +8,9 @@ pub const MSG_CLIENT_HELLO: u8 = 0x01;
 pub const MSG_SERVER_HELLO: u8 = 0x02;
 pub const MSG_AUTH_REQUEST: u8 = 0x03;
 pub const MSG_AUTH_RESULT: u8 = 0x04;
+pub const MSG_SESSION_HELLO: u8 = 0x05;
+pub const MSG_HOST_PROOF: u8 = 0x06;
+pub const MSG_SESSION_ENDED: u8 = 0x07;
 pub const MSG_VIDEO_FRAME: u8 = 0x10;
 pub const MSG_CURSOR_SHAPE: u8 = 0x11;
 pub const MSG_CURSOR_POS: u8 = 0x12;
@@ -43,6 +46,35 @@ pub struct ClientHello {
     pub version: u16,
     pub client_id: [u8; 16],
     pub nonce_c: [u8; 16],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SessionRoute {
+    DirectUdp = 0,
+    RelayUdp = 1,
+    Tcp = 2,
+    Tunnel = 3,
+}
+
+impl SessionRoute {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DirectUdp => "direct_udp",
+            Self::RelayUdp => "relay_udp",
+            Self::Tcp => "tcp",
+            Self::Tunnel => "ssh_tunnel",
+        }
+    }
+    pub fn from_label(label: &str) -> Option<Self> {
+        [Self::DirectUdp, Self::RelayUdp, Self::Tcp, Self::Tunnel]
+            .into_iter()
+            .find(|r| r.label() == label)
+    }
+    /// A forwarded SSH connection reaches the host's TCP listener.
+    pub fn matches_link(self, path: &str) -> bool {
+        self.label() == path || (self == Self::Tunnel && path == "tcp")
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,6 +245,10 @@ pub struct Pong {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message<'a> {
     ClientHello(ClientHello),
+    /// In account mode client_id carries the directory's 128-bit session identifier.
+    SessionHello(ClientHello, SessionRoute),
+    HostProof([u8; 32]),
+    SessionEnded,
     ServerHello(ServerHello),
     AuthRequest(AuthRequest),
     AuthResult(AuthResult),
@@ -234,6 +270,9 @@ impl<'a> Message<'a> {
     pub fn msg_type(&self) -> u8 {
         match self {
             Message::ClientHello(_) => MSG_CLIENT_HELLO,
+            Message::SessionHello(..) => MSG_SESSION_HELLO,
+            Message::HostProof(_) => MSG_HOST_PROOF,
+            Message::SessionEnded => MSG_SESSION_ENDED,
             Message::ServerHello(_) => MSG_SERVER_HELLO,
             Message::AuthRequest(_) => MSG_AUTH_REQUEST,
             Message::AuthResult(_) => MSG_AUTH_RESULT,
@@ -257,10 +296,13 @@ impl<'a> Message<'a> {
         let mut w = Writer::with_capacity(256);
         w.u8(self.msg_type());
         match self {
-            Message::ClientHello(hello) => {
+            Message::ClientHello(hello) | Message::SessionHello(hello, _) => {
                 w.u16(hello.version);
                 w.fixed(&hello.client_id);
                 w.fixed(&hello.nonce_c);
+                if let Message::SessionHello(_, route) = self {
+                    w.u8(*route as u8);
+                }
             }
             Message::ServerHello(hello) => {
                 w.u16(hello.version);
@@ -269,6 +311,8 @@ impl<'a> Message<'a> {
                 w.u16(hello.rotation);
                 w.fixed(&hello.nonce_s);
             }
+            Message::HostProof(proof) => w.fixed(proof),
+            Message::SessionEnded => {}
             Message::AuthRequest(auth) => {
                 w.fixed(&auth.mac);
             }
@@ -362,6 +406,22 @@ impl<'a> Message<'a> {
                 nonce_s: r.fixed()?,
             }),
             MSG_AUTH_REQUEST => Message::AuthRequest(AuthRequest { mac: r.fixed()? }),
+            MSG_SESSION_HELLO => Message::SessionHello(
+                ClientHello {
+                    version: r.u16()?,
+                    client_id: r.fixed()?,
+                    nonce_c: r.fixed()?,
+                },
+                match r.u8()? {
+                    0 => SessionRoute::DirectUdp,
+                    1 => SessionRoute::RelayUdp,
+                    2 => SessionRoute::Tcp,
+                    3 => SessionRoute::Tunnel,
+                    _ => return Err(ProtoError::BadValue),
+                },
+            ),
+            MSG_HOST_PROOF => Message::HostProof(r.fixed()?),
+            MSG_SESSION_ENDED => Message::SessionEnded,
             MSG_AUTH_RESULT => Message::AuthResult(AuthResult {
                 ok: r.bool()?,
                 reason: r.u8()?,

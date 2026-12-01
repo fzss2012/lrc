@@ -15,6 +15,7 @@ use lrc_proto::{
     DisplayInfo, Grid, Message, Pong, Rect, ServerHello, VideoFrame, PROTO_VERSION,
 };
 use lrc_transport::link::{LinkReader, LinkWriter};
+use lrc_transport::account::{self, Role};
 use lrc_udp::UdpStats;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 
@@ -37,6 +38,26 @@ const IDLE_POLL: Duration = Duration::from_millis(2);
 /// 读取线程的轮询粒度：TCP/UDP 统一用它做 recv_timeout，
 /// 既能让 UDP 内部状态机（重传/保活）按时跑，也能让停止标志及时生效。
 const READ_POLL: Duration = Duration::from_millis(200);
+/// TCP 路径的「对端静默」上限（毫秒）。
+///
+/// 客户端每秒发一次 Ping + VideoAck，正常永远远小于这个值；超过就判定对端
+/// 已经静默掉线（休眠 / NAT 超时 / 防火墙丢状态），结束会话回到 accept。
+/// 取 30s 是为了容忍一次短暂的网络毛刺和客户端 GC/卡顿，同时不让僵尸会话挂太久。
+/// 可用环境变量 LRC_TCP_DEAD_MS 覆盖（移植性/测试用）。
+const TCP_DEAD_AFTER: Duration = Duration::from_secs(30);
+/// TCP 静默判死的环境变量名。
+const TCP_DEAD_ENV: &str = "LRC_TCP_DEAD_MS";
+
+/// 纯函数版「距上次收到对端消息多久」。
+///
+/// 单独抽出来是因为 `peer_seen==false` 时必须是 0（会话刚鉴权成功、对端一定在场）：
+/// 早期实现拿 `last==0` 当哨兵，而会话起点本来就是 0，结果静默客户端永远不判死。
+fn silent_ms(peer_seen: bool, last_peer_ms: u64, now_ms: u64) -> u64 {
+    if !peer_seen {
+        return 0;
+    }
+    now_ms.saturating_sub(last_peer_ms)
+}
 /// 帧率节流时单次睡眠的上限，保证停止标志/光标能被及时处理。
 const MAX_THROTTLE_SLEEP: Duration = Duration::from_millis(20);
 /// 采集器连续重建失败的次数上限，超过就结束这条会话。
@@ -89,11 +110,34 @@ pub(crate) struct Shared {
     origin_y: AtomicI32,
     /// 客户端请求切换显示输出（-1 = 无请求）
     select_display: AtomicI32,
+    /// 最近一次收到对端任何消息的时刻（会话内毫秒）。
+    ///
+    /// TCP 路径没有 UDP 那样的 keepalive + DEAD_AFTER：对端机器休眠、NAT/防火墙
+    /// 静默掉线（不发 RST）时，reader 会在 recv_timeout 里永远转圈，会话永远不结束，
+    /// 后续客户端也连不进来（单流 host 卡死）。这里用「静默超时」补上（B4）。
+    last_peer_ms: AtomicU64,
+    /// 进程完整性级别（会话期内不变，reader 线程发 UIPI 告警时要用）。
+    pub(crate) integrity: crate::integrity::Integrity,
+    /// 是否收到过对端消息。
+    ///
+    /// 不能拿 `last_peer_ms == 0` 当哨兵：会话刚开始时 elapsed_ms() 本来就是 0，
+    /// 一旦把这个 0 存进去，「从没收到过消息」和「刚收到过」就没法区分了（实测踩过：
+    /// 静默客户端一直不被判死，直到它自己关连接）。
+    peer_seen: AtomicBool,
 }
 
 impl Shared {
-    fn new(writer: LinkWriter, origin: (i32, i32)) -> Self {
-        Self {
+    pub(crate) fn end_by_user(&self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = self.send(&Message::SessionEnded.encode());
+        self.shutdown();
+    }
+    fn new(
+        writer: LinkWriter,
+        origin: (i32, i32),
+        integrity: crate::integrity::Integrity,
+    ) -> Self {
+        let shared = Self {
             writer: Mutex::new(writer),
             sent_bytes: AtomicU64::new(0),
             stop: AtomicBool::new(false),
@@ -112,7 +156,14 @@ impl Shared {
             origin_x: AtomicI32::new(origin.0),
             origin_y: AtomicI32::new(origin.1),
             select_display: AtomicI32::new(-1),
-        }
+            last_peer_ms: AtomicU64::new(0),
+            peer_seen: AtomicBool::new(false),
+            integrity,
+        };
+        // 会话刚鉴权成功：对端此刻一定在场。把时钟拨到会话起点，
+        // 否则「从没收到过消息」会被当成 0 静默，判死永远不生效。
+        shared.note_peer_seen();
+        shared
     }
 
     /// 锁中毒时照常取回：socket 还能用，没有理由因此断流。
@@ -149,6 +200,40 @@ impl Shared {
 
     fn ack_seq(&self) -> u32 {
         self.ack_seq.load(Ordering::Relaxed)
+    }
+
+    /// 记下「刚收到对端一条消息」。
+    pub(crate) fn note_peer_seen(&self) {
+        self.last_peer_ms.store(self.elapsed_ms(), Ordering::Relaxed);
+        self.peer_seen.store(true, Ordering::Relaxed);
+    }
+
+    /// TCP 路径的静默上限（读一次环境变量并缓存；非法值回落默认）。
+    fn tcp_dead_ms() -> u64 {
+        static CACHED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *CACHED.get_or_init(|| {
+            let raw = std::env::var(TCP_DEAD_ENV).ok();
+            let ms = raw
+                .as_deref()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .filter(|v| *v > 0)
+                .unwrap_or(TCP_DEAD_AFTER.as_millis() as u64);
+            if ms != TCP_DEAD_AFTER.as_millis() as u64 {
+                log::info!("lrc-host: TCP 静默判死由环境变量 {TCP_DEAD_ENV} 覆盖为 {ms} ms");
+            }
+            ms
+        })
+    }
+
+    /// 距上次收到对端消息过了多久（毫秒）。
+    ///
+    /// 用显式 `peer_seen` 标记，不能拿时间戳 0 当哨兵（会话起点就是 0）。
+    fn peer_silent_ms(&self) -> u64 {
+        silent_ms(
+            self.peer_seen.load(Ordering::Relaxed),
+            self.last_peer_ms.load(Ordering::Relaxed),
+            self.elapsed_ms(),
+        )
     }
 
     /// 会话内毫秒时钟（ack RTT 用；不跨会话）
@@ -301,7 +386,13 @@ impl std::error::Error for Reject {}
 
 /// 处理一条已就绪的链路（TCP 或可靠 UDP），直到会话结束。
 /// 返回 Ok(()) 表示可以继续接入下一条。
-pub fn run(link: crate::path::AcquiredLink, args: &Args, nonce_seq: u64) -> Result<(), String> {
+pub fn run(
+    link: crate::path::AcquiredLink,
+    args: &Args,
+    nonce_seq: u64,
+    integrity: crate::integrity::Integrity,
+    managed: Option<&crate::managed::Managed>,
+) -> Result<(), String> {
     let crate::path::AcquiredLink {
         writer,
         reader,
@@ -309,6 +400,12 @@ pub fn run(link: crate::path::AcquiredLink, args: &Args, nonce_seq: u64) -> Resu
         udp,
     } = link;
     let (mut writer, mut reader) = (writer, reader);
+    // 弱口令防爆破：连续失败之后，下一条连接要先等一会儿（单流 host 天然串行）。
+    let backoff = auth::auth_backoff();
+    if !backoff.is_zero() {
+        log::warn!("连续鉴权失败，{}ms 内不再受理新连接", backoff.as_millis());
+        std::thread::sleep(backoff);
+    }
     log::info!("会话建立：path={path}");
     if let Some(u) = udp.as_ref() {
         log::info!(
@@ -323,10 +420,11 @@ pub fn run(link: crate::path::AcquiredLink, args: &Args, nonce_seq: u64) -> Resu
     }
 
     // 1) ClientHello：先看版本，便宜的检查放在建采集器之前
-    let hello = match recv_client_hello(&mut reader) {
+    let (hello, route) = match recv_client_hello(&mut reader, managed.is_some()) {
         Ok(h) => h,
         Err(Reject::Version(v)) => {
             log::warn!("拒绝：客户端协议 {v}，本机只支持 {PROTO_VERSION}");
+            auth::note_auth_failure();
             let msg = Message::AuthResult(AuthResult {
                 ok: false,
                 reason: auth_reason::VERSION_MISMATCH,
@@ -343,14 +441,32 @@ pub fn run(link: crate::path::AcquiredLink, args: &Args, nonce_seq: u64) -> Resu
         }
     };
 
+    if !route.matches_link(path) {
+        return Ok(());
+    }
+    let id: String = hello
+        .client_id
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let secret = match managed {
+        Some(control) => match control.lookup(&id) {
+            Some(secret) => Some(secret),
+            None => return Ok(()),
+        },
+        None => None,
+    };
+
     // 2) 采集器：ServerHello 里的屏幕尺寸必须来自真实输出
     let (mut capturer, mut info) = match open_capturer(args.display) {
         Ok(v) => v,
         Err(e) => {
             log::error!("初始化采集失败：{e}");
+            // 注意不要复用 RATE_LIMITED：客户端会显示「尝试过于频繁」并且不再重连，
+            // 而真实原因是「这台机器的桌面现在采不了」（HDR/没有输出/权限）。B6
             let msg = Message::AuthResult(AuthResult {
                 ok: false,
-                reason: auth_reason::RATE_LIMITED,
+                reason: auth_reason::SERVER_UNAVAILABLE,
             })
             .encode();
             let _ = writer.send(&msg);
@@ -359,15 +475,19 @@ pub fn run(link: crate::path::AcquiredLink, args: &Args, nonce_seq: u64) -> Resu
         }
     };
 
-    let nonce_s = auth::make_nonce(nonce_seq);
-    let srv_hello = Message::ServerHello(ServerHello {
+    let nonce_s = if managed.is_some() {
+        auth::session_nonce().map_err(|e| format!("无法生成会话随机数：{e}"))?
+    } else {
+        auth::make_nonce(nonce_seq)
+    };
+    let server = ServerHello {
         version: PROTO_VERSION,
         width: info.width,
         height: info.height,
         rotation: info.rotation,
         nonce_s,
-    });
-    if let Err(e) = writer.send(&srv_hello.encode()) {
+    };
+    if let Err(e) = writer.send(&Message::ServerHello(server).encode()) {
         log::warn!("发送 ServerHello 失败：{e}");
         writer.shutdown();
         return Ok(());
@@ -383,10 +503,45 @@ pub fn run(link: crate::path::AcquiredLink, args: &Args, nonce_seq: u64) -> Resu
     );
 
     // 3) 鉴权（HMAC-SHA256，msg = nonce_c || nonce_s）
-    if let Err(why) = await_auth(&mut reader, &mut writer, &args.password, &hello.nonce_c, &nonce_s)
-    {
+    if let Some(key) = secret.as_deref() {
+        let proof = account::proof(key, Role::Host, hello, server, route);
+        writer
+            .send(&Message::HostProof(proof).encode())
+            .map_err(|e| e.to_string())?;
+    }
+    if let Err(why) = await_auth(
+        &mut reader,
+        &mut writer,
+        &args.password,
+        secret.as_deref(),
+        hello,
+        server,
+        route,
+    ) {
         log::warn!("鉴权失败：{why}");
         writer.shutdown();
+        return Ok(());
+    }
+    let _ = writer.set_write_timeout(Some(SEND_TIMEOUT));
+    let shared = Arc::new(Shared::new(
+        writer,
+        (info.origin_x, info.origin_y),
+        integrity,
+    ));
+    if let Some(control) = managed {
+        if !control.activate(&id, route.label(), &shared) {
+            return Ok(());
+        }
+    }
+    let _report = ActiveReport {
+        control: managed,
+        id: &id,
+    };
+    let accepted = Message::AuthResult(AuthResult {
+        ok: true,
+        reason: auth_reason::OK,
+    });
+    if shared.stop() || shared.send(&accepted.encode()).is_err() {
         return Ok(());
     }
     log::info!(
@@ -413,7 +568,7 @@ pub fn run(link: crate::path::AcquiredLink, args: &Args, nonce_seq: u64) -> Resu
                 })
                 .collect();
             let payload = Message::DisplayList(infos).encode();
-            match writer.send(&payload) {
+            match shared.send(&payload) {
                 Ok(()) => log::info!("已下发 DisplayList（{} 个输出）", list.len()),
                 Err(e) => log::warn!("发送 DisplayList 失败：{e}"),
             }
@@ -423,11 +578,6 @@ pub fn run(link: crate::path::AcquiredLink, args: &Args, nonce_seq: u64) -> Resu
 
     // 会话期间：写端保留超时（对端不读时不能永久阻塞）；
     // 读端用 200ms 轮询式 recv_timeout（TCP/UDP 同一套语义，见 reader_loop）
-    if let Err(e) = writer.set_write_timeout(Some(SEND_TIMEOUT)) {
-        log::warn!("设置写超时失败：{e}");
-    }
-
-    let shared = Arc::new(Shared::new(writer, (info.origin_x, info.origin_y)));
     // 视频通道：会话建立时创建编码器 + 预热探测（失败就一直用块模式，不重试）
     let pipeline = crate::video::start(args, info.width, info.height, Arc::clone(&shared));
     // 音频通道（M3）：独立线程；设备/编码器不可用就告警一次并永久关闭
@@ -438,11 +588,12 @@ pub fn run(link: crate::path::AcquiredLink, args: &Args, nonce_seq: u64) -> Resu
         None
     };
 
+    let managed_session = managed.is_some();
     let spawned = {
         let sh = Arc::clone(&shared);
         std::thread::Builder::new()
             .name("lrc-host-recv".to_string())
-            .spawn(move || reader_loop(reader, sh))
+            .spawn(move || reader_loop(reader, sh, managed_session))
     };
     let handle = match spawned {
         Ok(h) => h,
@@ -461,6 +612,7 @@ pub fn run(link: crate::path::AcquiredLink, args: &Args, nonce_seq: u64) -> Resu
         Arc::clone(&shared),
         pipeline,
         path,
+        integrity,
     );
 
     // 音频通道收尾 + 统计
@@ -493,6 +645,19 @@ pub fn run(link: crate::path::AcquiredLink, args: &Args, nonce_seq: u64) -> Resu
     result
 }
 
+struct ActiveReport<'a> {
+    control: Option<&'a crate::managed::Managed>,
+    id: &'a str,
+}
+
+impl Drop for ActiveReport<'_> {
+    fn drop(&mut self) {
+        if let Some(control) = self.control {
+            control.disconnected(self.id);
+        }
+    }
+}
+
 /// 握手阶段单条消息的读超时（TCP/UDP 通用）。
 ///
 /// `LinkReader::recv_timeout` 只在**真的超时**时返回 `Ok(None)`；
@@ -514,11 +679,22 @@ fn open_capturer(display: usize) -> Result<(Capturer, ScreenInfo), CaptureError>
 }
 
 /// 等 ClientHello 并检查协议版本。
-fn recv_client_hello(reader: &mut LinkReader) -> Result<ClientHello, Reject> {
+fn recv_client_hello(
+    reader: &mut LinkReader,
+    managed: bool,
+) -> Result<(ClientHello, lrc_proto::SessionRoute), Reject> {
     let mut buf = Vec::with_capacity(256);
     recv_msg_timeout(reader, &mut buf, HANDSHAKE_TIMEOUT)?;
     match Message::decode(&buf) {
-        Ok(Message::ClientHello(hello)) => {
+        Ok(message @ (Message::ClientHello(_) | Message::SessionHello(..))) => {
+            let (hello, route) = match message {
+                Message::ClientHello(hello) if !managed => (
+                    hello,
+                    lrc_proto::SessionRoute::from_label(reader.path()).unwrap(),
+                ),
+                Message::SessionHello(hello, route) if managed => (hello, route),
+                _ => return Err(Reject::BadMessage("接入模式不匹配".into())),
+            };
             if hello.version != PROTO_VERSION {
                 return Err(Reject::Version(hello.version));
             }
@@ -527,7 +703,7 @@ fn recv_client_hello(reader: &mut LinkReader) -> Result<ClientHello, Reject> {
                 hello.version,
                 hello.client_id
             );
-            Ok(hello)
+            Ok((hello, route))
         }
         Ok(other) => Err(Reject::BadMessage(format!(
             "期待 ClientHello，收到 type=0x{:02x}",
@@ -542,8 +718,10 @@ fn await_auth(
     reader: &mut LinkReader,
     writer: &mut LinkWriter,
     password: &str,
-    nonce_c: &[u8; auth::NONCE_LEN],
-    nonce_s: &[u8; auth::NONCE_LEN],
+    secret: Option<&str>,
+    client: ClientHello,
+    server: ServerHello,
+    route: lrc_proto::SessionRoute,
 ) -> Result<(), Reject> {
     let mut buf = Vec::with_capacity(128);
     recv_msg_timeout(reader, &mut buf, HANDSHAKE_TIMEOUT)?;
@@ -557,8 +735,14 @@ fn await_auth(
         }
         Err(e) => return Err(Reject::Proto(e.to_string())),
     };
-    let matched = auth::verify(password, nonce_c, nonce_s, &mac).map_err(Reject::Auth)?;
+    let matched = match secret {
+        Some(key) => account::verify(key, Role::Controller, client, server, route, &mac),
+        None => {
+            auth::verify(password, &client.nonce_c, &server.nonce_s, &mac).map_err(Reject::Auth)?
+        }
+    };
     if !matched {
+        auth::note_auth_failure();
         let msg = Message::AuthResult(AuthResult {
             ok: false,
             reason: auth_reason::BAD_PASSWORD,
@@ -567,28 +751,42 @@ fn await_auth(
         let _ = writer.send(&msg);
         return Err(Reject::BadPassword);
     }
-    let ok = Message::AuthResult(AuthResult {
-        ok: true,
-        reason: auth_reason::OK,
-    })
-    .encode();
-    writer.send(&ok).map_err(Reject::Io)?;
+    auth::note_auth_success();
     Ok(())
 }
 
 /// 接收线程：阻塞读，直到对端关闭或主线程 shutdown。
-fn reader_loop(mut reader: LinkReader, shared: Arc<Shared>) {
+fn reader_loop(mut reader: LinkReader, shared: Arc<Shared>, managed: bool) {
+    let is_tcp = matches!(&reader, LinkReader::Tcp(_));
     let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024);
     loop {
         if shared.stop() {
             break;
         }
+        // 独立于采集循环判死，锁屏挂起期间也能释放静默失联的连接。
+        if is_tcp {
+            let silent = shared.peer_silent_ms();
+            let dead_after = if managed {
+                7_000
+            } else {
+                Shared::tcp_dead_ms()
+            };
+            if silent > dead_after {
+                log::warn!("对端静默 {silent}ms（超过 {dead_after}ms 上限），判定连接已失效");
+                break;
+            }
+        }
         // 统一用 recv_timeout：TCP 下超时返回 None 再轮询（对端关闭则是 Err，见下），
         // UDP 下还能顺便让 UdpConn 内部状态机（重传/保活）跑起来。
         match reader.recv_timeout(&mut buf, READ_POLL) {
             Ok(Some(n)) => {
+                // 任何一条入站消息都刷新「对端还活着」的时钟（B4）
+                shared.note_peer_seen();
                 if let Some(st) = reader.udp_stats() {
                     shared.set_udp_stats(st);
+                }
+                if shared.stop() {
+                    break;
                 }
                 handle_incoming(&buf[..n], &shared)
             }
@@ -635,6 +833,15 @@ fn handle_incoming(payload: &[u8], shared: &Shared) {
         Message::Input(ev) => {
             let origin = shared.origin();
             if let Err(e) = input::apply(ev, origin) {
+                // UIPI：目标窗口完整性高于本进程时 SendInput 会被拒。
+                // 这是权限边界不是故障，但必须让用户知道一次（B5）。
+                if let input::InputError::Rejected { .. } = e {
+                    if let Some(hint) =
+                        crate::integrity::note_input_rejected(shared.integrity)
+                    {
+                        log::warn!("{hint}");
+                    }
+                }
                 log::warn!("输入注入失败 {ev:?}：{e}");
             }
         }
@@ -653,12 +860,107 @@ fn handle_incoming(payload: &[u8], shared: &Shared) {
             shared.request_display(sel.index);
         }
         Message::Ping(ping) => {
+            // 收到客户端任何一条消息都算「对端还活着」（B4：TCP 没有 RST 的那种静默失联）
+            shared.note_peer_seen();
             let pong = Message::Pong(Pong { ts_ms: ping.ts_ms }).encode();
             if let Err(e) = shared.send(&pong) {
                 log::warn!("回 Pong 失败：{e}");
             }
         }
         other => log::debug!("忽略消息 type=0x{:02x}", other.msg_type()),
+    }
+}
+
+/// 采集环境暂时不可用时的挂起/恢复（锁屏、UAC 安全桌面、切换用户）。
+///
+/// DXGI 在这些场景下必然 ACCESS_LOST，重建采集器也一定失败；但它不是故障，
+/// 解锁后同一块桌面还在。所以不能按「连败 N 次结束会话」处理，那等于锁一次屏
+/// 就把用户的远程会话踢掉。这里的策略是：
+///
+/// - 每 SUSPEND_POLL 尝试重建一次采集器；
+/// - 期间不发任何画面/光标消息，但收发线程照跑：ping 有回应、断连能立刻感知；
+/// - 一旦某次重建成功就返回 Resumed，调用方整帧重同步；
+/// - 对端断开则返回 PeerGone，会话正常收尾。
+mod suspend {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use lrc_capture::{CaptureError, Capturer, ScreenInfo};
+
+    use crate::session::{open_capturer, CursorTracker, Shared, Stats};
+
+    /// 挂起期间的重试节拍。锁屏时重建是廉价失败（几毫秒），1 秒一次足够，
+    /// 也不会在解锁的瞬间多等太久。
+    pub const SUSPEND_POLL: Duration = Duration::from_secs(1);
+
+    pub enum Outcome {
+        /// 采集恢复了：带上新的采集器与屏幕信息
+        Resumed(Capturer, ScreenInfo),
+        /// 挂起期间对端断开了，会话该结束
+        PeerGone,
+    }
+
+    /// 这个采集错误算「环境暂时不可采」吗？
+    ///
+    /// 只认 Lost（DXGI_ERROR_ACCESS_LOST）。其它错误（初始化失败、编码不支持）
+    /// 是真问题，仍然走原来的「重建 N 次就放弃」逻辑。
+    pub fn is_environment_lost(err: &CaptureError) -> bool {
+        matches!(err, CaptureError::Lost)
+    }
+
+    /// 挂起等待期间的重试判定：**只** Lost 才值得无限等。
+    ///
+    /// 这里单独抽一个纯函数是因为回归测试要覆盖住「锁屏不再被当成连败」
+    /// 这条契约：如果哪天有人把它改回按次数放弃，锁屏一分钟就会踢掉会话（B3）。
+    #[cfg(test)]
+    pub fn should_keep_waiting(err: &CaptureError) -> bool {
+        is_environment_lost(err)
+    }
+
+    /// 挂在「等桌面回来」的状态里，直到恢复或对端断开。
+    pub fn park(
+        shared: &Arc<Shared>,
+        err: &CaptureError,
+        display: usize,
+        cursor: &mut CursorTracker,
+        sec: &mut Stats,
+    ) -> Outcome {
+        let started = Instant::now();
+        log::warn!(
+            "采集暂时不可用（{err}）：桌面可能已锁屏 / 切到安全桌面，进入挂起等待（每秒重试一次，不结束会话）"
+        );
+        loop {
+            if shared.stop() {
+                log::info!("挂起等待期间对端已断开，结束会话");
+                return Outcome::PeerGone;
+            }
+            // 挂起期间照常转发光标：锁屏前那一瞬间的光标位置变化还是要送到客户端。
+            // 失败说明对端没了，直接收尾。
+            if cursor.poll_and_send(shared, sec).is_err() {
+                log::info!("挂起等待期间发送光标失败，结束会话");
+                return Outcome::PeerGone;
+            }
+            match open_capturer(display) {
+                Ok((fresh, fresh_info)) => {
+                    log::info!(
+                        "桌面已恢复（挂起 {:.1}s），重建采集器成功：{}x{}",
+                        started.elapsed().as_secs_f64(),
+                        fresh_info.width,
+                        fresh_info.height
+                    );
+                    return Outcome::Resumed(fresh, fresh_info);
+                }
+                Err(e) => log::debug!("挂起中：采集器仍不可用（{e}）"),
+            }
+            // 分片睡，保证 stop 能在一秒内生效
+            let deadline = Instant::now() + SUSPEND_POLL;
+            while Instant::now() < deadline {
+                if shared.stop() {
+                    return Outcome::PeerGone;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
     }
 }
 
@@ -1062,6 +1364,7 @@ fn capture_loop(
     shared: Arc<Shared>,
     pipeline: Option<VideoPipeline>,
     path: &'static str,
+    integrity: crate::integrity::Integrity,
 ) -> Result<(), String> {
     let mut track = Track::new(info.width, info.height)
         .ok_or_else(|| format!("采集尺寸非法 {}x{}", info.width, info.height))?;
@@ -1148,6 +1451,39 @@ fn capture_loop(
         }
         // 上一轮采集失败：在这里重建采集器（此时没有任何帧借用存活）
         if let Some(err) = pending_reopen.take() {
+            // 锁屏 / UAC 安全桌面 / 切换用户时 DXGI 必然 ACCESS_LOST，重建也一定失败。
+            // 环境暂时不可采不是故障：不能靠连败 N 次结束会话，否则锁屏一分钟就把
+            // 用户的远程会话踢掉（B3）。改成进入挂起态，每 SUSPEND_POLL 重试一次，
+            // 期间不推流、照常回 ping；解锁后第一帧成功就自动恢复并整帧重同步。
+            if suspend::is_environment_lost(&err) {
+                match suspend::park(&shared, &err, cur_display, &mut cursor, &mut sec) {
+                    suspend::Outcome::Resumed(fresh, fresh_info) => {
+                        *capturer = fresh;
+                        *info = fresh_info;
+                        track = Track::new(fresh_info.width, fresh_info.height).ok_or_else(|| {
+                            format!("恢复后尺寸非法 {}x{}", fresh_info.width, fresh_info.height)
+                        })?;
+                        cached = None;
+                        scaled = None;
+                        let mapping = DisplayMapping::from_screen(cur_display, &fresh_info);
+                        cursor.set_mapping(mapping, 1.0);
+                        shared.set_origin(mapping.origin);
+                        reopen_failures = 0;
+                        force_full = true;
+                        track.scan_all = true;
+                        log::info!(
+                            "采集已恢复 {}x{} origin=({}, {})，下一帧整帧重同步",
+                            fresh_info.width,
+                            fresh_info.height,
+                            fresh_info.origin_x,
+                            fresh_info.origin_y
+                        );
+                    }
+                    suspend::Outcome::PeerGone => break,
+                }
+                next_grab_at = Instant::now();
+                continue;
+            }
             reopen_failures += 1;
             if reopen_failures > CAPTURE_REOPEN_TRIES {
                 return Err(format!("采集器连续 {reopen_failures} 次重建失败，放弃会话"));
@@ -1244,6 +1580,7 @@ fn capture_loop(
             path,
             rtt_ms: shared.udp_rtt_ms(),
             loss_permille: shared.udp_loss_permille(),
+            integrity: integrity.label(),
         };
         if let Some(sample) = report_if_due(
             args,
@@ -1908,6 +2245,7 @@ fn capture_loop(
         path,
         rtt_ms: shared.udp_rtt_ms(),
         loss_permille: shared.udp_loss_permille(),
+        integrity: integrity.label(),
     };
     log::info!(
         "会话结束，总计 {} capture_ms_avg={capture_avg:.2}",
@@ -2230,6 +2568,39 @@ fn clamp_i16(v: i32) -> i16 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn tcp_reader_expires_silent_peer_without_capture_loop() {
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let _peer = TcpStream::connect(listener.local_addr().unwrap()).expect("connect");
+        let (stream, _) = listener.accept().expect("accept");
+        let conn = lrc_transport::Conn::from_tcp(stream).expect("conn");
+        let (writer, reader) = lrc_transport::link::from_tcp(conn).expect("split");
+        let mut state = Shared::new(writer, (0, 0), crate::integrity::Integrity::Medium);
+        // 模拟已超过静默上限；不运行采集循环，覆盖锁屏挂起时的行为。
+        state.session_start = Instant::now()
+            - Duration::from_millis(Shared::tcp_dead_ms().saturating_add(1000));
+        let shared = Arc::new(state);
+        let reader_shared = Arc::clone(&shared);
+        let (done_tx, done_rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            reader_loop(reader, reader_shared, false);
+            let _ = done_tx.send(());
+        });
+        let result = done_rx.recv_timeout(Duration::from_secs(2));
+        // 即使回归导致超时，也释放线程与套接字。
+        if result.is_err() {
+            shared.stop.store(true, Ordering::Relaxed);
+            shared.shutdown();
+        }
+        thread.join().expect("reader thread");
+        assert!(result.is_ok(), "静默判死不能依赖采集循环");
+        assert!(shared.stop());
+        assert!(shared.peer_gone.load(Ordering::Relaxed));
+    }
+
     fn grid_1080() -> Grid {
         Grid::new(64, 1920, 1080).expect("grid")
     }
@@ -2394,6 +2765,7 @@ mod tests {
     // ---------------------------------------------------- 自适应控制器集成
     fn test_args() -> Args {
         Args {
+            managed: false,
             listen: "127.0.0.1:0".to_string(),
             password: "1".to_string(),
             display: 0,
@@ -2741,6 +3113,33 @@ mod tests {
         ] {
             assert!(line.contains(key), "统计行缺少 {key}: {line}");
         }
+    }
+
+    #[test]
+    fn lost_capture_parks_instead_of_ending_session() {
+        // 锁屏 / UAC 安全桌面 → DXGI ACCESS_LOST → 必须挂起等待，不能算「连败」。
+        assert!(suspend::is_environment_lost(&CaptureError::Lost));
+        assert!(suspend::should_keep_waiting(&CaptureError::Lost));
+    }
+
+    #[test]
+    fn real_capture_errors_still_count_as_failures() {
+        // 真问题（初始化失败 / 运行期错误 / 格式不支持）不该被挂起逻辑吞掉，
+        // 否则会变成「永远重试、永远不报错」。
+        assert!(!suspend::is_environment_lost(&CaptureError::Init("x".into())));
+        assert!(!suspend::is_environment_lost(&CaptureError::Runtime("x".into())));
+        assert!(!suspend::is_environment_lost(&CaptureError::Unsupported("x")));
+    }
+
+    #[test]
+    fn peer_silence_ignores_sessions_without_inbound_messages() {
+        // B4 踩过的坑：会话起点 last_peer_ms 也是 0，若拿 0 当哨兵，
+        // 「从没收到过消息」会被算成「静默 0ms」，判死永远不触发。
+        assert_eq!(silent_ms(false, 0, 60_000), 0, "没收到过消息不算静默");
+        assert_eq!(silent_ms(true, 0, 5_000), 5_000, "收到过就按差值算");
+        assert_eq!(silent_ms(true, 4_000, 5_000), 1_000);
+        // 时钟不能倒退成负值
+        assert_eq!(silent_ms(true, 9_000, 1_000), 0);
     }
 
     #[test]

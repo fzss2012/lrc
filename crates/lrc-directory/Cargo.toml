@@ -1,0 +1,8 @@
+[package]
+name = "lrc-directory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Networking_WinHttp"] }

@@ -59,6 +59,11 @@ pub struct PathLine {
     pub path: &'static str,
     pub rtt_ms: u32,
     pub loss_permille: u16,
+    /// 被控端进程完整性级别（low/medium/high/system/unknown）。
+    ///
+    /// 只加在行尾，老脚本按 `key=` 抓字段不受影响；medium 意味着
+    /// 任务管理器 / UAC 之类的高完整性窗口会点不动（UIPI）。
+    pub integrity: &'static str,
 }
 
 impl Default for PathLine {
@@ -67,6 +72,7 @@ impl Default for PathLine {
             path: "tcp",
             rtt_ms: 0,
             loss_permille: 0,
+            integrity: "unknown",
         }
     }
 }
@@ -139,7 +145,7 @@ fn line(
     path: &PathLine,
 ) -> String {
     format!(
-        "t={t:.1} fps={fps:.1} blocks={blocks} sent_frames={} bytes={} kbps={kbps:.1} idle_frames={idle_frames} dropped={} sec_bytes={sec_bytes} cursor_msgs={} full_resends={} mode={} video_kbps={:.1} video_fps={:.1} level={} stage={} scale={:.2} path={} udp_rtt={} udp_loss={}",
+        "t={t:.1} fps={fps:.1} blocks={blocks} sent_frames={} bytes={} kbps={kbps:.1} idle_frames={idle_frames} dropped={} sec_bytes={sec_bytes} cursor_msgs={} full_resends={} mode={} video_kbps={:.1} video_fps={:.1} level={} stage={} scale={:.2} path={} udp_rtt={} udp_loss={} integrity={}",
         total.frames,
         total.bytes,
         total.dropped,
@@ -153,7 +159,8 @@ fn line(
         video.scale,
         path.path,
         path.rtt_ms,
-        path.loss_permille
+        path.loss_permille,
+        path.integrity
     )
 }
 
@@ -181,7 +188,7 @@ mod tests {
         let sec = sec_sample();
         assert_eq!(
             format_line(&total, &sec, 1.0, 1.0, &VideoLine::default(), &PathLine::default()),
-            "t=1.0 fps=30.0 blocks=120 sent_frames=30 bytes=100000 kbps=800.0 idle_frames=5 dropped=2 sec_bytes=100000 cursor_msgs=0 full_resends=0 mode=blocks video_kbps=0.0 video_fps=0.0 level=0 stage=原生 scale=1.00 path=tcp udp_rtt=0 udp_loss=0"
+            "t=1.0 fps=30.0 blocks=120 sent_frames=30 bytes=100000 kbps=800.0 idle_frames=5 dropped=2 sec_bytes=100000 cursor_msgs=0 full_resends=0 mode=blocks video_kbps=0.0 video_fps=0.0 level=0 stage=原生 scale=1.00 path=tcp udp_rtt=0 udp_loss=0 integrity=unknown"
         );
     }
 
@@ -199,7 +206,7 @@ mod tests {
         let line = format_line(&total, &sec, 12.0, 1.0, &VideoLine::default(), &PathLine::default());
         assert_eq!(
             line,
-            "t=12.0 fps=0.0 blocks=0 sent_frames=220 bytes=1234567 kbps=0.0 idle_frames=490 dropped=0 sec_bytes=0 cursor_msgs=0 full_resends=0 mode=blocks video_kbps=0.0 video_fps=0.0 level=0 stage=原生 scale=1.00 path=tcp udp_rtt=0 udp_loss=0"
+            "t=12.0 fps=0.0 blocks=0 sent_frames=220 bytes=1234567 kbps=0.0 idle_frames=490 dropped=0 sec_bytes=0 cursor_msgs=0 full_resends=0 mode=blocks video_kbps=0.0 video_fps=0.0 level=0 stage=原生 scale=1.00 path=tcp udp_rtt=0 udp_loss=0 integrity=unknown"
         );
         // 验收脚本按 kbps= 抓数
         assert!(line.contains("kbps=0.0"));
@@ -216,7 +223,7 @@ mod tests {
         let line = format_line(&total, &total, 2.0, 2.0, &VideoLine::default(), &PathLine::default());
         assert_eq!(
             line,
-            "t=2.0 fps=15.0 blocks=0 sent_frames=30 bytes=1000 kbps=4.0 idle_frames=0 dropped=0 sec_bytes=1000 cursor_msgs=0 full_resends=0 mode=blocks video_kbps=0.0 video_fps=0.0 level=0 stage=原生 scale=1.00 path=tcp udp_rtt=0 udp_loss=0"
+            "t=2.0 fps=15.0 blocks=0 sent_frames=30 bytes=1000 kbps=4.0 idle_frames=0 dropped=0 sec_bytes=1000 cursor_msgs=0 full_resends=0 mode=blocks video_kbps=0.0 video_fps=0.0 level=0 stage=原生 scale=1.00 path=tcp udp_rtt=0 udp_loss=0 integrity=unknown"
         );
     }
 
@@ -235,7 +242,7 @@ mod tests {
         let line = format_summary(&total, 10.0, &VideoLine::default(), &PathLine::default());
         assert_eq!(
             line,
-            "t=10.0 fps=10.0 blocks=500 sent_frames=100 bytes=10000 kbps=8.0 idle_frames=50 dropped=1 sec_bytes=10000 cursor_msgs=3 full_resends=1 mode=blocks video_kbps=0.0 video_fps=0.0 level=0 stage=原生 scale=1.00 path=tcp udp_rtt=0 udp_loss=0"
+            "t=10.0 fps=10.0 blocks=500 sent_frames=100 bytes=10000 kbps=8.0 idle_frames=50 dropped=1 sec_bytes=10000 cursor_msgs=3 full_resends=1 mode=blocks video_kbps=0.0 video_fps=0.0 level=0 stage=原生 scale=1.00 path=tcp udp_rtt=0 udp_loss=0 integrity=unknown"
         );
     }
 

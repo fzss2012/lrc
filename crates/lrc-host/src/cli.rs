@@ -107,6 +107,7 @@ lrc-host — lrc 被控端（单流点对点）
 /// 解析后的启动参数。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Args {
+    pub managed: bool,
     pub listen: String,
     pub password: String,
     pub display: usize,
@@ -177,6 +178,7 @@ impl std::error::Error for CliError {}
 pub fn parse_with(argv: &[String], env_password: Option<&str>) -> Result<Cli, CliError> {
     let mut listen = DEFAULT_LISTEN.to_string();
     let mut password: Option<String> = None;
+    let mut managed = false;
     let mut display = 0usize;
     let mut fps = DEFAULT_FPS;
     let mut quality = DEFAULT_QUALITY;
@@ -199,6 +201,7 @@ pub fn parse_with(argv: &[String], env_password: Option<&str>) -> Result<Cli, Cl
         };
         match name {
             "-h" | "--help" | "/?" => return Ok(Cli::Help),
+            "--managed" if inline.is_none() => managed = true,
             "--stats" => {
                 stats = !matches!(inline.as_deref(), Some("0") | Some("false") | Some("no"));
             }
@@ -362,12 +365,14 @@ pub fn parse_with(argv: &[String], env_password: Option<&str>) -> Result<Cli, Cl
         i += 1;
     }
 
-    let password = match password.or_else(|| env_password.map(str::to_string)) {
-        Some(p) if !p.is_empty() => p,
+    let password = match (managed, password.or_else(|| env_password.map(str::to_string))) {
+        (true, _) => String::new(),
+        (false, Some(p)) if !p.is_empty() => p,
         _ => return Err(CliError::MissingPassword),
     };
 
     Ok(Cli::Run(Args {
+        managed,
         listen,
         password,
         display,

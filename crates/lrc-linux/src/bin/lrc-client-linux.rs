@@ -680,6 +680,9 @@ fn auth_reason_text(reason: u8) -> &'static str {
         auth_reason::BAD_PASSWORD => "密码错误",
         auth_reason::VERSION_MISMATCH => "协议版本不匹配",
         auth_reason::RATE_LIMITED => "尝试过于频繁，被限流",
+        auth_reason::SERVER_UNAVAILABLE => {
+            "被控端暂时无法采集画面（锁屏/桌面格式不支持/显示输出不可用），请稍后重试"
+        }
         _ => "未知原因",
     }
 }

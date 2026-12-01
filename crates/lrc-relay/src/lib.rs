@@ -483,13 +483,30 @@ pub struct ClientSession {
 
 impl ClientSession {
     pub fn connect(relay: SocketAddr, room: Room, bind: Option<SocketAddr>) -> RelayResult<Self> {
+        Self::connect_until(
+            relay,
+            room,
+            bind,
+            Instant::now() + REGISTER_TIMEOUT * REGISTER_TRIES,
+        )
+    }
+
+    pub fn connect_until(
+        relay: SocketAddr,
+        room: Room,
+        bind: Option<SocketAddr>,
+        until: Instant,
+    ) -> RelayResult<Self> {
         let sock = bind_socket(bind)?;
         let pkt = RelayMsg::Connect { room }.encode();
         let mut buf = vec![0u8; 2048];
         for _ in 0..REGISTER_TRIES {
+            if Instant::now() >= until {
+                break;
+            }
             sock.send_to(&pkt, relay)
                 .map_err(|e| RelayError::Io(format!("send CONNECT: {e}")))?;
-            let deadline = Instant::now() + REGISTER_TIMEOUT;
+            let deadline = until.min(Instant::now() + REGISTER_TIMEOUT);
             while Instant::now() < deadline {
                 if let Some((msg, _from)) = recv_msg(&sock, &mut buf)? {
                     match msg {

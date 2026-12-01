@@ -198,13 +198,9 @@ impl Daemon {
             }
         }
         let mut cmd = Command::new(&self.cfg.host_exe);
-        cmd.arg("--listen")
-            .arg(&self.cfg.listen)
-            .arg("--password")
-            .arg(&self.cfg.password)
-            .arg("--display")
-            .arg(self.cfg.display.to_string())
-            .arg("--stats")
+        // 参数拼装收在 Config::host_args() 里（有单测覆盖）：relay / 视频 / 音频 /
+        // 预算这些开关漏一个，面板出来的 host 就等于半残（B2）。
+        cmd.args(self.cfg.host_args())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -622,10 +618,17 @@ fn clear_remote_stale(t: &TunnelConfig) -> Result<(), String> {
     Ok(())
 }
 
-fn spawn_tunnel(t: &TunnelConfig) -> Result<Child, String> {
+pub(crate) fn spawn_tunnel(t: &TunnelConfig) -> Result<Child, String> {
+    tunnel_command(t, false, false, &format!("127.0.0.1:{}",t.local_port)).spawn().map_err(|e| format!("spawn ssh 失败: {e}"))
+}
+
+pub(crate) fn tunnel_command(t: &TunnelConfig, public: bool, supervised_readiness: bool, target: &str) -> Command {
     let mut cmd = Command::new("ssh");
     if let Some(cfg) = t.ssh_config.as_ref() {
         cmd.arg("-F").arg(cfg);
+    }
+    if supervised_readiness {
+        cmd.args(["-v", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ConnectTimeout=5"]);
     }
     cmd.arg("-N")
         .args(["-o", "ServerAliveInterval=15"])
@@ -635,14 +638,15 @@ fn spawn_tunnel(t: &TunnelConfig) -> Result<Child, String> {
         .args(["-o", "BatchMode=yes"])
         .arg("-R")
         .arg(format!(
-            "{}:127.0.0.1:{}",
-            t.remote_port, t.local_port
+            "{}{}:{}",
+            if public { "0.0.0.0:" } else { "" },
+            t.remote_port, target
         ))
         .arg(&t.ssh_host)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    cmd.spawn().map_err(|e| format!("spawn ssh 失败: {e}"))
+    cmd
 }
 
 impl Daemon {
@@ -762,12 +766,22 @@ mod tests {
         Config {
             host_exe: std::path::PathBuf::from("lrc-host.exe"),
             listen: String::from("127.0.0.1:17805"),
+            public_tcp: None,
+            public_tunnel: None,
             password: String::from("p"),
             display: 0,
             // 单测绝不能真的拉起子进程：SetAccept(true) 会 spawn lrc-host，
             // 测试进程结束后它就变成孤儿，占着端口和 CPU（实测泄漏过）。
             supervise_host: false,
             tunnel: None,
+            // 默认不启用 P2P，与老行为完全一致
+            signal: None,
+            room: crate::config::DEFAULT_ROOM,
+            p2p: String::from("auto"),
+            video: String::from("auto"),
+            video_bitrate: crate::config::DEFAULT_VIDEO_BITRATE,
+            audio: true,
+            budget_bps: 0,
             ipc_port: 0,
             probe_interval: Duration::from_secs(2),
             restart_backoff: Duration::from_secs(2),
@@ -813,6 +827,40 @@ mod tests {
         // 这个用例只验证开关状态；cfg() 里 supervise_host=false，
         // 所以不会真的 spawn 子进程。
         assert!(d.status().host.pid.is_none(), "测试不该拉起真实 host 进程");
+    }
+
+    #[test]
+    fn host_args_include_p2p_video_audio_and_budget() {
+        let mut c = cfg();
+        c.signal = Some(String::from("1.2.3.4:7801"));
+        c.room = 9;
+        c.p2p = String::from("relay");
+        c.video = String::from("off");
+        c.audio = false;
+        c.budget_bps = 3_000_000;
+        c.video_bitrate = 2_500_000;
+        let a = c.host_args();
+        let joined = a.join(" ");
+        for need in [
+            "--signal 1.2.3.4:7801",
+            "--room 9",
+            "--p2p relay",
+            "--video off",
+            "--audio off",
+            "--video-bitrate 2500000",
+            "--budget-bps 3000000",
+        ] {
+            assert!(joined.contains(need), "缺少 {need}\n实际: {joined}");
+        }
+    }
+
+    #[test]
+    fn host_args_without_signal_keep_tcp_only_behaviour() {
+        let c = cfg();
+        let joined = c.host_args().join(" ");
+        assert!(!joined.contains("--signal"), "没配 signal 就不该传: {joined}");
+        assert!(!joined.contains("--budget-bps"), "预算 0 不该传: {joined}");
+        assert!(joined.contains("--audio on"), "默认要传音频开关: {joined}");
     }
 
     #[test]

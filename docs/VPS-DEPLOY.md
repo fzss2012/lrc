@@ -1,5 +1,7 @@
 # lrc 项目总结 + 新 VPS 部署手册（Ubuntu 24.04）
 
+同账号「我的电脑」还需要部署 HTTPS 账号与设备目录服务。证书要求、账号初始化、systemd 和 nginx 配置见[个人目录部署说明](PERSONAL-DIRECTORY-DEPLOY.md)。
+
 > 面向：重装一台干净的 Ubuntu 24.04，把 `lrc-relay`（P2P 信令 + UDP 中继）跑起来，
 > 然后让 Windows 端的 `lrc-host` / `lrc-client` 通过它做跨网 P2P 测试。
 
