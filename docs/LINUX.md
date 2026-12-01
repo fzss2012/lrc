@@ -80,9 +80,391 @@ ssh -F ... -N -R 17800:127.0.0.1:7805 yanfa2@127.0.0.1   # 在 Windows 侧执行
 DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority ~/lrc/bin/lrc-client-linux --password 1234 --connect 127.0.0.1:17800 --stats
 ```
 
+### 从 Linux 控 Windows（控制端 = Linux，本次重点打磨的路径）
+
+被控端跑 Windows 版 `lrc-host.exe`，控制端跑 `lrc-client-linux`：
+
+```bash
+# 在 Linux 上（X11 会话；被控端在同一内网）
+DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority \
+  ~/lrc/bin/lrc-client-linux --password 1234 --connect 192.168.1.20:7800 --stats
+
+# 跨公网 / 只开了一个 SSH 端口时，先建隧道再连本地端口
+ssh -N -L 7800:127.0.0.1:7800 user@被控端公网地址
+~/lrc/bin/lrc-client-linux --password 1234 --connect 127.0.0.1:7800 --stats
+```
+
+这条链路上客户端做了三件和 Windows 版对齐的事（否则会"连上了但很难用"）：
+
+| 行为 | 为什么必须有 |
+|---|---|
+| 每 40 ms 回 `VideoAck`（`--stats` 里的 `acks=`） | host 靠它算"未确认字节"做背压；没有 ack 时流控整体关闭，拥塞退化成阻塞写（最长 15s），表现是画面卡住、鼠标也点不动 |
+| 1 s 一个 `Ping` + 3 次无响应判失联（`stalled=true`） | 对端休眠/半开连接时能自动重连，而不是画面永久冻住 |
+| 握手/连接都有超时（10 s / 5 s） | 对端卡住时快速报错重连，而不是永久挂住 |
+
+`--stats` 行里新增两个字段：`acks=`（已发 ack 条数）、`stalled=`（是否判定失联）。
+渲染改成了**只重绘脏矩形**（8 ms 合帧节拍、窗口与远端同尺寸时走纯拷贝、空闲 8 ms 轮询），
+静态桌面下 CPU 占用和 X 传输量都显著下降。
+
+已知限制（Linux 控制端特有）：
+
+- **Alt+Tab / Super 组合被本地窗口管理器截获**，送不到被控端；请在远端用鼠标切换窗口。
+- **Ctrl+Alt+Del 发不出去**（`SendInput` 本身受限，Windows 的 SAS 不接受模拟）。
+- **中文输入靠远端的输入法**：客户端只发扫描码，本地输入法的候选词不会传过去。
+  远端切换到中文输入法后，用 Shift / Ctrl+Space 这类标准热键切换即可。
+- 窗口失焦（Alt+Tab 走开）时会自动补发所有按键抬起，远端不会卡住 Shift/Ctrl。
+
 ### 跨公网 P2P（走 VPS 信令/中继）
 
 两边都加 `--signal 118.24.79.47:7801 --room <N> --p2p auto`，实测得到 `relay_udp`、udp_rtt 78–93 ms。
+
+## 控制面板（lrc-panel-linux）
+
+Linux 上也有一块和 Windows `lrc-panel` 对应的图形控制面板：普通用户不用记命令行，
+双击就能启动/暂停本机被控端、开关远程接入、打开远程画面。界面用 x11rb 直接画
+（不依赖 GTK/Qt），中文字体内嵌（不依赖系统已装字体）；监督逻辑复用跨平台的
+`lrc-supervisor`，按钮和状态文案与 Windows 面板同一套口径。
+
+| 项 | 值 |
+|---|---|
+| 源码 | `crates/lrc-panel-linux/`（只有 Linux 编 GUI；其它平台编成提示空壳） |
+| 产物 | `target/release/lrc-panel-linux` |
+| 配置 | `~/.config/lrc/config.txt`（`$XDG_CONFIG_HOME/lrc/config.txt`） |
+| 依赖 | 能连上 X11 即可；**不需要**单独起 supervisor/系统服务（面板进程内自带） |
+| 同目录配套 | `lrc-host-linux`（直接拉起模式用）、`lrc-client-linux`（远程视口用） |
+
+### 构建与安装
+
+在 yanfa2 上直接构建：
+
+```bash
+cd ~/mxx/lrc        # 源码目录；从 Windows 侧同步构建的是 ~/lrc-build
+cargo build --release -p lrc-linux --bin lrc-host-linux --bin lrc-client-linux \
+                      -p lrc-panel-linux --bin lrc-panel-linux
+mkdir -p ~/lrc/bin
+cp target/release/lrc-panel-linux target/release/lrc-host-linux \
+   target/release/lrc-client-linux ~/lrc/bin/
+```
+
+从 Windows 一键构建 + 安装（不用手工 scp）：
+
+```powershell
+# 构建三个二进制、装到 ~/lrc/bin/、写桌面入口，并保留原有 systemd 用户服务安装
+powershell -NoProfile -File scripts\remote\install-linux-clients.ps1 -Monitor DP-1
+# 顺带把 P2P 参数写进 host 的 systemd 单元和面板配置（两端 signal+room 要一致）
+powershell -NoProfile -File scripts\remote\install-linux-clients.ps1 -Monitor DP-1 -Signal 118.24.79.47:7801 -Room 1
+# 只重装（复用上次构建产物）
+powershell -NoProfile -File scripts\remote\install-linux-clients.ps1 -SkipBuild
+```
+
+桌面入口：`~/.local/share/applications/lrc-panel.desktop`（`Exec` 是
+`~/lrc/bin/lrc-panel-linux` 的绝对路径、`Categories=Utility;`，装完应用菜单里可搜到）。
+
+### 启动
+
+- 桌面应用菜单里搜 **远程控制服务** 双击；或
+- 命令行（SSH 进来跑必须显式带 DISPLAY/XAUTHORITY）：
+
+```bash
+DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority ~/lrc/bin/lrc-panel-linux
+```
+
+第一次启动会自动生成带注释的配置模板（`~/.config/lrc/config.txt`，权限 0600）。
+
+排障/脚本用命令行开关：
+
+| 开关 | 作用 |
+|---|---|
+| `--hidden` | 启动时不显示窗口（开机自启用；之后双击图标唤回窗口） |
+| `--config` | 用 `xdg-open` 打开配置目录 |
+| `--reset-config` | 删除配置，下次启动重建默认模板 |
+| `--demo` | 演示模式：不连监督器，用假状态渲染界面（截图/验收用） |
+| `--dump-layout` | 打印每个控件的名字、坐标、尺寸后退出（验收脚本算点击坐标用） |
+| `--print-default-config` | 把默认配置模板打到 stdout（安装脚本/自动化首次落盘用，不连 X） |
+
+### 界面说明
+
+窗口固定尺寸 660×600 逻辑像素（WM 标题「远程控制服务」，WM_CLASS `lrc-panel`/`LrcPanel`），
+DPI 跟随 `Xft.dpi`（96 时 1:1）。状态区先给结论再给细节：
+
+| 状态行 | 含义 |
+|---|---|
+| 服务运行中 | 被控端在跑，暂时没人连 |
+| 正在被远程控制 | 有客户端正连着——单流 host 的正常状态，不是故障 |
+| 服务已暂停 | 主开关关掉，被控端和隧道都停了 |
+| 已运行 | 监督器起来后经过的时长 |
+| 画面服务 | 正常 / 使用中 / 正在恢复 / 已暂停 |
+| 远程连接 | 未连接 / 已连接（`ssh_host:remote_port`）/ 正在连接… / 已暂停 |
+| 自动修复 | 被控端异常退出后被自动拉起的次数（为 0 时不显示） |
+| 提示 | 需要用户处理时才出现（例如“程序已更新，请点重启服务”） |
+| 详细信息 | 只在出错时出现：被控端/隧道最近一次失败原因 |
+
+按钮：
+
+| 控件 | 点击后 |
+|---|---|
+| 暂停服务 / 启动服务 | 主开关：暂停 = 停掉被控端并禁止自动重启；再点恢复 |
+| 重启服务 | 重启被控端（换了新二进制后点它生效） |
+| 允许远程接入 / 停止远程接入 | 开关反向 SSH 隧道（`ssh_host` 非空才可用）。和下面的“远程控制其他电脑”是两回事 |
+| 设置 | `xdg-open` 打开配置文件；改完重启面板生效 |
+| 地址输入框 + 打开远程画面 / 关闭远程画面 | 连到别的电脑：填 `host:port`，拉起同目录的 `lrc-client-linux` |
+| 开机自动启动 | 写/删 `~/.config/autostart/lrc-panel-linux.desktop` |
+| 退出 | 退出面板。systemd 模式下服务继续跑；直接拉起模式下同时停掉被控端和隧道 |
+
+### 两种被控端托管模式
+
+配置项 `systemd_unit` 决定面板怎么管被控端：
+
+| 模式 | 何时生效 | 面板实际执行 | 适合 |
+|---|---|---|---|
+| systemd 用户服务 | `systemd_unit=lrc-host-linux`（默认）且该服务存在 | `systemctl --user start/stop/restart lrc-host-linux`，状态也读它 | 已用安装脚本装过服务（现有部署，推荐） |
+| 直接拉起 | `systemd_unit=` 留空，或填的服务不存在 | 面板自己 spawn 同目录的 `lrc-host-linux`，参数取自本配置文件 | 没装服务，只想双击面板就用 |
+
+两种模式下面板上的按钮和状态一样，只是背后命令不同。**切换后要重启面板**：
+
+- 服务 → 直接拉起：`systemd_unit=` 留空，并先执行
+  `systemctl --user disable --now lrc-host-linux`（否则 systemd 服务和面板拉起的 host
+  会抢 `listen_port`）；
+- 直接拉起 → 服务：保留 `systemd_unit=lrc-host-linux`，用安装脚本装好服务后重启面板。
+
+注意：**systemd 模式下 host 的采集/端口/密码参数以 unit 文件为准**（配置里这些键不生效，
+只有“远程视口用的密码”仍读配置）。要改采集参数就改 unit（或重跑安装脚本带 `-Monitor`），
+要改端口/密码就同步改两边。
+
+退出语义：**systemd 模式下点「退出」只退出面板，systemd 服务继续跑**；直接拉起模式退出时才会
+一并停掉自己拉起的 host。详见下文「单实例、关窗后台与退出」。
+
+直接拉起模式下，面板传给 host 的参数和安装脚本/systemd unit 一致：
+
+```text
+--listen 127.0.0.1:<listen_port> --password <password> --display <display>
+[--monitor <monitor> | --region <region>] --video <video>
+--video-bitrate <video_bitrate> --video-max-fps <video_max_fps> --stats
+```
+
+### 配置文件
+
+位置 `$XDG_CONFIG_HOME/lrc/config.txt`（未设时 `~/.config/lrc/config.txt`），第一次启动
+自动生成（权限 0600，里面有密码）。改完需要重启面板；`lrc-panel-linux --config` 可直接
+打开目录，`--reset-config` 恢复默认模板。
+
+| 键 | Linux 默认 | 含义 |
+|---|---|---|
+| `password` | `1234` | 共享密码，对方连接时输入；**建议改掉** |
+| `listen_port` | `7800` | 被控端 TCP 监听端口（只绑 127.0.0.1） |
+| `display` | `:1` | X11 display 名（字符串，不是 Windows 版的 0/1 序号） |
+| `monitor` | 空 | RandR 输出名（如 `DP-1`）；留空 = 整张 X root |
+| `region` | 空 | 采集区域 `WxH+X+Y`；与 `monitor` 二选一（都填时以 `monitor` 为准），都空 = 整张 root |
+| `video` | `auto` | 视频通道：`off` 只用块模式 / `auto` 有 NVENC 就用 / `h264` 指定 H.264 |
+| `video_bitrate` | `4000000` | 视频目标码率（bit/s） |
+| `video_max_fps` | `30` | 视频模式帧率上限 |
+| `signal` | 空 | P2P 信令/中继服务器（VPS 上的 lrc-relay，如 `118.24.79.47:7801`）；**留空 = 只走 TCP** |
+| `room` | `1` | P2P 房间号：被控端和控制端必须填同一个 |
+| `p2p` | `auto` | P2P 模式：`auto`（失败回退 TCP）/ `off` / `direct` / `relay` |
+| `peer_wait` | `3` | P2P 等对端登记的秒数；调小可以更快回退 TCP（等待期间不 accept） |
+| `ssh_host` | 空 | 反向隧道的 SSH 主机名；留空 = 不开远程接入 |
+| `ssh_config` | 空 | `ssh -F` 的配置文件；留空自动找 `~/.ssh/lrc-ssh-config`、`~/.ssh/config` |
+| `remote_port` | `17800` | 隧道在远端监听的端口 |
+| `systemd_unit` | `lrc-host-linux` | 非空且服务存在 → systemd 托管；否则面板直接拉起 host |
+| `ipc_port` | `17899` | 面板和监督器之间的本地 IPC 端口，一般不用改 |
+
+### 单实例、关窗后台与退出
+
+- **单实例**：socket 在 `$XDG_RUNTIME_DIR/lrc-panel-<用户名>.sock`。重复启动只把已有窗口
+  叫到前台，然后以退出码 0 结束，不会起第二套监督器。
+- **关窗 = 缩后台**：点窗口的关闭按钮，窗口隐藏但面板进程和被控端继续跑（对应 Windows 版
+  “缩到托盘”）。Linux/GNOME 没有传统托盘，**唤回方式 = 从应用菜单/命令行再启动一次**，
+  单实例逻辑会把窗口弹回来。
+- **退出**：点「退出」按钮退出面板。
+  - **systemd 模式**：只退面板，**systemd 服务继续跑**（由 systemd 守护）；要停服务请点「暂停服务」
+    或执行 `systemctl --user stop lrc-host-linux`；
+  - **直接拉起模式**：退出时一并停掉面板自己拉起的 host（会等监督器清理完再退进程，不留孤儿）。
+- **`kill -9` 属于异常终止**：systemd 模式服务不受影响；直接拉起模式可能残留 host（不走退出清理），
+  用「暂停服务」或 `pkill -f lrc-host-linux` 清理。
+
+### P2P（UDP 直连/中继）：先看是不是 P2P，再决定开不开
+
+被控端相同时，**TCP（尤其是 TCP over SSH 隧道/VPS）在跨公网、高 RTT 下帧率会明显偏低**：
+TCP 的丢包重传/队头阻塞会让画面卡顿，而块模式/视频通道都是"实时"数据，宁可丢帧也不该等重传。
+P2P 走 UDP（直连或经 VPS 的 lrc-relay 中转），实测帧率/延迟都比 TCP 隧道好。
+
+**怎么确认当前链路是不是 P2P**（面板已内置，不用抓包）：
+
+| 位置 | 显示 | 含义 |
+|---|---|---|
+| 面板状态区「远程画面」行 | `P2P 中继 · 27 fps · 55 ms · 块模式` | 走 VPS 中转的 UDP |
+| | `P2P 直连 · …` | 打洞成功，端到端 UDP |
+| | `TCP（未走 P2P）· …` | 当前是 TCP（含 SSH 隧道），P2P 没启用或没打通 |
+| `lrc-client-linux --stats` | `path=relay_udp` / `direct_udp` / `tcp`，`udp_rtt=…` | 同上，字段级 |
+
+**开启条件：两端都必须填同一个 `signal` + `room`**（只开一端 = 永远 P2P 不通，会回退 TCP）：
+
+```ini
+# ~/.config/lrc/config.txt（Linux 面板，两端一致；Windows 面板在 %APPDATA%\lrc\config.txt）
+signal=118.24.79.47:7801   # VPS 上 lrc-relay 的地址；留空 = 只走 TCP
+room=1                     # 房间号，被控端/控制端必须相同（不同客户端请用不同 room）
+p2p=auto                   # auto（失败回退 TCP，推荐）/ direct / relay / off
+peer_wait=3                # 仅 Linux host：等对端秒数，调小回退 TCP 更快
+```
+
+- **Linux 被控端（systemd 托管）**：host 的参数以 unit 为准，配置里的 signal/room 只作用于
+  「远程画面」（面板自己是控制端时）。装/改 unit 用安装脚本的
+  `-Signal 118.24.79.47:7801 -Room 1 -P2p auto -PeerWait 3`；或者手动在 unit 的
+  `ExecStart=…lrc-host-linux` 末尾加
+  `--signal 118.24.79.47:7801 --room 1 --p2p auto --peer-wait 3`，然后
+  `systemctl --user daemon-reload && systemctl --user restart lrc-host-linux`。
+- **直接拉起模式**：上面 config.txt 里的 `signal/room/p2p/peer_wait` 会直接传给面板拉起的 host，
+  不用改 unit。
+- **Windows 被控端（暂未启用 P2P）**：Windows 上的 `lrc-host.exe` 还没移植「等不到
+  peer 不算会话」的修复——它等 peer 时不 accept TCP，没有客户端时会长时间不可连。所以
+  Windows 面板配置里的 signal/room/p2p **只作用于「远程画面」控制端**，不会传给
+  lrc-host.exe；从 Linux 控 Windows 目前仍走 TCP 隧道，等 Windows host 移植后再放开。
+- **控制端**：Linux 面板的「远程画面」会自动带上 P2P 参数（不填 signal 时只 `--connect` 走 TCP）；
+  Windows 客户端/面板同理。命令行等价写法：
+
+```powershell
+# Windows 控制 Linux（保留 --connect 作为 TCP 兜底；SSH 隧道仍然可开着）
+target\release\lrc-client.exe --password 1234 ^
+  --signal 118.24.79.47:7801 --room 1 --p2p auto ^
+  --connect 127.0.0.1:7800 --stats
+```
+
+**实测（2026-11-27，yanfa2 ↔ VPS relay，1920×1080 块模式 + NVENC 就绪）**：
+`path=relay_udp`，客户端 fps 27–29、`udp_rtt` 40–90 ms，host 侧 `fps≈28`、`kbps≈0.4–4.6 Mbps`
+（静止桌面几乎不发送）；同一时刻走 SSH 隧道的 TCP 路径明显更容易卡顿。
+relay_udp 在 UdpConn 统计里 `udp_loss` 会有一定丢包（实测几十‰），属于正常——UDP 不做重传，
+画面卡顿时优先看 fps/udp_rtt 而不是丢包率。
+
+注意：
+- host 的 fps 上限由 `--fps 30` / `video_max_fps=30` 决定；**静止画面 fps 显示 0 是正常的**
+  （没有变化就不发帧）。
+- P2P 开启后健康探测间隔会自动放长到 15 s（TCP 探测会打断 host 的 P2P 等待）；
+  面板状态最多晚 15 s 更新，属正常。
+- 房间号 `room` 不要和别人共用：同一房间内 relay 只配对一对 host/client。
+
+### 远程视口（从 yanfa2 看 Windows）
+
+面板只负责拉起/关掉一个独立的 `lrc-client-linux` 窗口（视口），两者互不影响。
+以现在的 Windows 反向隧道用法为例：
+
+1. Windows 侧把被控端端口映射到 yanfa2（见上文「从 yanfa2 控 Windows」）：
+   `ssh -F ... -N -R 17800:127.0.0.1:7805 yanfa2@127.0.0.1`；
+2. 面板「远程控制其他电脑」填 `127.0.0.1:17800`，点「打开远程画面」；
+3. 视口窗口出现，按钮变成「关闭远程画面」；再点一次（或直接关视口窗口）即关闭。
+
+密码不用手输：面板从配置的 `password` 读，通过环境变量 `LRC_PASSWORD` 传给客户端
+（命令行/`ps` 里看不到密码）。同机或内网直连时直接填 `<对方 IP>:<对方 listen_port>`。
+`lrc-client-linux` 必须和面板在**同一目录**（安装脚本会一起装到 `~/lrc/bin/`）。
+
+### 和 x11vnc / 远程桌面的关系
+
+- 面板管的是 lrc 自己的被控端（块差分 + 可选视频通道 + XTEST 注入）；`lrc-x11vnc` 是
+  另一条并行通道，两者互不影响；
+- x11vnc 适合“主控端没装 lrc 客户端 / 想用任意 VNC 客户端”的场合，带宽和输入体验不如
+  lrc 自己优化过的链路；
+- 安装脚本仍可选装 `lrc-x11vnc` 服务；面板**不负责**启动它，需要时用
+  `systemctl --user status lrc-x11vnc` 查看。
+
+### 排障
+
+| 现象 | 原因 / 处理 |
+|---|---|
+| 命令行起面板报 `cannot open display` 或窗口不出现 | 没有 `DISPLAY`/`XAUTHORITY`。当前桌面是 `DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority`，SSH 进来跑必须显式带上 |
+| 双击菜单图标没反应 | 先命令行跑一次看 stderr；确认 `~/.local/share/applications/lrc-panel.desktop` 的 `Exec` 指向存在的二进制 |
+| 状态区“无法连接后台服务” | 监督器线程没起来或 `ipc_port` 被占；改 `ipc_port` 后重启面板，并确认没有另一个面板实例 |
+| 状态区“服务正在恢复…”且详细信息有报错 | 按详细信息里的原因查：host 路径不对、`listen_port` 被占、systemd unit 不存在等 |
+| 改了配置不生效 | 配置只在面板启动时读一次，重启面板 |
+| 点「暂停服务」后服务又自己起来 | 还装着 systemd 服务（`systemctl --user status lrc-host-linux`），或另有一个面板实例；按“两种托管模式”处理 |
+| 只看到一台屏 / 画面被拉成 3840×1080 | 默认推整张 X root（yanfa2 双屏合成）；改 `monitor=DP-1` 或 `region=1920x1080+0+0` 后重启面板 |
+| 状态区中文变方框 | 正常不会（字体已内嵌）；出现请报告并附 `fc-list :lang=zh`、`echo $LANG` |
+| 脚本找不到窗口 | 标题是「远程控制服务」，`xdotool search --name 远程控制服务`；用 `--onlyvisible` 可过滤关窗缩后台后的隐藏窗口 |
+
+systemd 模式下的 host 日志：`journalctl --user -u lrc-host-linux`；直接拉起模式想看日志，
+可先退出面板，再用同样的参数手动跑一次 `lrc-host-linux`。
+
+### 已知限制
+
+- **只支持 X11**。Wayland 会话下采集/注入要换 PipeWire + portal，本期不做；
+- **没有系统托盘**（GNOME 已移除传统托盘）：关窗后只能“再次启动”唤回窗口；
+- 主控/被控都只支持单屏或整张 root，**运行中不能切显示器**（改 `monitor`/`region` 后重启）；
+- 界面固定尺寸、跟随 `Xft.dpi` 缩放，不跟系统主题（浅色/深色）；
+- 远程视口依赖同目录的 `lrc-client-linux`，只拷走面板会打不开画面。
+
+### 实测（yanfa2，X11 `:1`）
+
+验收脚本：`scripts/remote/verify-panel-linux.sh`（辅助 `panel_assert.py` 做像素断言、
+`wm_delete.py` 模拟点关闭按钮；隔离 HOME/XDG 与临时端口 17880/17898，每步打印 PASS/FAIL，
+可重复运行；截图输出到 `/tmp/lrc-panel-verify/`，不进仓库）。
+
+测试环境：Ubuntu 24.04.4 LTS、Xorg `:1`（3840×1080 双屏）、`Xft.dpi=96`、release 构建
+（脚本 `--build` 现场构建）。**2026-11-27 实测**：最终脚本连续跑 3 次（2 次干净 shell
+`env -i` + 1 次普通 shell）均为 **66 PASS / 0 FAIL / 0 SKIP**（单次约 92–93 s）。
+
+systemd 冒烟那一项只把 `HOME`/`XDG_CONFIG_HOME` 指到临时目录，`XDG_RUNTIME_DIR` 用
+真实会话值——否则面板内监督器执行 `systemctl --user` 找不到 user bus，会误判 unit
+不可用并回落 Direct 模式（验收脚本已把"没有回落 Direct"也作为断言）。
+
+| 验证项 | 操作 | 结果 |
+|---|---|---|
+| 构建 | `cargo build --release -p lrc-linux -p lrc-panel-linux --bins` | PASS |
+| 启动/窗口 | `--dump-layout` 9 个控件齐全；窗口 660×600（与布局一致，DPI=1）、标题「远程控制服务」；截图非纯色/非黑屏 | PASS |
+| 服务启停 | 点主开关 → host 进程出现（pid 3411538）、17880 监听、`service_enabled=true`；再点 → host 退出、端口关闭、`service_enabled=false`；状态区两态像素差异 1.5% | PASS |
+| 重启服务 | 点「重启服务」→ host PID 变化（3411538 → 3411740），端口持续监听 | PASS |
+| 远程视口 | 填 `127.0.0.1:17880` 点「打开远程画面」→ `lrc-client-linux` 进程 + 「lrc viewer」窗口出现并截图；再点关闭 → 进程/窗口消失 | PASS |
+| 单实例 | 第二次启动 2 ms 内退出码 0；面板进程数仍 1、窗口仍可见 | PASS |
+| 关窗后台 | `WM_DELETE_WINDOW` 后窗口 IsUnMapped、面板/host 存活、17880 仍监听；再启动 → 窗口 IsViewable 唤回 | PASS |
+| 开机自启 | 勾选 → `$XDG_CONFIG_HOME/autostart/lrc-panel-linux.desktop` 出现且 Exec 指向面板；取消 → 删除 | PASS |
+| 退出清理（直接拉起模式） | 点「退出」→ 面板/host 退出、17880 关闭、单实例 socket 删除 | PASS |
+| systemd 模式只读冒烟 | 临时 `HOME`/配置 + `systemd_unit=lrc-host-linux`：`host.running=true`、`service_enabled=true`、未回落 Direct；host 进程数 1→1、现有服务 `MainPID=1794264` 不变、7800 仍监听 | PASS |
+| systemd 模式退出 | 点「退出」→ 面板退出后服务仍 active、`MainPID=1794264` 未变、7800 仍监听、host 进程数 1→1、`$XDG_RUNTIME_DIR/lrc-panel-<user>.sock` 已清理（只读，未 stop/restart 现有服务） | PASS |
+| 面板显示 P2P 链路 | 面板拉起的视口连上后，状态区「远程画面」行显示 `P2P 中继 · 29 fps · 48 ms · 块模式`；被控中时标题为「正在被远程控制」；关掉视口后恢复「服务运行中」 | PASS |
+| 本机 host 的 P2P 链路 | host unit 加 `--signal 118.24.79.47:7801 --room 1 --p2p auto --peer-wait 2`；Linux 控制端带同参数连接 → host 日志 `第 N 条链路接入：path=relay_udp`、客户端 `path=relay_udp`、fps 27–29、`udp_rtt` 40–90 ms；空闲时 host 停在「等客户端登记」，不占会话 | PASS |
+
+截图（`/tmp/lrc-panel-verify/`，不提交仓库）：`panel_start.png`、`paused.png`、`running.png`、
+`viewer.png`、`single_instance.png`、`wake.png`、`hidden_wake.png`、`systemd_mode.png`。
+
+## 链路语义契约：EOF ≠ 读超时（P0，必须两端都重新编译）
+
+`lrc-transport` 的 `LinkReader::recv_timeout` 从这次修复起严格区分两种"没拿到消息"：
+
+| 结果 | 含义 | 上层该怎么处理 |
+|---|---|---|
+| `Ok(None)` | **真超时**，对端还活着 | 继续轮询（同时检查 stop/quit/看门狗） |
+| `Err(UnexpectedEof)` | **对端关闭**（TCP 收到 FIN） | 立刻结束会话、置 peer_gone、回 accept |
+
+以前两者都是 `Ok(None)`，被控端的 `reader_loop` 把 FIN 当"暂时没数据" `continue`，
+而 `read` 在 EOF 上会立刻返回 —— 没有阻塞点的纯忙循环。后果：一个 CPU 核 100%、
+`stop` 永不置位、会话不结束、单会话的 host 再也不 `accept`。**Linux 平台同样存在**
+（不是 Windows 独有）。改动在共享 crate，所以**任何一端都要重新编译**才生效，
+包括已经装在 `~/lrc/bin/` 的 `lrc-host-linux`。
+
+### 所有调用点（截至本次修复）
+
+| 位置 | 处理 | 结论 |
+|---|---|---|
+| `lrc-host-linux.rs` 握手 `recv_msg_timeout` | `Ok(None)`→握手超时；`Err`→读失败 | 正确 |
+| `lrc-host-linux.rs` `reader_loop` | `Ok(None)`→continue；`Err`→break + peer_gone + stop | 正确 |
+| `lrc-client-linux.rs` 握手 | `Ok(None)`→继续轮询；`Err`→Transient 重连 | 正确 |
+| `lrc-client-linux.rs` 会话循环 | `Ok(None)`→查 quit/stalled；`Err`→Disconnected | 正确 |
+
+新增调用点时请照此表处理：把 `Ok(None)` 当"断开"或把 `Err` 当"没数据"，都会重现问题。
+
+### 回归验证（不需要 Windows 端）
+
+`scripts/remote/eof_probe.py` 用纯 Python 走完握手后 `shutdown(SHUT_WR)`（只关写方向、
+进程继续存活），然后采样 host CPU 并尝试第二个客户端：
+
+```bash
+PID=$(systemctl --user show -p MainPID --value lrc-host-linux)
+python3 scripts/remote/eof_probe.py --port 7800 --pid "$PID" --seconds 4
+```
+
+实测对照（yanfa2，X11 :1，`--monitor DP-1`）：
+
+| 构建 | 半断开后 CPU | 日志 | 第二个客户端 |
+|---|---|---|---|
+| 修复前（线上旧二进制） | **104.4%**（占满一核） | 停在推流统计，**无**"会话结束" | **握手超时** |
+| 修复后 | **0.0%** | 立刻"客户端连接结束（对端关闭了连接）"→"会话结束"→"等待 TCP 客户端连接" | **握手成功** |
 
 ## ⚠️ VPS 上的一个坑（已修）
 
@@ -101,8 +483,9 @@ sudo ip rule add sport 7801 lookup main pref 8998
 ## 本期没做
 
 - **音频**（lrc-audio 是 WASAPI，Linux 要重写 PulseAudio/PipeWire）
-- 视频通道（NVENC）、自适应降级、多显示器切换（Linux 端只有块模式；
-  多屏要么整张 root 一起推，要么用 --monitor / --region 定死一台，运行中不能切）
+- 视频通道的**自适应降级**（Linux 端有 `--video off|auto|h264` 可手动指定，
+  但不做 Windows 版那种按画面内容自动切换）和**运行中切换显示器**
+  （`--monitor` / `--region` 只能启动时定死；不指定时推整张 X root）
 - **Wayland**（只支持 X11；Wayland 会话下采集要换 PipeWire+portal）
 
 ## 构建/测试
@@ -111,7 +494,8 @@ sudo ip rule add sport 7801 lookup main pref 8998
 # 同步源码到 yanfa2 并构建
 powershell -NoProfile -File scripts\remote\linux-build.ps1
 powershell -NoProfile -File scripts\remote\linux-build.ps1 -CargoArgs "test -p lrc-linux"
-# 一键安装（构建 + 装 bin + systemd 用户服务）；只要一台屏时加 -Monitor
+# 一键安装（构建 + 装 bin + 桌面入口 + systemd 用户服务）；只要一台屏时加 -Monitor
+# 面板 lrc-panel-linux 也一并装上，默认接管这个 systemd 服务
 powershell -NoProfile -File scripts\remote\install-linux-clients.ps1 -Monitor DP-1
 ```
 ## 排障：远程键盘打不进去（IBus 抢键）

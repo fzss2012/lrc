@@ -14,7 +14,8 @@ pub mod link;
 pub mod account;
 
 use std::io::{self, IoSlice, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::time::Duration;
 
 use lrc_proto::MAX_PAYLOAD;
 
@@ -24,6 +25,8 @@ const LEN_PREFIX: usize = 4;
 const READ_CHUNK: usize = 64 * 1024;
 /// 临时被切成非阻塞时，写遇到 WouldBlock 的重试次数（每次退避 200us）。
 const WOULD_BLOCK_SPINS: u32 = 100;
+/// `Conn::connect` 的默认连接超时。
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 一条连接的两端。
 pub struct Conn {
@@ -36,8 +39,32 @@ pub struct Conn {
 impl Conn {
     /// 主动连接。
     pub fn connect(addr: &str) -> io::Result<Self> {
-        let stream = TcpStream::connect(addr)?;
-        Self::from_tcp(stream)
+        Self::connect_timeout(addr, DEFAULT_CONNECT_TIMEOUT)
+    }
+
+    /// 主动连接，带连接超时。
+    ///
+    /// 解析出的每个地址平摊总预算（至少 1 秒），避免对着一台关机/被防火墙丢包
+    /// 的主机挂满系统的默认 TCP 超时（Linux 上约两分钟、Windows 上约 21 秒）。
+    pub fn connect_timeout(addr: &str, total: Duration) -> io::Result<Self> {
+        let addrs: Vec<SocketAddr> = addr.to_socket_addrs()?.collect();
+        if addrs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{addr}: 解析不到可用地址"),
+            ));
+        }
+        let per = (total / addrs.len() as u32).max(Duration::from_secs(1));
+        let mut last: Option<io::Error> = None;
+        for candidate in addrs {
+            match TcpStream::connect_timeout(&candidate, per) {
+                Ok(stream) => return Self::from_tcp(stream),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| {
+            io::Error::new(io::ErrorKind::TimedOut, format!("连接 {addr} 超时"))
+        }))
     }
 
     /// 从已建立的 TCP 流构造。
@@ -731,5 +758,27 @@ mod tests {
         }
         assert_eq!(conn.sent_bytes(), 0, "被拒绝的消息不应计入 sent_bytes");
         waiter.join().unwrap();
+    }
+
+    #[test]
+    fn connect_timeout_fails_fast_without_hanging() {
+        // 关着的本地端口：必须立刻报错，不能挂住。
+        let started = std::time::Instant::now();
+        let err = match Conn::connect_timeout("127.0.0.1:1", Duration::from_secs(2)) {
+            Ok(_) => panic!("关着的端口不该连得上"),
+            Err(e) => e,
+        };
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "连接失败用时应远小于预算：{:?}",
+            started.elapsed()
+        );
+        println!("关着的端口返回：{err}");
+
+        // 解析不到的域名：报错，不能 panic、不能挂住。
+        assert!(
+            Conn::connect_timeout("no-such-host.invalid:7800", Duration::from_secs(1)).is_err(),
+            "非法主机名必须返回错误"
+        );
     }
 }

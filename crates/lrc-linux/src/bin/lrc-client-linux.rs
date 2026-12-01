@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 use hmac::{Hmac, Mac};
 use lrc_codec as codec;
 use lrc_proto::{
-    auth_reason, codec_tag, ClientHello, Grid, InputEvent, Message, Pong, VideoAu, VideoFrame,
-    PROTO_VERSION,
+    auth_reason, codec_tag, ClientHello, FrameAck, Grid, InputEvent, Message, Pong, VideoAu,
+    VideoFrame, PROTO_VERSION,
 };
 use lrc_transport::link::{self, LinkReader, LinkWriter};
 use lrc_transport::Conn;
@@ -79,7 +79,10 @@ const USAGE: &str = "\
 ";
 
 fn parse_args() -> Result<Config, String> {
-    let mut password: Option<String> = None;
+    // 密码也可以走环境变量：面板拉起视口时用，避免密码出现在命令行里
+    // （命令行对同机其它用户可见）。
+    let mut password: Option<String> =
+        std::env::var("LRC_PASSWORD").ok().filter(|p| !p.is_empty());
     let mut connect: Option<String> = None;
     let mut signal: Option<String> = None;
     let mut room: u32 = 1;
@@ -148,7 +151,8 @@ fn parse_args() -> Result<Config, String> {
         }
     }
 
-    let password = password.ok_or_else(|| String::from("缺少 --password <密码>"))?;
+    let password =
+        password.ok_or_else(|| String::from("缺少 --password <密码>（或环境变量 LRC_PASSWORD）"))?;
     let p2p_available = signal.is_some() && p2p.enabled();
     if connect.is_none() && !p2p_available {
         return Err(String::from(
@@ -175,12 +179,83 @@ fn parse_args() -> Result<Config, String> {
 // ---------------------------------------------------------------- 共享状态
 
 /// 远端画布（被控端像素坐标系 BGRA，紧凑行）。
+/// 远端脏区（右/下为开区间，便于求并）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirtyRect {
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+}
+
+impl DirtyRect {
+    fn full(w: u32, h: u32) -> Self {
+        Self {
+            x0: 0,
+            y0: 0,
+            x1: w,
+            y1: h,
+        }
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            x0: self.x0.min(other.x0),
+            y0: self.y0.min(other.y0),
+            x1: self.x1.max(other.x1),
+            y1: self.y1.max(other.y1),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.x1 <= self.x0 || self.y1 <= self.y0
+    }
+}
+
 struct Canvas {
     width: u32,
     height: u32,
     bgra: Vec<u8>,
     /// 自上次渲染后有没有新数据
     dirty: bool,
+    /// 上次渲染后更新过的远端区域；`dirty_full` 为真时忽略它
+    dirty_rect: Option<DirtyRect>,
+    /// 整屏脏（尺寸变了/视频整帧/光标之外画面不可局部推断时）
+    dirty_full: bool,
+}
+
+impl Canvas {
+    /// 标记一块远端区域脏了（块帧走这条）。
+    fn mark(&mut self, r: DirtyRect) {
+        if r.is_empty() {
+            return;
+        }
+        self.dirty = true;
+        if self.dirty_full {
+            return;
+        }
+        self.dirty_rect = Some(match self.dirty_rect {
+            Some(prev) => prev.union(r),
+            None => r,
+        });
+    }
+
+    /// 整屏脏（视频 AU / 尺寸变化）。
+    fn mark_full(&mut self) {
+        self.dirty = true;
+        self.dirty_full = true;
+        self.dirty_rect = None;
+    }
+
+    /// 取走脏区并清标志：`None` 表示要重画整屏。
+    fn take_dirty(&mut self) -> Option<DirtyRect> {
+        let full = self.dirty_full;
+        let rect = if full { None } else { self.dirty_rect.take() };
+        self.dirty = false;
+        self.dirty_full = false;
+        self.dirty_rect = None;
+        rect
+    }
 }
 
 struct Shared {
@@ -207,6 +282,18 @@ struct Shared {
     udp_loss: AtomicU64,
     path: Mutex<&'static str>,
     ping_at: Mutex<Option<Instant>>,
+    /// 最近收到的帧序号（VideoFrame / VideoAu），ack 用
+    last_seq: AtomicU32,
+    /// 本会话已收的 payload 字节数。**必须每会话清零**：被控端每个会话都从 0 开始
+    /// 记 sent_bytes，如果客户端接着上一次的累计值上报，ack > sent 会让 host 的
+    /// inflight 恒为 0，流控从此永久失效。
+    ack_bytes: AtomicU64,
+    /// 已发出的 ack 条数（只做观测）
+    acks_sent: AtomicU64,
+    /// Ping 连续无响应的次数（看门狗）
+    ping_missed: AtomicU32,
+    /// 看门狗判定对端失联（半开连接 / 对端被挂起）
+    stalled: AtomicBool,
     /// 单调时钟起点（Ping 用）
     clock: Instant,
 }
@@ -219,6 +306,8 @@ impl Shared {
                 height: 0,
                 bgra: Vec::new(),
                 dirty: false,
+                dirty_rect: None,
+                dirty_full: true,
             }),
             out: Mutex::new(None),
             remote: Mutex::new(None),
@@ -239,8 +328,38 @@ impl Shared {
             udp_loss: AtomicU64::new(0),
             path: Mutex::new("tcp"),
             ping_at: Mutex::new(None),
+            last_seq: AtomicU32::new(0),
+            ack_bytes: AtomicU64::new(0),
+            acks_sent: AtomicU64::new(0),
+            ping_missed: AtomicU32::new(0),
+            stalled: AtomicBool::new(false),
             clock: Instant::now(),
         }
+    }
+
+    /// 新会话开始：清掉只属于"这条连接"的计数与看门狗状态。
+    fn reset_session(&self) {
+        self.last_seq.store(0, Ordering::Relaxed);
+        self.ack_bytes.store(0, Ordering::Relaxed);
+        self.ping_missed.store(0, Ordering::Relaxed);
+        self.stalled.store(false, Ordering::Relaxed);
+        *lock(&self.ping_at) = None;
+    }
+
+    /// 记录一条收到的消息：payload 字节计入 ack 统计，帧类消息更新 seq。
+    fn note_recv(&self, payload_bytes: usize, seq: Option<u32>) {
+        self.ack_bytes
+            .fetch_add(payload_bytes as u64, Ordering::Relaxed);
+        if let Some(seq) = seq {
+            self.last_seq.store(seq, Ordering::Relaxed);
+        }
+    }
+
+    fn ack_snapshot(&self) -> (u32, u64) {
+        (
+            self.last_seq.load(Ordering::Relaxed),
+            self.ack_bytes.load(Ordering::Relaxed),
+        )
     }
 
     fn now_ms(&self) -> u64 {
@@ -253,6 +372,21 @@ impl Shared {
             Some(tx) => tx.send(payload).is_ok(),
             None => false,
         }
+    }
+
+    /// 当前是否有会话（发送通道是否挂着）。
+    fn is_connected(&self) -> bool {
+        lock(&self.out).is_some()
+    }
+
+    /// 画布上还有没渲染的内容（UI 循环用它决定要不要空转）。
+    fn canvas_dirty(&self) -> bool {
+        lock(&self.canvas).dirty
+    }
+
+    /// 让下一帧重画整个窗口（尺寸变化/Expose 之后）。
+    fn mark_canvas_full(&self) {
+        lock(&self.canvas).mark_full();
     }
 
     fn remote_size(&self) -> Option<(u32, u32)> {
@@ -274,7 +408,7 @@ impl Shared {
         canvas.width = width;
         canvas.height = height;
         canvas.bgra = vec![0u8; len];
-        canvas.dirty = true;
+        canvas.mark_full();
     }
 
     fn set_path(&self, path: &'static str) {
@@ -398,7 +532,9 @@ fn supervise(cfg: Config, shared: Arc<Shared>) {
                     None => Err(String::from("未配置 --signal")),
                 },
                 PathKind::Tcp => match cfg.connect.as_deref() {
-                    Some(addr) => match Conn::connect(addr) {
+                    // 带超时：连一台关机/被防火墙丢包的主机时，默认 TCP 超时要两分钟，
+                    // 期间窗口没有任何反馈，用户会以为程序卡死。
+                    Some(addr) => match Conn::connect_timeout(addr, CONNECT_TIMEOUT) {
                         Ok(conn) => match link::from_tcp(conn) {
                             Ok(link) => Ok(link),
                             Err(e) => Err(format!("TCP split 失败：{e}")),
@@ -440,12 +576,14 @@ fn supervise(cfg: Config, shared: Arc<Shared>) {
                     shared.reconnect_count.fetch_add(1, Ordering::Relaxed);
                 }
                 attempt = 0;
+                // 新会话：清 ack/看门狗状态（host 那边的 sent_bytes 也是从 0 开始的）
+                shared.reset_session();
                 let (tx, rx) = channel::<Vec<u8>>();
                 spawn_writer(writer, rx);
                 *lock(&shared.out) = Some(tx.clone());
                 log::info!("已连接（{path}），开始接收");
                 shared.send(Message::RequestFull.encode());
-                spawn_pinger(tx.clone(), shared.clone());
+                spawn_control(shared.clone());
 
                 let end = session_loop(&mut reader, &shared, &tx);
                 *lock(&shared.out) = None;
@@ -529,24 +667,74 @@ fn spawn_writer(mut writer: LinkWriter, rx: Receiver<Vec<u8>>) {
     });
 }
 
-/// 每秒 Ping（RTT + 保活）。发送通道断开（会话结束）就退出。
-fn spawn_pinger(tx: Sender<Vec<u8>>, shared: Arc<Shared>) {
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(1));
-        if shared.quit.load(Ordering::Relaxed) {
-            break;
-        }
-        shared.note_ping();
-        let ping = Message::Ping(lrc_proto::Ping {
-            ts_ms: shared.now_ms(),
-        });
-        if tx.send(ping.encode()).is_err() {
-            break;
+/// 控制面线程：40ms 上报 ack、1s 一个 Ping，并做失联看门狗。
+///
+/// ack 不是可选装饰：被控端靠它计算"未确认字节"来做背压。没有 ack 时，
+/// Windows host 的 ack_fresh() 永远为假，流控整体关闭，拥塞时退化成阻塞写
+/// （最长 15s），表现就是"画面卡住、鼠标也点不动"。
+fn spawn_control(shared: Arc<Shared>) {
+    std::thread::spawn(move || {
+        let mut last_ack = Instant::now() - ACK_INTERVAL;
+        let mut last_ping = Instant::now();
+        // 会话结束（supervise 把 out 置空）就退出，别让每次重连都留下一个轮询线程。
+        while !shared.quit.load(Ordering::Relaxed) && shared.is_connected() {
+            std::thread::sleep(Duration::from_millis(10));
+
+            if last_ack.elapsed() >= ACK_INTERVAL {
+                last_ack = Instant::now();
+                let (seq, recv_bytes) = shared.ack_snapshot();
+                let ack = Message::VideoAck(FrameAck { seq, recv_bytes });
+                if shared.send(ack.encode()) {
+                    shared.acks_sent.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+
+            if last_ping.elapsed() >= PING_INTERVAL {
+                last_ping = Instant::now();
+                // 看门狗：上一个 Ping 还悬着且已经超时，说明对端没回包。
+                // 连续 PING_MISS_LIMIT 次就判定失联（半开连接、对端休眠/被挂起）。
+                match *lock(&shared.ping_at) {
+                    Some(at) => {
+                        if at.elapsed() >= PING_TIMEOUT {
+                            let missed = shared.ping_missed.fetch_add(1, Ordering::Relaxed) + 1;
+                            if missed >= PING_MISS_LIMIT {
+                                log::warn!("对端连续 {missed} 次 Ping 无响应，判定失联");
+                                shared.stalled.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    None => {
+                        shared.ping_missed.store(0, Ordering::Relaxed);
+                        shared.note_ping();
+                        let ping = Message::Ping(lrc_proto::Ping {
+                            ts_ms: shared.now_ms(),
+                        });
+                        if !shared.send(ping.encode()) {
+                            // 会话已结束（out=None）：等 supervise 收尾即可
+                            log::debug!("控制面线程：发送通道已关闭");
+                        }
+                    }
+                }
+            }
         }
     });
 }
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// 建 TCP 连接的超时。
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// 会话读的轮询粒度：超时是"没数据"，不是"断开"（断开由 recv_timeout 返回 Err 区分）。
+const READ_POLL: Duration = Duration::from_millis(200);
+/// 连续多少个 Ping 没回就判定对端失联（1s 一个 Ping）。
+const PING_MISS_LIMIT: u32 = 3;
+/// ack 上报间隔。被控端用它算未确认字节；40ms 足够跟上流控，又不至于太吵。
+const ACK_INTERVAL: Duration = Duration::from_millis(40);
+/// Ping 间隔（RTT + 保活 + 失联判定的心跳）。
+const PING_INTERVAL: Duration = Duration::from_secs(1);
+/// 一个 Ping 悬着超过这么久就算一次"没回"。
+const PING_TIMEOUT: Duration = Duration::from_secs(3);
+/// 最小重绘间隔（合并同一帧的多个分片，并把窗口刷新限制在 ~125Hz 以内）。
+const RENDER_INTERVAL: Duration = Duration::from_millis(8);
 
 fn send_link(writer: &mut LinkWriter, payload: &[u8]) -> Result<(), HandshakeError> {
     writer
@@ -574,10 +762,22 @@ fn recv_link_msg<'a>(
             }
         }
     } else {
-        match reader.recv(buf) {
-            Ok(Some(_)) => Ok(Some(())),
-            Ok(None) => Ok(None),
-            Err(e) => Err(e),
+        // TCP：同样要尊重 timeout。这里原先直接阻塞 recv，timeout 参数被完全忽略——
+        // 对端 accept 之后不说话（或卡在采集器初始化）就会让客户端永久挂住，
+        // 既不报错也不重连。改成在同一套 deadline 里轮询。
+        let deadline = Instant::now() + timeout;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                break Ok(None);
+            }
+            let left = deadline - now;
+            match reader.recv_timeout(buf, left.min(Duration::from_millis(200))) {
+                Ok(Some(_)) => break Ok(Some(())),
+                Ok(None) => continue,
+                // 读超时 -> recv_timeout 返回 Ok(None)；EOF 会从 Err 上来，直接透传
+                Err(e) => break Err(e),
+            }
         }
     };
     match read {
@@ -695,13 +895,20 @@ fn session_loop(reader: &mut LinkReader, shared: &Arc<Shared>, tx: &Sender<Vec<u
         if shared.quit.load(Ordering::Relaxed) {
             return SessionEnd::Quit;
         }
-        let n = match reader.recv(&mut buf) {
+        // 轮询式收包：既能及时响应 quit，也能让"对端失联"在看门狗判死后收敛。
+        // recv_timeout 在 TCP 上把 EOF 报成 Err(UnexpectedEof)，超时才是 Ok(None)。
+        let n = match reader.recv_timeout(&mut buf, READ_POLL) {
             Ok(Some(n)) => n,
             Ok(None) => {
                 if shared.quit.load(Ordering::Relaxed) {
                     return SessionEnd::Quit;
                 }
-                return SessionEnd::Disconnected(String::from("对端关闭了连接"));
+                if shared.stalled.load(Ordering::Relaxed) {
+                    return SessionEnd::Disconnected(format!(
+                        "对端 {PING_MISS_LIMIT} 秒无响应（半开连接？）"
+                    ));
+                }
+                continue;
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => {
@@ -712,6 +919,7 @@ fn session_loop(reader: &mut LinkReader, shared: &Arc<Shared>, tx: &Sender<Vec<u
             }
         };
         shared.recv_bytes.fetch_add(n as u64, Ordering::Relaxed);
+        shared.note_recv(n, None);
         if let Some(stats) = reader.udp_stats() {
             shared.set_udp_stats(stats);
         }
@@ -719,9 +927,11 @@ fn session_loop(reader: &mut LinkReader, shared: &Arc<Shared>, tx: &Sender<Vec<u
         match Message::decode(&buf) {
             Ok(Message::VideoFrame(frame)) => {
                 shared.video_mode.store(false, Ordering::Relaxed);
+                shared.note_recv(0, Some(frame.seq));
                 handle_frame(&frame, shared);
             }
             Ok(Message::VideoAu(au)) => {
+                shared.note_recv(0, Some(au.seq));
                 handle_au(&au, shared, tx, &mut decoder, &mut seen_key);
             }
             Ok(Message::Ping(ping)) => {
@@ -836,7 +1046,8 @@ fn handle_au(
                 canvas.bgra = vec![0u8; need];
             }
             canvas.bgra[..need].copy_from_slice(&bgra[..need]);
-            canvas.dirty = true;
+            // 视频是整帧覆盖，没法局部推断
+            canvas.mark_full();
         }
         Ok(None) => {}
         Err(e) => {
@@ -880,6 +1091,8 @@ fn handle_frame(frame: &VideoFrame<'_>, shared: &Arc<Shared>) {
     let mut canvas = lock(&shared.canvas);
     let stride = canvas.width as usize * 4;
     let mut decoded = 0u64;
+    // 本帧的脏区只看"实际解出来的块"：全屏重绘的帧才是整屏，普通差分帧通常只有几十个块
+    let mut dirty: Option<DirtyRect> = None;
     for entry in &frame.entries {
         let Some(rect) = block_rect(&grid, entry.idx, screen_w, screen_h) else {
             continue;
@@ -899,7 +1112,19 @@ fn handle_frame(frame: &VideoFrame<'_>, shared: &Arc<Shared>) {
             &mut canvas.bgra[offset..],
             stride,
         ) {
-            Ok(()) => decoded = decoded.saturating_add(1),
+            Ok(()) => {
+                decoded = decoded.saturating_add(1);
+                let r = DirtyRect {
+                    x0: rect.x,
+                    y0: rect.y,
+                    x1: rect.x + rect.w,
+                    y1: rect.y + rect.h,
+                };
+                dirty = Some(match dirty {
+                    Some(prev) => prev.union(r),
+                    None => r,
+                });
+            }
             Err(e) => log::warn!(
                 "块解码失败 idx={} codec={} {}x{}: {e}",
                 entry.idx,
@@ -909,7 +1134,10 @@ fn handle_frame(frame: &VideoFrame<'_>, shared: &Arc<Shared>) {
             ),
         }
     }
-    canvas.dirty = true;
+    match dirty {
+        Some(r) => canvas.mark(r),
+        None => canvas.mark_full(),
+    }
     drop(canvas);
     shared.decoded_blocks.fetch_add(decoded, Ordering::Relaxed);
     shared.frames.fetch_add(1, Ordering::Relaxed);
@@ -972,6 +1200,24 @@ fn hmac_sha256(key: &[u8], msg: &[u8]) -> Result<[u8; 32], String> {
 
 // ---------------------------------------------------------------- X11 / UI
 
+/// `LRC_FULL_RENDER=1` 时放弃脏区渲染，每帧重绘整窗（逃生开关）。
+fn full_render_forced() -> bool {
+    static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ONCE.get_or_init(|| std::env::var_os("LRC_FULL_RENDER").is_some())
+}
+
+/// 缩放坐标映射：`ceil` 向下取整用于左/上边界，向上取整用于右/下边界
+/// （否则缩小渲染时最后一列/行会漏，放大时边缘会被裁掉）。
+fn map_coord(src_v: u32, src_total: u32, dst_total: u16, ceil: bool) -> u32 {
+    if src_total == 0 || dst_total == 0 {
+        return 0;
+    }
+    let n = u64::from(src_v) * u64::from(dst_total);
+    let d = u64::from(src_total);
+    let v = if ceil { n.div_ceil(d) } else { n / d };
+    v.min(u64::from(dst_total)) as u32
+}
+
 struct Ui {
     conn: RustConnection,
     window: x11rb::protocol::xproto::Window,
@@ -979,78 +1225,168 @@ struct Ui {
     win_w: u16,
     win_h: u16,
     view: Vec<u8>,
+    /// put_image 用的紧凑缓冲（只有脏矩形那么大，X 协议不支持带步长的图）
+    sub: Vec<u8>,
     keymap: HashMap<u8, (u16, bool)>,
+    /// 当前按下的键（keycode → 发出去的 scancode）。失焦/退出时据此补发抬起，
+    /// 否则远端会卡住 Ctrl/Alt/Shift，只能重连。
+    pressed: HashMap<u8, (u16, bool)>,
     mapped: (u32, u32, u16, u16),
     xmap: Vec<u32>,
+    ymap: Vec<u32>,
     shown_path: &'static str,
     wm_protocols: u32,
     wm_delete: u32,
 }
 
 impl Ui {
-    fn rebuild_xmap(&mut self, canvas_w: u32, canvas_h: u32, win_w: u16, win_h: u16) {
-        if win_w == 0 || win_h == 0 {
+    /// 预计算"窗口坐标 → 画布坐标"的映射（拉伸铺满，与鼠标映射口径一致）。
+    fn rebuild_maps(&mut self, canvas_w: u32, canvas_h: u32, win_w: u16, win_h: u16) {
+        if win_w == 0 || win_h == 0 || canvas_w == 0 || canvas_h == 0 {
             return;
         }
-        self.xmap.clear();
-        self.xmap.reserve(usize::from(win_w));
-        for x in 0..u32::from(win_w) {
-            let sx = (u64::from(x) * u64::from(canvas_w) / u64::from(win_w)) as u32;
-            self.xmap.push(sx.min(canvas_w.saturating_sub(1)));
-        }
+        let map = |dst_count: u16, src: u32| -> Vec<u32> {
+            let mut m = Vec::with_capacity(usize::from(dst_count));
+            for d in 0..u32::from(dst_count) {
+                let s = (u64::from(d) * u64::from(src) / u64::from(dst_count)) as u32;
+                m.push(s.min(src.saturating_sub(1)));
+            }
+            m
+        };
+        self.xmap = map(win_w, canvas_w);
+        self.ymap = map(win_h, canvas_h);
         self.mapped = (canvas_w, canvas_h, win_w, win_h);
     }
 
-    /// 脏帧：画布 → 窗口缓冲 → put_image。
+    /// 画布坐标 → 窗口坐标（ceil 用于右/下边界，保证缩放后不留缝）。
+    fn map_dst(&self, src_v: u32, src_total: u32, dst_total: u16, ceil: bool) -> u32 {
+        map_coord(src_v, src_total, dst_total, ceil)
+    }
+
+    /// 脏帧渲染：只处理脏矩形。
+    ///
+    /// 原来每个脏帧都把整个窗口逐像素重算一遍再整窗 put_image：1080p 源缩到
+    /// 1280×720 时是 ~92 万次 4 字节拷贝 + 每帧 3.7MB 的 X 传输，而桌面绝大多数
+    /// 帧只变了几十个块。改成按脏矩形缩放 + put 子矩形后，静态桌面几乎不花钱。
     fn render_if_dirty(&mut self, shared: &Arc<Shared>) -> Result<bool, String> {
         let started = Instant::now();
-        let rendered = {
+        let (dx0, dy0, dw, dh) = {
             let mut canvas = lock(&shared.canvas);
             if !canvas.dirty || canvas.width == 0 || canvas.height == 0 {
-                false
+                return Ok(false);
+            }
+            let (cw, ch) = (canvas.width, canvas.height);
+            let win_w = self.win_w;
+            let win_h = self.win_h;
+            if win_w == 0 || win_h == 0 {
+                canvas.take_dirty();
+                return Ok(false);
+            }
+            let need = usize::from(win_w) * usize::from(win_h) * 4;
+            if self.view.len() != need {
+                self.view = vec![0u8; need];
+            }
+            if self.mapped != (cw, ch, win_w, win_h)
+                || self.xmap.len() != usize::from(win_w)
+                || self.ymap.len() != usize::from(win_h)
+            {
+                self.rebuild_maps(cw, ch, win_w, win_h);
+            }
+
+            // LRC_FULL_RENDER=1：退回整窗重绘（脏区渲染出问题时的逃生开关）
+            let dirty = canvas.take_dirty();
+            let rect = if full_render_forced() {
+                None
             } else {
-                let (cw, ch) = (canvas.width, canvas.height);
-                let need = usize::from(self.win_w) * usize::from(self.win_h) * 4;
-                if self.view.len() != need {
-                    self.view = vec![0u8; need];
-                }
-                if self.mapped.0 != cw
-                    || self.mapped.1 != ch
-                    || self.mapped.2 != self.win_w
-                    || self.mapped.3 != self.win_h
-                {
-                    self.rebuild_xmap(cw, ch, self.win_w, self.win_h);
-                }
-                if self.xmap.len() != usize::from(self.win_w) {
-                    self.rebuild_xmap(cw, ch, self.win_w, self.win_h);
-                }
-                let stride = cw as usize * 4;
-                let win_w = usize::from(self.win_w);
-                let win_h = usize::from(self.win_h);
-                for y in 0..win_h {
-                    let sy = (y as u64 * u64::from(ch) / u64::from(self.win_h.max(1))) as usize;
-                    let sy = sy.min(ch as usize - 1);
-                    let src_row = &canvas.bgra[sy * stride..];
-                    let dst_row = &mut self.view[y * win_w * 4..(y + 1) * win_w * 4];
-                    for x in 0..win_w {
-                        let s = self.xmap[x] as usize * 4;
-                        let d = x * 4;
-                        dst_row[d..d + 4].copy_from_slice(&src_row[s..s + 4]);
+                dirty
+                    .map(|r| DirtyRect {
+                        x0: r.x0.min(cw),
+                        y0: r.y0.min(ch),
+                        x1: r.x1.min(cw),
+                        y1: r.y1.min(ch),
+                    })
+                    .filter(|r| !r.is_empty())
+            }
+            .unwrap_or_else(|| DirtyRect::full(cw, ch));
+
+            // 远端矩形 → 窗口矩形：左/上取 floor、右/下取 ceil，避免缩放后留缝
+            let dx0 = self.map_dst(rect.x0, cw, win_w, false);
+            let dx1 = self.map_dst(rect.x1, cw, win_w, true).max(dx0 + 1).min(u32::from(win_w));
+            let dy0 = self.map_dst(rect.y0, ch, win_h, false);
+            let dy1 = self.map_dst(rect.y1, ch, win_h, true).max(dy0 + 1).min(u32::from(win_h));
+            let (dw, dh) = (dx1 - dx0, dy1 - dy0);
+
+            let stride = cw as usize * 4;
+            let sub_w = dw as usize;
+            let sub_len = sub_w * dh as usize * 4;
+            if self.sub.len() != sub_len {
+                self.sub = vec![0u8; sub_len];
+            }
+            let view_stride = usize::from(win_w) * 4;
+            // 窗口与画布同尺寸时是纯内存拷贝，不用查映射表
+            let one_to_one = cw == u32::from(win_w) && ch == u32::from(win_h);
+
+            for row in 0..dh as usize {
+                let wy = dy0 as usize + row;
+                let sy = self.ymap[wy] as usize;
+                let src_row = &canvas.bgra[sy * stride..];
+                let start = row * sub_w * 4;
+                if one_to_one {
+                    let s = dx0 as usize * 4;
+                    self.sub[start..start + sub_w * 4]
+                        .copy_from_slice(&src_row[s..s + sub_w * 4]);
+                } else {
+                    for (i, wx) in (dx0 as usize..dx1 as usize).enumerate() {
+                        let s = self.xmap[wx] as usize * 4;
+                        let d = start + i * 4;
+                        self.sub[d..d + 4].copy_from_slice(&src_row[s..s + 4]);
                     }
                 }
-                canvas.dirty = false;
-                true
+                // 同步到整窗缓冲：Expose/截图/快照都靠它
+                let vd = wy * view_stride + dx0 as usize * 4;
+                let vd_end = vd + sub_w * 4;
+                self.view[vd..vd_end].copy_from_slice(&self.sub[start..start + sub_w * 4]);
             }
+            if dw == 0 || dh == 0 {
+                return Ok(false);
+            }
+            (dx0, dy0, dw, dh)
         };
-        if !rendered {
-            return Ok(false);
-        }
-        self.put_view()?;
+
+        self.put_rect(dx0, dy0, dw, dh)?;
         shared
             .render_us
             .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         shared.render_n.fetch_add(1, Ordering::Relaxed);
         Ok(true)
+    }
+
+    /// 把一个窗口子矩形（数据在 `self.sub`）推到窗口。
+    fn put_rect(&mut self, x: u32, y: u32, w: u32, h: u32) -> Result<(), String> {
+        if w == 0 || h == 0 || self.win_w == 0 || self.win_h == 0 {
+            return Ok(());
+        }
+        let w16 = u16::try_from(w).map_err(|_| format!("脏区宽度 {w} 超过 u16"))?;
+        let h16 = u16::try_from(h).map_err(|_| format!("脏区高度 {h} 超过 u16"))?;
+        // X 协议的 dst_x/dst_y 是 i16
+        let x16 = i16::try_from(x).map_err(|_| format!("脏区 x={x} 超过 i16"))?;
+        let y16 = i16::try_from(y).map_err(|_| format!("脏区 y={y} 超过 i16"))?;
+        self.conn
+            .put_image(
+                ImageFormat::Z_PIXMAP,
+                self.window,
+                self.gc,
+                w16,
+                h16,
+                x16,
+                y16,
+                0,
+                24,
+                &self.sub,
+            )
+            .map_err(|e| format!("put_image: {e}"))?;
+        self.conn.flush().map_err(|e| format!("flush: {e}"))?;
+        Ok(())
     }
 
     fn put_view(&mut self) -> Result<(), String> {
@@ -1172,9 +1508,12 @@ fn run_ui(cfg: Config, shared: Arc<Shared>) -> Result<(), String> {
         win_w: cfg.width as u16,
         win_h: cfg.height as u16,
         view: vec![0u8; cfg.width as usize * cfg.height as usize * 4],
+        sub: Vec::new(),
         keymap,
+        pressed: HashMap::new(),
         mapped: (0, 0, 0, 0),
         xmap: Vec::new(),
+        ymap: Vec::new(),
         shown_path: "tcp",
         wm_protocols,
         wm_delete,
@@ -1192,14 +1531,19 @@ fn run_loop(ui: &mut Ui, cfg: &Config, shared: &Arc<Shared>) -> Result<(), Strin
     let mut snapshot_done = false;
     let mut first_render: Option<Instant> = None;
     let mut resized = false;
+    // 渲染节拍：一条逻辑帧会被拆成多条 VideoFrame，如果来一块就整窗重画一次，
+    // 一次全屏刷新就要白干 N 遍。这里把 8ms 内的脏块合并成一次重绘。
+    let mut last_render = Instant::now() - RENDER_INTERVAL;
 
     while !shared.quit.load(Ordering::Relaxed) {
+        let mut events = 0usize;
         loop {
             let event = match ui.conn.poll_for_event() {
                 Ok(Some(ev)) => ev,
                 Ok(None) => break,
                 Err(e) => return Err(format!("poll_for_event: {e}")),
             };
+            events += 1;
             if handle_event(ui, &event, shared)? {
                 shared.quit.store(true, Ordering::Relaxed);
             }
@@ -1224,8 +1568,11 @@ fn run_loop(ui: &mut Ui, cfg: &Config, shared: &Arc<Shared>) -> Result<(), Strin
             }
         }
 
-        // 脏帧渲染
-        if ui.render_if_dirty(shared)? {
+        // 脏帧渲染（按节拍，顺带把同一帧的多条分片合并成一次重绘）
+        let mut rendered = false;
+        if last_render.elapsed() >= RENDER_INTERVAL && ui.render_if_dirty(shared)? {
+            last_render = Instant::now();
+            rendered = true;
             let first = *first_render.get_or_insert_with(Instant::now);
             // 整帧是分多条 VideoFrame 发的，第一块到手就截图会只截到一条；
             // 等 1.5 秒（拿到完整画面）再写快照。
@@ -1286,7 +1633,7 @@ fn run_loop(ui: &mut Ui, cfg: &Config, shared: &Arc<Shared>) -> Result<(), Strin
                 "blocks"
             };
             println!(
-                "fps={:.0} recv_kbps={:.1} decoded_blocks={} mode={} video_fps={:.1} rtt_ms={:.2} path={} udp_rtt={:.1} udp_loss={} window={}x{} decode_ms={:.2} render_ms={:.2} reconnects={}",
+                "fps={:.0} recv_kbps={:.1} decoded_blocks={} mode={} video_fps={:.1} rtt_ms={:.2} path={} udp_rtt={:.1} udp_loss={} window={}x{} decode_ms={:.2} render_ms={:.2} reconnects={} acks={} stalled={}",
                 dframes as f64 / dt,
                 dbytes as f64 * 8.0 / 1000.0 / dt,
                 dblocks,
@@ -1300,7 +1647,9 @@ fn run_loop(ui: &mut Ui, cfg: &Config, shared: &Arc<Shared>) -> Result<(), Strin
                 ui.win_h,
                 decode_ms,
                 render_ms,
-                shared.reconnect_count.load(Ordering::Relaxed)
+                shared.reconnect_count.load(Ordering::Relaxed),
+                shared.acks_sent.load(Ordering::Relaxed),
+                shared.stalled.load(Ordering::Relaxed)
             );
             let _ = std::io::stdout().flush();
             last_stats = Instant::now();
@@ -1310,8 +1659,16 @@ fn run_loop(ui: &mut Ui, cfg: &Config, shared: &Arc<Shared>) -> Result<(), Strin
             stat_bytes = bytes;
         }
 
-        std::thread::sleep(Duration::from_millis(1));
+        // 空闲降频：桌面不动、没有事件、画布也不脏时没必要 1000Hz 轮询
+        let idle = !rendered && events == 0 && !shared.canvas_dirty();
+        std::thread::sleep(if idle {
+            Duration::from_millis(8)
+        } else {
+            Duration::from_millis(1)
+        });
     }
+    // 退出前把按下的键抬起，别把远端留在"按着某个键"的状态
+    release_all_keys(ui, shared);
     Ok(())
 }
 
@@ -1320,27 +1677,16 @@ fn handle_event(ui: &mut Ui, event: &Event, shared: &Arc<Shared>) -> Result<bool
     match event {
         Event::Expose(ev) => {
             if ev.count == 0 {
+                // 暴露区域可能被 WM 擦掉：先按整窗缓冲补一次，再让渲染器重画脏区
                 ui.put_view()?;
             }
         }
         Event::ConfigureNotify(ev) => {
             if ev.width != ui.win_w || ev.height != ui.win_h {
                 ui.set_window_size(ev.width, ev.height);
-                ui.conn
-                    .put_image(
-                        ImageFormat::Z_PIXMAP,
-                        ui.window,
-                        ui.gc,
-                        ev.width,
-                        ev.height,
-                        0,
-                        0,
-                        0,
-                        24,
-                        &ui.view,
-                    )
-                    .map_err(|e| format!("put_image(configure): {e}"))?;
-                ui.conn.flush().map_err(|e| format!("flush: {e}"))?;
+                // 窗口尺寸变了必须整窗重画（缩放映射也一起失效了），
+                // 交给渲染节拍统一做，避免这里同步 put 一次又立刻被覆盖。
+                shared.mark_canvas_full();
             }
         }
         Event::KeyPress(ev) => {
@@ -1359,9 +1705,14 @@ fn handle_event(ui: &mut Ui, event: &Event, shared: &Arc<Shared>) -> Result<bool
             let (rx, ry) = map_pointer(ui, shared, i32::from(ev.event_x), i32::from(ev.event_y));
             shared.send(Message::Input(InputEvent::MouseMove { x: rx, y: ry }).encode());
         }
+        Event::FocusOut(_) => {
+            // 失焦后 X 不再送 KeyRelease：不补发的话远端会卡住修饰键
+            release_all_keys(ui, shared);
+        }
         Event::ClientMessage(ev) => {
             if ev.type_ == ui.wm_protocols && ev.data.as_data32()[0] == ui.wm_delete {
                 log::info!("窗口关闭请求");
+                release_all_keys(ui, shared);
                 return Ok(true);
             }
         }
@@ -1387,6 +1738,11 @@ fn send_key(ui: &mut Ui, shared: &Arc<Shared>, keycode: u8, down: bool) -> Resul
         log::debug!("未知 keycode={keycode}，忽略");
         return Ok(false);
     };
+    if down {
+        ui.pressed.insert(keycode, (scancode, extended));
+    } else {
+        ui.pressed.remove(&keycode);
+    }
     shared.send(
         Message::Input(InputEvent::Key {
             scancode,
@@ -1396,6 +1752,29 @@ fn send_key(ui: &mut Ui, shared: &Arc<Shared>, keycode: u8, down: bool) -> Resul
         .encode(),
     );
     Ok(false)
+}
+
+/// 把当前按下的键全部抬起。
+///
+/// 窗口失焦（Alt+Tab、点别的窗口）时 X 不会再送 KeyRelease，远端就会一直按着
+/// Shift/Ctrl；用户切回来打字时输入全被修饰键污染。退出时同理。
+fn release_all_keys(ui: &mut Ui, shared: &Arc<Shared>) {
+    if ui.pressed.is_empty() {
+        return;
+    }
+    let held: Vec<(u16, bool)> = ui.pressed.drain().map(|(_, m)| m).collect();
+    let n = held.len();
+    for (scancode, extended) in held {
+        shared.send(
+            Message::Input(InputEvent::Key {
+                scancode,
+                down: false,
+                extended,
+            })
+            .encode(),
+        );
+    }
+    log::debug!("失焦/退出：已释放 {n} 个按下的键");
 }
 
 fn send_button(
@@ -1510,10 +1889,29 @@ fn keysym_to_scancode(keysym: u32) -> Option<(u16, bool)> {
         0xff7f => (0x45, false),
         0xff14 => (0x46, false),
         0xff8d => (0x1C, true),
+        // 小键盘：数字/运算键在 Windows 上是独立扫描码，缺了这些远端按不了小键盘
+        0xffb0 => (0x52, false), // KP_0
+        0xffb1 => (0x4F, false), // KP_1
+        0xffb2 => (0x50, false), // KP_2
+        0xffb3 => (0x51, false), // KP_3
+        0xffb4 => (0x4B, false), // KP_4
+        0xffb5 => (0x4C, false), // KP_5
+        0xffb6 => (0x4D, false), // KP_6
+        0xffb7 => (0x47, false), // KP_7
+        0xffb8 => (0x48, false), // KP_8
+        0xffb9 => (0x49, false), // KP_9
+        0xffae => (0x53, false), // KP_Decimal
+        0xffaf => (0x35, true),  // KP_Divide
+        0xffaa => (0x37, true),  // KP_Multiply
+        0xffad => (0x4A, false), // KP_Subtract
+        0xffab => (0x4E, false), // KP_Add
+        0xff61 => (0x37, true),  // Print
         _ => {
+            // F1..F12：0x3B..0x44 连续，但 F11/F12 在 set 1 里跳到 0x57/0x58。
+            // 旧写法用 0x3B+idx 一律外推，F11/F12 会变成 NumLock/ScrollLock。
             if (0xffbe..=0xffc9).contains(&keysym) {
-                let idx = keysym - 0xffbe;
-                return Some((0x3B + idx as u16, false));
+                let idx = (keysym - 0xffbe) as u16;
+                return Some((if idx < 10 { 0x3B + idx } else { 0x57 + (idx - 10) }, false));
             }
             return None;
         }
@@ -1675,6 +2073,117 @@ mod tests {
         assert_eq!(keysym_to_scancode(0xffbe), Some((0x3B, false)));
         assert_eq!(keysym_to_scancode(0xffe3), Some((0x1D, false)));
         assert!(keysym_to_scancode(0x1234_5678).is_none());
+    }
+
+    #[test]
+    fn function_keys_do_not_collide_with_numlock() {
+        // F1..F10 连续；F11/F12 在 set 1 里是 0x57/0x58
+        assert_eq!(keysym_to_scancode(0xffc2), Some((0x3B + 4, false))); // F5
+        assert_eq!(keysym_to_scancode(0xffc7), Some((0x44, false))); // F10
+        assert_eq!(keysym_to_scancode(0xffc8), Some((0x57, false))); // F11
+        assert_eq!(keysym_to_scancode(0xffc9), Some((0x58, false))); // F12
+        // 这两个不能是 NumLock(0x45)/ScrollLock(0x46)
+        assert_ne!(keysym_to_scancode(0xffc8), Some((0x45, false)));
+        assert_ne!(keysym_to_scancode(0xffc9), Some((0x46, false)));
+    }
+
+    #[test]
+    fn dirty_rect_union_covers_changed_blocks() {
+        let a = DirtyRect {
+            x0: 64,
+            y0: 64,
+            x1: 128,
+            y1: 128,
+        };
+        let b = DirtyRect {
+            x0: 1920 - 64,
+            y0: 0,
+            x1: 1920,
+            y1: 64,
+        };
+        let u = a.union(b);
+        assert_eq!((u.x0, u.y0, u.x1, u.y1), (64, 0, 1920, 128));
+        assert!(!u.is_empty());
+        // 整屏矩形吞掉任何子矩形
+        let small = DirtyRect {
+            x0: 1,
+            y0: 1,
+            x1: 3,
+            y1: 3,
+        };
+        assert_eq!(DirtyRect::full(4, 4).union(small), DirtyRect::full(4, 4));
+    }
+
+    #[test]
+    fn canvas_marks_full_after_size_change() {
+        let mut c = Canvas {
+            width: 1920,
+            height: 1080,
+            bgra: vec![0; 16],
+            dirty: false,
+            dirty_rect: None,
+            dirty_full: false,
+        };
+        c.mark(DirtyRect {
+            x0: 0,
+            y0: 0,
+            x1: 64,
+            y1: 64,
+        });
+        assert_eq!(
+            c.take_dirty(),
+            Some(DirtyRect {
+                x0: 0,
+                y0: 0,
+                x1: 64,
+                y1: 64
+            })
+        );
+        assert!(!c.dirty);
+
+        // 整屏脏之后再局部脏，仍然按整屏算（不能被缩回局部）
+        c.mark_full();
+        c.mark(DirtyRect {
+            x0: 0,
+            y0: 0,
+            x1: 64,
+            y1: 64,
+        });
+        assert_eq!(c.take_dirty(), None);
+    }
+
+    #[test]
+    fn dirty_rect_maps_to_window_without_seams() {
+        // 缩小：1920 → 1280
+        let dx0 = map_coord(0, 1920, 1280, false);
+        let dx1 = map_coord(1920, 1920, 1280, true);
+        assert_eq!((dx0, dx1), (0, 1280));
+        // 最后一块（1856..1920）必须贴到窗口右边界，不能空一列
+        let last = map_coord(1856, 1920, 1280, false);
+        let last_end = map_coord(1920, 1920, 1280, true);
+        assert_eq!(last_end, 1280);
+        assert!(last < last_end);
+
+        // 放大：1920 → 2560，右边界不越界
+        assert_eq!(map_coord(1920, 1920, 2560, true), 2560);
+        // 1:1
+        assert_eq!(map_coord(1080, 1080, 1080, true), 1080);
+        // 退化输入
+        assert_eq!(map_coord(10, 0, 1280, false), 0);
+        assert_eq!(map_coord(10, 1920, 0, false), 0);
+    }
+
+    #[test]
+    fn keypad_keys_are_mapped() {
+        assert_eq!(keysym_to_scancode(0xffb0), Some((0x52, false))); // KP_0
+        assert_eq!(keysym_to_scancode(0xffb5), Some((0x4C, false))); // KP_5
+        assert_eq!(keysym_to_scancode(0xffb9), Some((0x49, false))); // KP_9
+        assert_eq!(keysym_to_scancode(0xffab), Some((0x4E, false))); // KP_Add
+        assert_eq!(keysym_to_scancode(0xffad), Some((0x4A, false))); // KP_Subtract
+        assert_eq!(keysym_to_scancode(0xffaa), Some((0x37, true))); // KP_Multiply(ext)
+        // 小键盘回车 vs 主键盘回车
+        assert_eq!(keysym_to_scancode(0xff8d), Some((0x1C, true)));
+        assert_eq!(keysym_to_scancode(0xff0d), Some((0x1C, false)));
     }
 
     #[test]

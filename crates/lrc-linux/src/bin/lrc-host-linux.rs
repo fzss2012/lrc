@@ -443,27 +443,45 @@ fn establish_udp(
     );
     static NEVER: AtomicBool = AtomicBool::new(false);
     let stop = cancel.unwrap_or(&NEVER);
-    let established = lrc_relay::establish_cancellable(
-        true,
-        relay,
-        room,
-        None,
-        Duration::from_secs(u64::from(peer_wait)),
-        punch_timeout(p2p),
-        stop,
-    )
+    let mut waiting_logged = false;
+    // 没客户端来的时候 relay 也会返回一个“保活用”的 relay 模式 Established；
+    // 直接拿它开会话会白等 6s 握手超时，把单流 host 卡在半死会话里。
+    // 所以这里要一直登记/等 peer，直到真的配对成功或 TCP 先到（cancel）。
+    loop {
+        let established = lrc_relay::establish_cancellable(
+            true,
+            relay,
+            room,
+            None,
+            Duration::from_secs(u64::from(peer_wait)),
+            punch_timeout(p2p),
+            stop,
+        )
         .map_err(|e| format!("relay 建立失败：{e}"))?;
-    let peer = established.conn_peer();
-    let lrc_relay::Established { socket, mode, .. } = established;
-    let path = mode.kind();
-    let conn = UdpConn::new(socket, peer, mode).map_err(|e| format!("UdpConn::new 失败：{e}"))?;
-    log::info!("P2P 链路就绪：path={path} peer={peer}");
-    let udp = Arc::new(conn);
-    Ok(AcquiredLink {
-        writer: LinkWriter::Udp(Arc::clone(&udp)),
-        reader: LinkReader::Udp(udp),
-        path,
-    })
+        if !established.peer_seen() {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(String::from("TCP 先到，取消 P2P 等待"));
+            }
+            if !waiting_logged {
+                log::info!("P2P：等客户端登记（每 {peer_wait}s 重新登记一次，TCP 兜底仍在监听）");
+                waiting_logged = true;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+            continue;
+        }
+        let peer = established.conn_peer();
+        let lrc_relay::Established { socket, mode, .. } = established;
+        let path = mode.kind();
+        let conn =
+            UdpConn::new(socket, peer, mode).map_err(|e| format!("UdpConn::new 失败：{e}"))?;
+        log::info!("P2P 链路就绪：path={path} peer={peer}");
+        let udp = Arc::new(conn);
+        return Ok(AcquiredLink {
+            writer: LinkWriter::Udp(Arc::clone(&udp)),
+            reader: LinkReader::Udp(udp),
+            path,
+        });
+    }
 }
 
 fn accept_tcp(listener: Option<&TcpListener>) -> Result<AcquiredLink, String> {

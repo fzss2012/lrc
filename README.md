@@ -29,10 +29,11 @@
 | `lrc-client` | 主控端：窗口 + 收流→解码→呈现；采集本地输入回传 |
 | `lrc-bench` | 离线带宽基准（真实桌面帧 + 五种场景） |
 | `lrc-video` | （M2）NVENC 视频通道 |
+| `lrc-panel-linux` | Linux（X11）图形控制面板（对应 Windows `lrc-panel`）：进程内跑监督器，管理被控端/远程视口 |
 
 设计与线格式见 `docs/DESIGN.md`，里程碑见 `docs/ROADMAP.md`，
 使用手册见 `docs/USAGE.md`，实测数据见 `docs/MEASUREMENTS.md`，
-**Linux（X11）被控端/控制端见 `docs/LINUX.md`**，
+**Linux（X11）被控端/控制端/图形控制面板见 `docs/LINUX.md`**（面板见其中「控制面板（lrc-panel-linux）」一节），
 **VPS 部署（lrc-relay）见 `docs/VPS-DEPLOY.md`**（含本次腾讯云部署的真实记录与排障清单）。
 
 ## 快速开始
@@ -53,6 +54,17 @@ target\release\lrc-host.exe --listen 0.0.0.0:7800 --password 1234 --display 0 --
 # 主控端
 target\release\lrc-client.exe --connect 127.0.0.1:7800 --password 1234 --stats
 ```
+
+Linux（X11）图形控制面板：构建三个二进制后直接运行（面板要找得到同目录的 host/client）：
+
+```bash
+cargo build --release -p lrc-linux --bin lrc-host-linux --bin lrc-client-linux \
+                      -p lrc-panel-linux --bin lrc-panel-linux
+DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority target/release/lrc-panel-linux
+```
+
+也可以从 Windows 一键构建+安装（含桌面菜单入口）：
+`powershell -NoProfile -File scripts\remote\install-linux-clients.ps1 -Monitor DP-1`。
 
 ## 验收脚本
 

@@ -157,6 +157,8 @@ fn open_udp(
                 socket: client.take_socket(),
                 mode: peer_mode,
                 direct_peer,
+                // 控制端发起打洞时对端一定在场；peer_seen 只对 host 侧有意义。
+                peer_seen: true,
             })
         }
     }

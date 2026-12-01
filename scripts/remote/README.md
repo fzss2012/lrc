@@ -51,6 +51,33 @@ powershell -NoProfile -File scripts\remote\connect-yanfa2.ps1 -Vnc
 # 然后 VNC 客户端连 127.0.0.1:5900
 ```
 
+## Linux 控制面板（lrc-panel-linux）
+
+`scripts\remote\install-linux-clients.ps1` 现在会一并构建并安装 Linux 控制面板：
+二进制在 `~/lrc/bin/lrc-panel-linux`，桌面入口写
+`~/.local/share/applications/lrc-panel.desktop`（应用菜单里搜“远程控制服务”）。
+
+```powershell
+# 构建 host/client/panel 三件套 + 装 bin + 写桌面入口 + 装 systemd 用户服务
+powershell -NoProfile -File scripts\remote\install-linux-clients.ps1 -Monitor DP-1
+# 同时开 P2P（UDP 直连/中继）：会写进 host 的 systemd 单元和面板 config.txt，
+# 控制端要用同一个 signal + room 才连得上（房间号别和别人共用）
+powershell -NoProfile -File scripts\remote\install-linux-clients.ps1 -Monitor DP-1 -Signal 118.24.79.47:7801 -Room 1
+# 只重装（复用上次构建产物）
+powershell -NoProfile -File scripts\remote\install-linux-clients.ps1 -SkipBuild
+```
+
+在 yanfa2 桌面上从应用菜单启动；SSH 里用：
+
+```bash
+DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority ~/lrc/bin/lrc-panel-linux
+```
+
+面板默认接管安装脚本装的 `lrc-host-linux` systemd 用户服务（配置
+`systemd_unit=lrc-host-linux`），不需要卸载服务；关窗只是缩后台，服务继续跑。
+配置在 `~/.config/lrc/config.txt`（`lrc-panel-linux --config` 打开），改完重启面板生效。
+详见 `docs/LINUX.md` 的「控制面板（lrc-panel-linux）」一节。
+
 ## 常驻（systemd）
 
 ```bash

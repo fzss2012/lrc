@@ -28,6 +28,7 @@ pub mod personal;
 mod personal_store;
 pub mod probe;
 pub mod status;
+pub mod sys;
 
 pub use config::Config;
 pub use daemon::Daemon;
