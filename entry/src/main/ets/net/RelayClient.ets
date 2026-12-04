@@ -11,6 +11,7 @@ import { socket } from '@kit.NetworkKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { ByteReader, ByteWriter, ProtocolException } from './Wire';
 import { NetAddr } from './UdpLink';
+import { LrcLog } from './LrcLog';
 
 export class RelayErrorKind {
   static readonly ROOM_EMPTY: string = 'room_empty';
@@ -344,6 +345,7 @@ export class RelayClient {
         const connect = new RelayMsg(RelayType.CONNECT);
         connect.room = room;
         sess.send(relay, connect.encode());
+        LrcLog.i('relay: CONNECT room=' + room + ' → ' + relay.key() + ' (try ' + attempt + ')');
         const until = Date.now() + perTryTimeoutMs;
         while (Date.now() < until) {
           const remain = Math.max(1, until - Date.now());
@@ -376,11 +378,14 @@ export class RelayClient {
         }
       }
       if (host === null) {
+        LrcLog.e('relay: CONNECT 超时，未收到 CONNECT_OK');
         throw new RelayException(RelayErrorKind.TIMEOUT,
           'CONNECT room=' + room + ' 超时（relay ' + relay.key() + ' 没响应）');
       }
       // 打洞：双方同时向对端公网地址发 0xFF，收到对端包即直连成功
+      LrcLog.i('relay: CONNECT_OK host=' + host.key() + ' tag=' + tag);
       const punched = punchTimeoutMs > 0 && (await RelayClient.punch(sess, host, punchTimeoutMs));
+      LrcLog.i('relay: punch=' + punched);
       if (!punched) {
         return new Established(sess.detach(), host, true);
       }

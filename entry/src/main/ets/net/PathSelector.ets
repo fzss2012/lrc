@@ -5,6 +5,7 @@
 import { socket } from '@kit.NetworkKit';
 import { Established, RelayClient, RelayException } from './RelayClient';
 import { LinkException, NetAddr, Path, UdpLink } from './UdpLink';
+import { LrcLog } from './LrcLog';
 
 export class Endpoint {
   /** 信令地址 "ip:port"（用于房间登记、地址交换和打洞）。 */
@@ -39,13 +40,16 @@ export class PathSelector {
       throw new LinkException('信令地址无效：' + this.endpoint.signal);
     }
     progress('P2P 打洞连接 ' + signal.key() + ' …');
+    LrcLog.i('PathSelector: signal=' + signal.key() + ' room=' + this.endpoint.room);
     let established: Established | null = null;
     try {
       established = await RelayClient.connectOrRelay(signal, this.endpoint.room, PathSelector.PUNCH_MS);
     } catch (e) {
       const err = e as RelayException;
+      LrcLog.e('PathSelector: 建链失败 kind=' + err.kind + ' msg=' + err.message);
       throw new LinkException('P2P 打洞失败：' + err.message);
     }
+    LrcLog.i('PathSelector: established viaRelay=' + established.viaRelay + ' peer=' + established.peer.key());
     const relay = established.viaRelay ? signal : null;
     const link = new UdpLink(established.udp, established.peer, relay);
     if (established.viaRelay) {

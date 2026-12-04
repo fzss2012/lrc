@@ -12,6 +12,15 @@ import { image } from '@kit.ImageKit';
 import nativeEntry from 'libentry.so';
 import { BlockEntry, CodecTag, VideoFrame, WindowTopic } from './Proto';
 
+/** 一帧里待并行解码的 JPEG 块。 */
+interface PendingJpeg {
+  data: Uint8Array;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
 export class ScreenBuffer {
   private _width: number = 0;
   private _height: number = 0;
@@ -92,6 +101,7 @@ export class ScreenBuffer {
       return false;
     }
     const blockCount = frame.blockCount();
+    const jpegs: PendingJpeg[] = [];
     for (const e of frame.entries) {
       const idx = e.idx;
       if (idx < 0 || idx >= blockCount) {
@@ -106,7 +116,17 @@ export class ScreenBuffer {
       if (w <= 0 || h <= 0) {
         continue;
       }
+      if (e.codec === CodecTag.JPEG) {
+        // JPEG 走系统 image 解码：单块一次 createImageSource 开销很大，
+        // 一帧里可能有几百块，必须并行（真机上串行只有 ~2fps）
+        const job: PendingJpeg = { data: e.data, x: x, y: y, w: w, h: h };
+        jpegs.push(job);
+        continue;
+      }
       await this.decodeBlock(e, x, y, w, h);
+    }
+    if (jpegs.length > 0) {
+      await this.decodeJpegBatch(jpegs);
     }
     return frame.isFull();
   }
@@ -130,6 +150,32 @@ export class ScreenBuffer {
     }
     this.decodeErrors += 1;
     this.lastError = '未知 codec ' + block.codec;
+  }
+
+  /** JPEG 块的并行解码池（并发度 8：系统解码在 native 线程，能真正并行）。 */
+  private async decodeJpegBatch(jobs: PendingJpeg[]): Promise<void> {
+    if (jobs.length === 1) {
+      const only = jobs[0];
+      await this.decodeJpeg(only.data, only.x, only.y, only.w, only.h);
+      return;
+    }
+    const concurrency = Math.min(8, jobs.length);
+    let cursor = 0;
+    const workers: Promise<void>[] = [];
+    for (let i = 0; i < concurrency; i++) {
+      workers.push(this.jpegWorker(jobs, cursor));
+      cursor += 1;
+    }
+    await Promise.all(workers);
+  }
+
+  private async jpegWorker(jobs: PendingJpeg[], slot: number): Promise<void> {
+    let i = slot;
+    while (i < jobs.length) {
+      const job = jobs[i];
+      await this.decodeJpeg(job.data, job.x, job.y, job.w, job.h);
+      i += 8;
+    }
   }
 
   private checkRc(rc: number, what: string): void {

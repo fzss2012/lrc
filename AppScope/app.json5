@@ -1,6 +1,8 @@
 {
   "app": {
-    "bundleName": "com.example.lrc",
+    // ⚠️ 临时调试身份：与本机 debug profile 的 bundle-name 一致，才能装到真机。
+    // 换成正式证书时，这里应改回自有 bundleName（如 com.lrc.harmony）。
+    "bundleName": "art.twinasset.dsh",
     "vendor": "example",
     "versionCode": 1000000,
     "versionName": "1.0.0",

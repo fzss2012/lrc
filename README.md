@@ -19,9 +19,11 @@
 
 | 角色 | 状态 | 证据 |
 |---|---|---|
-| 主控（鸿蒙看 Windows 桌面） | ✅ 已实测 **1920×1080 · 30fps · UDP 中继** | `artifacts/shot-stream.jpeg` |
+| 主控（鸿蒙看 Windows 桌面） | ✅ 模拟器 **1920×1080 · 30fps**；✅ 真机 Mate 70 Pro+ **1920×1080 · UDP 中继** | `artifacts/shot-stream.jpeg`、`artifacts/real-controller2.jpeg` |
 | 被控（Windows 侧看鸿蒙屏幕） | ✅ 已实测 **握手通过 + 收到 7 帧 JPEG（8fps/2930kbps）** | `artifacts/host-frame2.jpg` |
 | 输入回放（被控端真正操作其他应用） | ⚠️ 受阻于系统权限，见 03 §2 | — |
+| 真机帧率（动态内容） | ⏳ host 推 30fps，手机渲染 ~4fps（瓶颈：PixelMap 整帧上传），见 04 §5.3 | — |
+| 真机装包 | ✅ 需签名；当前用本机 debug 证书（bundle 临时改为 `art.twinasset.dsh`），见 04 §5.1 | — |
 
 ## 目录
 

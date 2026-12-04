@@ -18,6 +18,7 @@ import {
 } from './Proto';
 import { SessionAuth } from './SessionAuth';
 import { ScreenBuffer } from './ScreenBuffer';
+import { LrcLog } from './LrcLog';
 
 /** 会话事件回调（全部在主线程事件循环上触发）。 */
 export interface SessionListener {
@@ -209,6 +210,7 @@ export class LrcSession {
       this.status('握手…');
       const hello = await this.handshake(link);
       this.status('已连接 ' + hello.width + 'x' + hello.height + ' · ' + link.path);
+      LrcLog.i('session 连接成功 ' + hello.width + 'x' + hello.height + ' path=' + link.path);
       this.listener.onConnected(hello, link.path);
       link.sendMessage(Proto.requestFull());
       link.sendMessage(Proto.frameRate(this.initialFrameRate));
@@ -231,6 +233,7 @@ export class LrcSession {
       } else {
         reason = this.running ? err.message : '已断开';
       }
+      LrcLog.e('session 结束 reason=' + reason);
     } finally {
       this.running = false;
       this.clearWindowTimers();
