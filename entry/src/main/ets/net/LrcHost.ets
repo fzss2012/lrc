@@ -1,0 +1,508 @@
+/**
+ * 被控端会话：在 relay 登记房间 → 等主控端接入 → 打洞/降级 relay → 服务端握手 →
+ * 采集屏幕并推 VIDEO_FRAME，同时接收 INPUT_EVENT 回放。
+ *
+ * 对齐 D:\lrc\crates\lrc-host（采集→差分流→编码→发送；回放输入）的**简化版**：
+ *   - 画面：整帧单块 MJPEG（blocksX=blocksY=1，blockSize=画面长边），先跑通链路与解码闭环；
+ *     块级差分 + zstd 无损（文字/办公场景的零变化零发送）是下一步优化，协议已预留。
+ *   - 输入：收下并回显；真正注入受 HarmonyOS 权限限制，见 InputInjector.ets 的说明。
+ *
+ * 握手（服务端方向，逐函数对齐 lrc-transport）：
+ *   CLIENT_HELLO(0x01) / SESSION_HELLO(0x05) → SERVER_HELLO(0x02)
+ *   [受管会话] HOST_PROOF(0x06) = HMAC(secret, "LRC/session/v1/host" || hello || serverHello)
+ *   ← AUTH_REQUEST(0x03) → 校验 → AUTH_RESULT(0x04)
+ */
+import { display } from '@kit.ArkUI';
+import { ByteReader, ByteWriter } from './Wire';
+import { Endpoint } from './PathSelector';
+import { LinkDeadException, NetAddr, UdpLink } from './UdpLink';
+import { Packet, RelayErrorKind, RelayException, RelayMsg, RelayType, UdpSession } from './RelayClient';
+import { BlockEntry, CodecTag, InputEvent, MsgType, Proto, ServerHello } from './Proto';
+import { SessionAuth } from './SessionAuth';
+import { ScreenCapture } from './ScreenCapture';
+import { InputSink } from './InputInjector';
+
+export class HostConfig {
+  signal: string = '';
+  room: number = 1;
+  password: string = '';
+  fps: number = 15;
+  quality: number = 70;
+  /** 受管会话（账号模式）下由目录下发；非空即校验 controller 证词。 */
+  secret: string | null = null;
+}
+
+export interface HostListener {
+  onStatus(text: string): void;
+  onPeerConnected(peer: string): void;
+  onPeerGone(reason: string): void;
+  onFrameStats(fps: number, kbps: number, width: number, height: number): void;
+  onInputText(text: string): void;
+  onError(text: string): void;
+}
+
+class HostMsgQueue {
+  private q: Uint8Array[] = [];
+  private waiter: ((v: Uint8Array | null) => void) | null = null;
+  private wakeId: number = -1;
+
+  push(payload: Uint8Array): void {
+    const waiter = this.waiter;
+    if (waiter !== null) {
+      this.waiter = null;
+      if (this.wakeId >= 0) {
+        clearTimeout(this.wakeId);
+        this.wakeId = -1;
+      }
+      waiter(payload);
+      return;
+    }
+    this.q.push(payload);
+  }
+
+  read(timeoutMs: number): Promise<Uint8Array | null> {
+    if (this.q.length > 0) {
+      const head = this.q.shift();
+      return Promise.resolve(head === undefined ? null : head);
+    }
+    return new Promise<Uint8Array | null>((resolve) => {
+      this.waiter = resolve;
+      this.wakeId = setTimeout(() => {
+        this.waiter = null;
+        this.wakeId = -1;
+        resolve(null);
+      }, Math.max(1, timeoutMs));
+    });
+  }
+
+  clear(): void {
+    this.q = [];
+    if (this.wakeId >= 0) {
+      clearTimeout(this.wakeId);
+      this.wakeId = -1;
+    }
+    this.waiter = null;
+  }
+}
+
+export class LrcHost {
+  private static readonly KEEPALIVE_MS: number = 1000;
+  private static readonly PEER_WAIT_MS: number = 60000;
+  private static readonly PUNCH_MS: number = 2000;
+  private static readonly HANDSHAKE_TIMEOUT_MS: number = 8000;
+
+  private config: HostConfig;
+  private listener: HostListener;
+  private sink: InputSink;
+  private capture: ScreenCapture = new ScreenCapture();
+  private queue: HostMsgQueue = new HostMsgQueue();
+
+  private running: boolean = false;
+  private serving: boolean = false;
+  private link: UdpLink | null = null;
+  private session: UdpSession | null = null;
+  private peerText: string = '';
+
+  private seq: number = 0;
+  private sending: boolean = false;
+  private frameTimer: number = -1;
+  private frameCount: number = 0;
+  private frameBytes: number = 0;
+  private statsAt: number = 0;
+  private lastReportedFps: number = 0;
+  private needFull: boolean = true;
+  private targetFps: number = 15;
+
+  constructor(config: HostConfig, listener: HostListener, sink: InputSink) {
+    this.config = config;
+    this.listener = listener;
+    this.sink = sink;
+    this.targetFps = Math.max(1, Math.min(60, config.fps));
+  }
+
+  isRunning(): boolean {
+    return this.running;
+  }
+
+  isServing(): boolean {
+    return this.serving;
+  }
+
+  peer(): string {
+    return this.peerText;
+  }
+
+  start(): void {
+    if (this.running) {
+      return;
+    }
+    this.running = true;
+    this.statsAt = Date.now();
+    this.loop().catch((e: Error) => {
+      this.listener.onError('被控端异常退出：' + e.message);
+      this.running = false;
+    });
+  }
+
+  stop(): void {
+    this.running = false;
+    this.stopFrames();
+    this.closeLink();
+    const session = this.session;
+    this.session = null;
+    if (session !== null) {
+      session.closeQuietly();
+    }
+    this.serving = false;
+  }
+
+  // ------------------------------------------------------------------
+
+  private async loop(): Promise<void> {
+    this.listener.onStatus('正在连接信令 ' + this.config.signal + ' …');
+    const signal = NetAddr.parse(this.config.signal);
+    if (signal === null) {
+      throw new Error('信令地址无效：' + this.config.signal);
+    }
+    while (this.running) {
+      try {
+        await this.waitPeerAndServe(signal);
+      } catch (e) {
+        const err = e as Error;
+        if (err instanceof RelayException) {
+          const relayErr = err as RelayException;
+          if (relayErr.kind === RelayErrorKind.IO) {
+            this.listener.onError(err.message);
+          }
+        }
+        if (this.running) {
+          this.listener.onStatus('重新登记房间 ' + this.config.room + ' …');
+          await new Promise<void>((resolve) => setTimeout(resolve, 1000));
+        }
+      }
+    }
+  }
+
+  /** 登记 → 等 PEER_WANTS → 打洞/relay → 服务一次会话 → 回到登记。 */
+  private async waitPeerAndServe(signal: NetAddr): Promise<void> {
+    const session = await UdpSession.open();
+    this.session = session;
+    let tag = -1;
+    try {
+      for (let attempt = 0; attempt < 3 && tag < 0; attempt++) {
+        const register = new RelayMsg(RelayType.REGISTER);
+        register.room = this.config.room;
+        register.role = RelayType.ROLE_HOST;
+        session.send(signal, register.encode());
+        const until = Date.now() + 3000;
+        while (Date.now() < until) {
+          const pkt = await session.next(Math.max(1, until - Date.now()));
+          if (pkt === null) {
+            break;
+          }
+          let msg: RelayMsg | null = null;
+          try {
+            msg = RelayMsg.decode(pkt.data);
+          } catch (e) {
+            msg = null;
+          }
+          if (msg !== null && msg.type === RelayType.REGISTER_OK && msg.room === this.config.room) {
+            tag = msg.tag;
+            break;
+          }
+        }
+      }
+      if (tag < 0) {
+        throw new RelayException(RelayErrorKind.TIMEOUT, 'REGISTER room=' + this.config.room + ' 超时');
+      }
+      this.listener.onStatus('已登记房间 ' + this.config.room + '（tag=' + tag + '），等待主控端…');
+
+      // 等主控端 CONNECT：期间每秒 KEEPALIVE 保活房间（TTL 60 秒）
+      const deadline = Date.now() + LrcHost.PEER_WAIT_MS;
+      let nextKeepalive = 0;
+      let peer: NetAddr | null = null;
+      while (this.running && Date.now() < deadline && peer === null) {
+        const now = Date.now();
+        if (now >= nextKeepalive) {
+          const ka = new RelayMsg(RelayType.KEEPALIVE);
+          ka.room = this.config.room;
+          ka.tag = tag;
+          session.send(signal, ka.encode());
+          nextKeepalive = now + LrcHost.KEEPALIVE_MS;
+        }
+        const pkt = await session.next(Math.min(LrcHost.KEEPALIVE_MS, Math.max(1, deadline - now)));
+        if (pkt === null) {
+          continue;
+        }
+        let msg: RelayMsg | null = null;
+        try {
+          msg = RelayMsg.decode(pkt.data);
+        } catch (e) {
+          msg = null;
+        }
+        if (msg !== null && msg.type === RelayType.PEER_WANTS && msg.room === this.config.room) {
+          peer = msg.addr;
+        }
+      }
+      if (!this.running) {
+        return;
+      }
+      if (peer === null) {
+        this.listener.onStatus('60 秒内没有主控端接入，重新登记…');
+        return;
+      }
+      this.listener.onStatus('主控端已接入，打洞中…');
+      const punched = await this.punch(session, peer);
+      const udp = session.detach();
+      this.session = null;
+      const link = new UdpLink(udp, peer, punched ? null : signal);
+      this.link = link;
+      this.peerText = peer.key();
+      link.onMessage = (payload: Uint8Array) => {
+        this.queue.push(payload);
+      };
+      link.start();
+      this.listener.onStatus(punched ? '链路：UDP 直连' : '链路：UDP 中继');
+      await this.serve(link);
+    } finally {
+      if (this.session !== null) {
+        this.session.closeQuietly();
+        this.session = null;
+      }
+      this.closeLink();
+    }
+  }
+
+  /** 双向 0xFF 探测：拿到对端任意包即直连成功。 */
+  private async punch(session: UdpSession, peer: NetAddr): Promise<boolean> {
+    const deadline = Date.now() + LrcHost.PUNCH_MS;
+    let nextSend = 0;
+    while (Date.now() < deadline) {
+      const now = Date.now();
+      if (now >= nextSend) {
+        session.send(peer, new Uint8Array([RelayType.PUNCH_BYTE]));
+        nextSend = now + RelayType.PUNCH_INTERVAL_MS;
+      }
+      const wait = Math.max(1, Math.min(nextSend, deadline) - Date.now());
+      const pkt = await session.next(wait);
+      if (pkt === null) {
+        continue;
+      }
+      if (pkt.from.key() === peer.key()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // ------------------------------------------------------------------
+  // 服务端握手 + 推流
+  // ------------------------------------------------------------------
+
+  private async serve(link: UdpLink): Promise<void> {
+    const screen = this.displaySize();
+    let peerLabel = this.peerText;
+    try {
+      const opening = await this.readMessage(link, LrcHost.HANDSHAKE_TIMEOUT_MS);
+      if (opening === null) {
+        throw new Error('等不到客户端握手包');
+      }
+      const r = new ByteReader(opening);
+      const type = r.u8();
+      if (type !== MsgType.CLIENT_HELLO && type !== MsgType.SESSION_HELLO) {
+        throw new Error('握手首包类型非法：0x' + type.toString(16));
+      }
+      const version = r.u16();
+      const clientId = r.bytes(16);
+      const nonceC = r.bytes(16);
+      let route = 0;
+      if (type === MsgType.SESSION_HELLO) {
+        route = r.u8();
+      }
+      const managed = this.config.secret !== null;
+
+      const nonceS = SessionAuth.randomId16();
+      const hello = new ServerHello(version === 1 ? 1 : 1, screen[0], screen[1], 0, nonceS);
+      const serverHelloBytes = Proto.serverHello(hello);
+      link.sendMessage(serverHelloBytes);
+
+      if (managed) {
+        const secret = this.config.secret as string;
+        const tag = SessionAuth.hostProof(secret, opening, serverHelloBytes);
+        link.sendMessage(Proto.hostProofMsg(tag));
+      }
+
+      const authReq = await this.readMessage(link, LrcHost.HANDSHAKE_TIMEOUT_MS);
+      if (authReq === null || authReq[0] !== MsgType.AUTH_REQUEST || authReq.length < 33) {
+        link.sendMessage(Proto.authResult(false, 1));
+        throw new Error('客户端未回送 AUTH_REQUEST');
+      }
+      const mac = authReq.slice(1, 33);
+      let ok = false;
+      if (managed) {
+        ok = SessionAuth.equal(SessionAuth.controllerProof(this.config.secret as string, opening, serverHelloBytes), mac);
+      } else {
+        const data = new Uint8Array(nonceC.length + nonceS.length);
+        data.set(nonceC, 0);
+        data.set(nonceS, nonceC.length);
+        ok = SessionAuth.equal(SessionAuth.hmacBytes(SessionAuth.utf8(this.config.password), data), mac);
+      }
+      link.sendMessage(Proto.authResult(ok, ok ? 0 : 1));
+      if (!ok) {
+        throw new Error('口令校验失败');
+      }
+
+      this.serving = true;
+      this.listener.onPeerConnected(peerLabel);
+      this.listener.onStatus('已被主控：' + screen[0] + '×' + screen[1]);
+      this.queue.clear();
+      this.startFrames(link, screen[0], screen[1]);
+      await this.readInputs(link);
+    } finally {
+      this.stopFrames();
+      this.serving = false;
+      this.listener.onPeerGone('会话结束');
+    }
+  }
+
+  private async readMessage(link: UdpLink, timeoutMs: number): Promise<Uint8Array | null> {
+    const payload = await this.queue.read(timeoutMs);
+    if (payload === null && link.isDead()) {
+      throw new LinkDeadException('打洞/握手期间链路断开');
+    }
+    return payload;
+  }
+
+  private async readInputs(link: UdpLink): Promise<void> {
+    this.statsAt = Date.now();
+    while (this.running && this.serving) {
+      const payload = await this.queue.read(250);
+      if (payload === null) {
+        if (link.isDead()) {
+          throw new LinkDeadException('主控端 6 秒无响应');
+        }
+        this.reportStats();
+        continue;
+      }
+      const type = payload[0];
+      if (type === MsgType.INPUT_EVENT) {
+        const event = Proto.parseInput(payload);
+        if (event !== null) {
+          this.sink.handle(event);
+          this.listener.onInputText(this.sink.lastText());
+        }
+      } else if (type === MsgType.PING) {
+        const r = new ByteReader(payload);
+        r.u8();
+        link.sendMessage(Proto.pong(r.u64()));
+      } else if (type === MsgType.REQUEST_FULL) {
+        this.needFull = true;
+      } else if (type === MsgType.FRAME_RATE) {
+        const r = new ByteReader(payload);
+        r.u8();
+        const fps = r.u16();
+        this.targetFps = Math.max(1, Math.min(60, fps));
+        this.restartFrameTimer();
+      } else if (type === MsgType.VIDEO_ACK) {
+        // 客户端确认；块差分/自适应码率接入后在这里统计
+      }
+      this.reportStats();
+    }
+  }
+
+  private displaySize(): number[] {
+    try {
+      const d = display.getDefaultDisplaySync();
+      return [d.width, d.height];
+    } catch (e) {
+      return [1280, 720];
+    }
+  }
+
+  private startFrames(link: UdpLink, width: number, height: number): void {
+    this.stopFrames();
+    const interval = Math.max(16, Math.round(1000 / this.targetFps));
+    this.frameTimer = setInterval(() => {
+      this.sendOneFrame(link, width, height);
+    }, interval);
+  }
+
+  private restartFrameTimer(): void {
+    const link = this.link;
+    if (link === null) {
+      return;
+    }
+    const size = this.displaySize();
+    this.startFrames(link, size[0], size[1]);
+  }
+
+  private stopFrames(): void {
+    if (this.frameTimer >= 0) {
+      clearInterval(this.frameTimer);
+      this.frameTimer = -1;
+    }
+  }
+
+  /** 抓一帧 → JPEG 编码 → 整帧单块 VIDEO_FRAME。 */
+  private async sendOneFrame(link: UdpLink, width: number, height: number): Promise<void> {
+    if (this.sending || !this.serving) {
+      return;
+    }
+    this.sending = true;
+    try {
+      const frame = await this.capture.capture(this.config.quality);
+      if (frame === null) {
+        this.listener.onError(this.capture.errorText());
+        return;
+      }
+      const w = frame.width;
+      const h = frame.height;
+      const blockSize = Math.max(w, h);
+      // 块载荷：[0][w u16le][h u16le][jpeg]
+      const block = new Uint8Array(5 + frame.jpeg.length);
+      const bv = new DataView(block.buffer as ArrayBuffer);
+      block[0] = 0;
+      bv.setUint16(1, w & 0xffff, true);
+      bv.setUint16(3, h & 0xffff, true);
+      block.set(frame.jpeg, 5);
+      const flags = this.needFull ? 1 : 0;
+      this.needFull = false;
+      const entry = new BlockEntry(0, CodecTag.JPEG, block);
+      this.seq = (this.seq + 1) | 0;
+      const msg = Proto.videoFrame(this.seq, flags, 0, blockSize, 1, 1, [entry]);
+      link.sendMessage(msg);
+      this.frameCount += 1;
+      this.frameBytes += msg.length;
+    } catch (e) {
+      const err = e as Error;
+      this.listener.onError('发送帧失败：' + err.message);
+    } finally {
+      this.sending = false;
+    }
+  }
+
+  private reportStats(): void {
+    const now = Date.now();
+    if (now - this.statsAt < 1000) {
+      return;
+    }
+    const elapsed = now - this.statsAt;
+    const fps = Math.round((this.frameCount * 1000) / elapsed);
+    const kbps = Math.round((this.frameBytes * 8) / elapsed);
+    this.lastReportedFps = fps;
+    this.frameCount = 0;
+    this.frameBytes = 0;
+    this.statsAt = now;
+    const size = this.displaySize();
+    this.listener.onFrameStats(fps, kbps, size[0], size[1]);
+  }
+
+  private closeLink(): void {
+    const link = this.link;
+    this.link = null;
+    this.queue.clear();
+    if (link !== null) {
+      link.close();
+    }
+  }
+}

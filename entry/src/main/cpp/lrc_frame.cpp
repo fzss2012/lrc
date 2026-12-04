@@ -1,0 +1,350 @@
+/*
+ * HarmonyOS 原生块解码：把 lrc 的块编码（D:\lrc\crates\lrc-codec）解到 RGBA8888 帧缓冲。
+ *
+ * 块载荷布局（与 Kotlin 端 ScreenBuffer.kt 逐字节对齐）：
+ *   LOSSLESS(0): [mode u8][w u16le][h u16le][zstd payload]
+ *                mode 0 = zstd + 行内左预测；mode 1 = 纯 zstd
+ *                mode 2 = 调色板 8bit 索引；mode 3 = 调色板 4bit packed
+ *                调色板解压后：[colors u16le][palette colors*4 BGRA][indices]
+ *   JPEG(1):     [0 u8][w u16le][h u16le][jpeg bytes]   （JPEG 在 ArkTS 侧用 image 模块解码）
+ *   RAW(2):      [w*h*4 BGRA]                          （无 5 字节头）
+ *
+ * 直连/中继的「小端消息层」与这里的字节序无关：块内多字节字段是**小端**。
+ */
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+#include "napi/native_api.h"
+#include "zstd.h"
+
+namespace {
+
+constexpr int kErrArgs = -1;
+constexpr int kErrZstd = -2;
+constexpr int kErrSize = -3;
+constexpr int kErrCodec = -4;
+constexpr int kErrMode = -5;
+
+/** 解码暂存区，按需增长；单线程事件循环内复用，避免每块 malloc。 */
+uint8_t* g_scratch = nullptr;
+size_t g_scratch_cap = 0;
+
+bool EnsureScratch(size_t need) {
+    if (need <= g_scratch_cap) {
+        return true;
+    }
+    auto* p = static_cast<uint8_t*>(::realloc(g_scratch, need));
+    if (p == nullptr) {
+        return false;
+    }
+    g_scratch = p;
+    g_scratch_cap = need;
+    return true;
+}
+
+bool GetBytes(napi_env env, napi_value value, uint8_t** out, size_t* len) {
+    bool isArrayBuffer = false;
+    if (napi_is_arraybuffer(env, value, &isArrayBuffer) == napi_ok && isArrayBuffer) {
+        void* data = nullptr;
+        size_t length = 0;
+        if (napi_get_arraybuffer_info(env, value, &data, &length) != napi_ok) {
+            return false;
+        }
+        *out = static_cast<uint8_t*>(data);
+        *len = length;
+        return true;
+    }
+    napi_typedarray_type type;
+    size_t length = 0;
+    void* data = nullptr;
+    napi_value arrayBuffer = nullptr;
+    size_t byteOffset = 0;
+    if (napi_get_typedarray_info(env, value, &type, &length, &data, &arrayBuffer, &byteOffset) != napi_ok) {
+        return false;
+    }
+    *out = static_cast<uint8_t*>(data);
+    *len = length;
+    return true;
+}
+
+bool GetInt(napi_env env, napi_value value, int32_t* out) {
+    return napi_get_value_int32(env, value, out) == napi_ok;
+}
+
+/** 行内左预测还原：每个像素的 4 个字节分别累加左邻。 */
+void UndoPredict(uint8_t* buf, size_t rowBytes, int32_t rows) {
+    for (int32_t row = 0; row < rows; ++row) {
+        uint8_t* p = buf + static_cast<size_t>(row) * rowBytes;
+        for (size_t i = 4; i < rowBytes; ++i) {
+            p[i] = static_cast<uint8_t>(p[i] + p[i - 1]);
+        }
+    }
+}
+
+/** BGRA 源块 → 目标 RGBA 帧缓冲的 (x,y) 位置。 */
+void BlitBgra(const uint8_t* src, uint8_t* dst, int32_t dstW, int32_t dstH,
+              int32_t x, int32_t y, int32_t w, int32_t h) {
+    for (int32_t row = 0; row < h; ++row) {
+        int32_t dy = y + row;
+        if (dy < 0 || dy >= dstH) {
+            continue;
+        }
+        const uint8_t* s = src + static_cast<size_t>(row) * static_cast<size_t>(w) * 4;
+        uint8_t* d = dst + (static_cast<size_t>(dy) * static_cast<size_t>(dstW) + static_cast<size_t>(x)) * 4;
+        for (int32_t col = 0; col < w; ++col) {
+            d[0] = s[2];  // R
+            d[1] = s[1];  // G
+            d[2] = s[0];  // B
+            d[3] = s[3];  // A
+            s += 4;
+            d += 4;
+        }
+    }
+}
+
+/** 调色板展开（mode 2 = 8bit 索引，mode 3 = 4bit packed，低半字节在前）。 */
+bool DecodePalette(const uint8_t* buf, size_t len, int32_t mode, uint8_t* dst, int32_t dstW, int32_t dstH,
+                   int32_t x, int32_t y, int32_t w, int32_t h) {
+    if (len < 2) {
+        return false;
+    }
+    int32_t colors = static_cast<int32_t>(buf[0]) | (static_cast<int32_t>(buf[1]) << 8);
+    if (colors <= 0 || colors > 256) {
+        return false;
+    }
+    size_t p = 2;
+    if (len < p + static_cast<size_t>(colors) * 4) {
+        return false;
+    }
+    // palette 存 BGRA，展开时写 RGBA
+    uint32_t palette[256];
+    for (int32_t i = 0; i < colors; ++i) {
+        uint8_t b = buf[p + 0];
+        uint8_t g = buf[p + 1];
+        uint8_t r = buf[p + 2];
+        uint8_t a = buf[p + 3];
+        palette[i] = (static_cast<uint32_t>(r)) | (static_cast<uint32_t>(g) << 8) |
+                     (static_cast<uint32_t>(b) << 16) | (static_cast<uint32_t>(a) << 24);
+        p += 4;
+    }
+    auto store = [&](int32_t row, int32_t col, uint32_t rgba) {
+        int32_t dy = y + row;
+        int32_t dx = x + col;
+        if (dy < 0 || dy >= dstH || dx < 0 || dx >= dstW) {
+            return;
+        }
+        uint8_t* d = dst + (static_cast<size_t>(dy) * static_cast<size_t>(dstW) + static_cast<size_t>(dx)) * 4;
+        d[0] = static_cast<uint8_t>(rgba & 0xFF);
+        d[1] = static_cast<uint8_t>((rgba >> 8) & 0xFF);
+        d[2] = static_cast<uint8_t>((rgba >> 16) & 0xFF);
+        d[3] = static_cast<uint8_t>((rgba >> 24) & 0xFF);
+    };
+    if (mode == 2) {
+        if (len < p + static_cast<size_t>(w) * static_cast<size_t>(h)) {
+            return false;
+        }
+        for (int32_t row = 0; row < h; ++row) {
+            const uint8_t* s = buf + p + static_cast<size_t>(row) * static_cast<size_t>(w);
+            for (int32_t col = 0; col < w; ++col) {
+                store(row, col, palette[s[col]]);
+            }
+        }
+        return true;
+    }
+    size_t rowBytes = static_cast<size_t>((w + 1) / 2);
+    if (len < p + rowBytes * static_cast<size_t>(h)) {
+        return false;
+    }
+    for (int32_t row = 0; row < h; ++row) {
+        const uint8_t* s = buf + p + static_cast<size_t>(row) * rowBytes;
+        int32_t col = 0;
+        while (col < w) {
+            uint8_t byte = s[col / 2];
+            store(row, col, palette[byte & 0x0F]);
+            if (col + 1 < w) {
+                store(row, col + 1, palette[(byte >> 4) & 0x0F]);
+            }
+            col += 2;
+        }
+    }
+    return true;
+}
+
+napi_value DecodeLossless(napi_env env, napi_callback_info info) {
+    size_t argc = 8;
+    napi_value args[8] = {nullptr};
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok || argc < 8) {
+        napi_value r;
+        napi_create_int32(env, kErrArgs, &r);
+        return r;
+    }
+    uint8_t* src = nullptr;
+    size_t srcLen = 0;
+    uint8_t* dst = nullptr;
+    size_t dstLen = 0;
+    int32_t dstW = 0, dstH = 0, x = 0, y = 0, w = 0, h = 0;
+    if (!GetBytes(env, args[0], &src, &srcLen) || !GetBytes(env, args[1], &dst, &dstLen) ||
+        !GetInt(env, args[2], &dstW) || !GetInt(env, args[3], &dstH) || !GetInt(env, args[4], &x) ||
+        !GetInt(env, args[5], &y) || !GetInt(env, args[6], &w) || !GetInt(env, args[7], &h)) {
+        napi_value r;
+        napi_create_int32(env, kErrArgs, &r);
+        return r;
+    }
+    int32_t rc = 0;
+    do {
+        if (srcLen < 5 || w <= 0 || h <= 0 || x < 0 || y < 0 || x + w > dstW || y + h > dstH ||
+            dstLen < static_cast<size_t>(dstW) * static_cast<size_t>(dstH) * 4) {
+            rc = kErrArgs;
+            break;
+        }
+        int32_t mode = src[0];
+        int32_t bw = static_cast<int32_t>(src[1]) | (static_cast<int32_t>(src[2]) << 8);
+        int32_t bh = static_cast<int32_t>(src[3]) | (static_cast<int32_t>(src[4]) << 8);
+        if (bw != w || bh != h) {
+            rc = kErrSize;
+            break;
+        }
+        const uint8_t* payload = src + 5;
+        size_t payloadLen = srcLen - 5;
+        if (mode == 0 || mode == 1) {
+            size_t rawLen = static_cast<size_t>(w) * static_cast<size_t>(h) * 4;
+            if (!EnsureScratch(rawLen)) {
+                rc = kErrZstd;
+                break;
+            }
+            size_t n = ZSTD_decompress(g_scratch, rawLen, payload, payloadLen);
+            if (ZSTD_isError(n) || n != rawLen) {
+                rc = kErrZstd;
+                break;
+            }
+            if (mode == 0) {
+                UndoPredict(g_scratch, static_cast<size_t>(w) * 4, h);
+            }
+            BlitBgra(g_scratch, dst, dstW, dstH, x, y, w, h);
+        } else if (mode == 2 || mode == 3) {
+            size_t cap = 2 + 256 * 4 + static_cast<size_t>(w) * static_cast<size_t>(h);
+            if (!EnsureScratch(cap)) {
+                rc = kErrZstd;
+                break;
+            }
+            size_t n = ZSTD_decompress(g_scratch, cap, payload, payloadLen);
+            if (ZSTD_isError(n)) {
+                rc = kErrZstd;
+                break;
+            }
+            if (!DecodePalette(g_scratch, n, mode, dst, dstW, dstH, x, y, w, h)) {
+                rc = kErrMode;
+            }
+        } else {
+            rc = kErrCodec;
+        }
+    } while (false);
+    napi_value out;
+    napi_create_int32(env, rc, &out);
+    return out;
+}
+
+napi_value BlitRaw(napi_env env, napi_callback_info info) {
+    size_t argc = 8;
+    napi_value args[8] = {nullptr};
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok || argc < 8) {
+        napi_value r;
+        napi_create_int32(env, kErrArgs, &r);
+        return r;
+    }
+    uint8_t* src = nullptr;
+    size_t srcLen = 0;
+    uint8_t* dst = nullptr;
+    size_t dstLen = 0;
+    int32_t dstW = 0, dstH = 0, x = 0, y = 0, w = 0, h = 0;
+    if (!GetBytes(env, args[0], &src, &srcLen) || !GetBytes(env, args[1], &dst, &dstLen) ||
+        !GetInt(env, args[2], &dstW) || !GetInt(env, args[3], &dstH) || !GetInt(env, args[4], &x) ||
+        !GetInt(env, args[5], &y) || !GetInt(env, args[6], &w) || !GetInt(env, args[7], &h)) {
+        napi_value r;
+        napi_create_int32(env, kErrArgs, &r);
+        return r;
+    }
+    int32_t rc = 0;
+    if (srcLen < static_cast<size_t>(w) * static_cast<size_t>(h) * 4 || w <= 0 || h <= 0 || x < 0 || y < 0 ||
+        x + w > dstW || y + h > dstH) {
+        rc = kErrArgs;
+    } else {
+        BlitBgra(src, dst, dstW, dstH, x, y, w, h);
+    }
+    napi_value out;
+    napi_create_int32(env, rc, &out);
+    return rc == 0 ? out : out;
+}
+
+napi_value BlitRgba(napi_env env, napi_callback_info info) {
+    size_t argc = 9;
+    napi_value args[9] = {nullptr};
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok || argc < 9) {
+        napi_value r;
+        napi_create_int32(env, kErrArgs, &r);
+        return r;
+    }
+    uint8_t* src = nullptr;
+    size_t srcLen = 0;
+    uint8_t* dst = nullptr;
+    size_t dstLen = 0;
+    int32_t srcStride = 0, dstW = 0, dstH = 0, x = 0, y = 0, w = 0, h = 0;
+    if (!GetBytes(env, args[0], &src, &srcLen) || !GetInt(env, args[1], &srcStride) ||
+        !GetBytes(env, args[2], &dst, &dstLen) || !GetInt(env, args[3], &dstW) || !GetInt(env, args[4], &dstH) ||
+        !GetInt(env, args[5], &x) || !GetInt(env, args[6], &y) || !GetInt(env, args[7], &w) || !GetInt(env, args[8], &h)) {
+        napi_value r;
+        napi_create_int32(env, kErrArgs, &r);
+        return r;
+    }
+    int32_t rc = 0;
+    if (w <= 0 || h <= 0 || x < 0 || y < 0 || x + w > dstW || y + h > dstH ||
+        srcStride < w * 4 || srcLen < static_cast<size_t>(srcStride) * static_cast<size_t>(h) ||
+        dstLen < static_cast<size_t>(dstW) * static_cast<size_t>(dstH) * 4) {
+        rc = kErrArgs;
+    } else {
+        for (int32_t row = 0; row < h; ++row) {
+            const uint8_t* s = src + static_cast<size_t>(row) * static_cast<size_t>(srcStride);
+            uint8_t* d = dst + (static_cast<size_t>(y + row) * static_cast<size_t>(dstW) + static_cast<size_t>(x)) * 4;
+            ::memcpy(d, s, static_cast<size_t>(w) * 4);
+        }
+    }
+    napi_value out;
+    napi_create_int32(env, rc, &out);
+    return out;
+}
+
+napi_value ZstdVersion(napi_env env, napi_callback_info info) {
+    napi_value out;
+    napi_create_string_utf8(env, ZSTD_versionString(), NAPI_AUTO_LENGTH, &out);
+    return out;
+}
+
+}  // namespace
+
+EXTERN_C_START
+static napi_value Init(napi_env env, napi_value exports) {
+    napi_property_descriptor desc[] = {
+        {"decodeLossless", nullptr, DecodeLossless, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"blitRaw", nullptr, BlitRaw, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"blitRgba", nullptr, BlitRgba, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"zstdVersion", nullptr, ZstdVersion, nullptr, nullptr, nullptr, napi_default, nullptr},
+    };
+    napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
+    return exports;
+}
+EXTERN_C_END
+
+static napi_module lrcModule = {
+    .nm_version = 1,
+    .nm_flags = 0,
+    .nm_filename = nullptr,
+    .nm_register_func = Init,
+    .nm_modname = "entry",
+    .nm_priv = (static_cast<void*>(nullptr)),
+    .reserved = {0},
+};
+
+extern "C" __attribute__((constructor)) void RegisterLrcModule(void) {
+    napi_module_register(&lrcModule);
+}
