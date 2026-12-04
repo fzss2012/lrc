@@ -8,6 +8,7 @@
 import { http } from '@kit.NetworkKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { util } from '@kit.ArkTS';
+import { LrcLog } from './LrcLog';
 
 export class DirectoryErrorKind {
   static readonly UNAUTHORIZED: string = 'unauthorized';
@@ -191,6 +192,7 @@ export class DirectoryClient {
       const headers: Record<string, string> = {
         'Content-Type': 'application/x-www-form-urlencoded'
       };
+      LrcLog.i('dir: POST ' + url + ' body=' + body.length + 'B');
       const res = await req.request(url, {
         method: http.RequestMethod.POST,
         header: headers,
@@ -201,6 +203,8 @@ export class DirectoryClient {
       });
       const status = res.responseCode;
       const text = typeof res.result === 'string' ? res.result as string : '';
+      LrcLog.i('dir: ' + action + ' status=' + status + ' resultType=' + typeof res.result +
+        ' textLen=' + text.length + ' head=[' + text.substring(0, Math.min(60, text.length)) + ']');
       if (status === 200) {
         return text;
       }
@@ -221,6 +225,8 @@ export class DirectoryClient {
         throw e as DirectoryException;
       }
       const err = e as BusinessError;
+      LrcLog.e('dir: ' + action + ' 请求异常 code=' + err.code + ' msg=' + err.message +
+        ' stack=' + ((err as Error).stack ?? ''));
       throw new DirectoryException(DirectoryErrorKind.UNAVAILABLE, '暂时无法连接账号服务：' + err.message);
     } finally {
       req.destroy();

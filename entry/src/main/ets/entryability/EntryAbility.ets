@@ -43,6 +43,14 @@ export default class EntryAbility extends UIAbility {
     if (typeof password === 'string' && (password as string).length > 0) {
       AppStorage.setOrCreate<string>('lrc.password', password as string);
     }
+    const dbgAccount = params['lrc.account'];
+    if (typeof dbgAccount === 'string' && (dbgAccount as string).length > 0) {
+      AppStorage.setOrCreate<string>('lrc.account', dbgAccount as string);
+    }
+    const dbgPassword = params['lrc.password'];
+    if (typeof dbgPassword === 'string' && (dbgPassword as string).length > 0) {
+      AppStorage.setOrCreate<string>('lrc.autoLoginPassword', dbgPassword as string);
+    }
     const role = params['lrc.role'];
     if (typeof role === 'string' && (role as string).length > 0) {
       AppStorage.setOrCreate<string>('lrc.role', role as string);

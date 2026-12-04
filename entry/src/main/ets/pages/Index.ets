@@ -21,6 +21,7 @@ import { ScreenBuffer } from '../net/ScreenBuffer';
 import { HostConfig, HostListener, LrcHost } from '../net/LrcHost';
 import { NullInputSink } from '../net/InputInjector';
 import { abilityAccessCtrl, Permissions } from '@kit.AbilityKit';
+import { LrcLog } from '../net/LrcLog';
 
 const HEARTBEAT_MS: number = 10000;
 
@@ -150,8 +151,8 @@ struct Index {
   @State hostSignal: string = '118.24.79.47:7801';
   @State hostRoom: string = '1234';
   @State hostPassword: string = '1234';
-  @State hostFps: string = '15';
-  @State hostQuality: string = '70';
+  @State hostFps: string = '10';
+  @State hostQuality: string = '55';
 
   private host: LrcHost | null = null;
   private hostSink: NullInputSink = new NullInputSink();
@@ -163,6 +164,8 @@ struct Index {
   private saved: SavedAccount | null = null;
 
   private heartbeatTimer: number = -1;
+  /** 调试入口接管页面后，boot() 的异步续段不得再改 currentScreen。 */
+  private debugScreenLocked: boolean = false;
   private lastDevicesAt: number = 0;
 
   private screen: ScreenBuffer = new ScreenBuffer();
@@ -185,6 +188,26 @@ struct Index {
 
   /** 启动参数里带了 lrc.signal 就自动直连（联调便捷入口，见 EntryAbility 注释）。 */
   private applyDebugExtras(): void {
+    // 任何调试参数出现即接管页面，防止 boot() 异步续段把 currentScreen 改回列表页
+    const anyExtra = AppStorage.get<string>('lrc.role') !== undefined ||
+      AppStorage.get<string>('lrc.signal') !== undefined ||
+      AppStorage.get<string>('lrc.account') !== undefined;
+    if (anyExtra) {
+      this.debugScreenLocked = true;
+    }
+    const autoAccount = AppStorage.get<string>('lrc.account');
+    if (autoAccount !== undefined && autoAccount !== null && autoAccount.length > 0) {
+      this.account = autoAccount;
+      const pwd = AppStorage.get<string>('lrc.autoLoginPassword');
+      if (pwd !== undefined && pwd !== null && pwd.length > 0) {
+        this.password = pwd;
+      }
+      LrcLog.i('debug: 自动登录 account=' + autoAccount + ' pwdLen=' + this.password.length);
+      setTimeout(() => {
+        this.doLogin();
+      }, 800);
+      return;
+    }
     const role = AppStorage.get<string>('lrc.role');
     if (role === 'host') {
       this.hostMode = true;
@@ -245,7 +268,9 @@ struct Index {
       if (saved !== null) {
         this.saved = saved;
         this.token = saved.token;
-        this.currentScreen = 'devices';
+        if (!this.debugScreenLocked) {
+          this.currentScreen = 'devices';
+        }
         this.startHeartbeat();
       }
     } catch (e) {
@@ -266,8 +291,11 @@ struct Index {
     this.errorText = '';
     try {
       const prefs = this.prefs as AccountPrefs;
+      LrcLog.i('login: 步骤1 读取 deviceId');
       const deviceId = await prefs.deviceId();
+      LrcLog.i('login: deviceId=' + deviceId);
       const name = await prefs.name();
+      LrcLog.i('login: name=' + name);
       const login = await this.client.login(account, this.password, deviceId, name);
       this.token = login.token;
       await prefs.rememberAccount(account);
@@ -276,7 +304,8 @@ struct Index {
       this.currentScreen = 'devices';
       this.startHeartbeat();
     } catch (e) {
-      const err = e as DirectoryException;
+      const err = e as Error;
+      LrcLog.e('login: 失败 name=' + err.name + ' msg=' + err.message + ' stack=' + (err.stack ?? ''));
       this.errorText = err.message;
     } finally {
       this.loginBusy = false;
@@ -482,8 +511,8 @@ struct Index {
     config.signal = this.hostSignal.trim();
     config.room = room;
     config.password = this.hostPassword;
-    config.fps = Number.isNaN(fps) ? 15 : fps;
-    config.quality = Number.isNaN(quality) ? 70 : quality;
+    config.fps = Number.isNaN(fps) ? 10 : fps;
+    config.quality = Number.isNaN(quality) ? 55 : quality;
     const host = new LrcHost(config, this.hostListener, this.hostSink);
     this.host = host;
     this.hostRunning = true;

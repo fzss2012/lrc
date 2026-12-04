@@ -21,13 +21,16 @@ import { BlockEntry, CodecTag, InputEvent, MsgType, Proto, ServerHello } from '.
 import { SessionAuth } from './SessionAuth';
 import { ScreenCapture } from './ScreenCapture';
 import { InputSink } from './InputInjector';
+import { LrcLog } from './LrcLog';
 
 export class HostConfig {
   signal: string = '';
   room: number = 1;
   password: string = '';
-  fps: number = 15;
-  quality: number = 70;
+  fps: number = 10;
+  quality: number = 55;
+  /** 采集长边上限（像素）；0 = 不缩放。真机 1316×2832 全量 JPEG 2–3MB，必须缩。 */
+  maxLongSide: number = 1280;
   /** 受管会话（账号模式）下由目录下发；非空即校验 controller 证词。 */
   secret: string | null = null;
 }
@@ -169,6 +172,8 @@ export class LrcHost {
         await this.waitPeerAndServe(signal);
       } catch (e) {
         const err = e as Error;
+        LrcLog.e('host: 会话结束/失败 ' + err.message);
+        this.listener.onError(err.message);
         if (err instanceof RelayException) {
           const relayErr = err as RelayException;
           if (relayErr.kind === RelayErrorKind.IO) {
@@ -215,6 +220,7 @@ export class LrcHost {
       if (tag < 0) {
         throw new RelayException(RelayErrorKind.TIMEOUT, 'REGISTER room=' + this.config.room + ' 超时');
       }
+      LrcLog.i('host: REGISTER_OK room=' + this.config.room + ' tag=' + tag + ' relay=' + signal.key());
       this.listener.onStatus('已登记房间 ' + this.config.room + '（tag=' + tag + '），等待主控端…');
 
       // 等主控端 CONNECT：期间每秒 KEEPALIVE 保活房间（TTL 60 秒）
@@ -262,6 +268,7 @@ export class LrcHost {
         this.queue.push(payload);
       };
       link.start();
+      LrcLog.i('host: 链路就绪 punched=' + punched + ' peer=' + peer.key());
       this.listener.onStatus(punched ? '链路：UDP 直连' : '链路：UDP 中继');
       await this.serve(link);
     } finally {
@@ -300,7 +307,18 @@ export class LrcHost {
   // ------------------------------------------------------------------
 
   private async serve(link: UdpLink): Promise<void> {
-    const screen = this.displaySize();
+    // 帧空间必须与 SERVER_HELLO 的宽高一致，否则客户端会按 CAPTURE_RECT/视口把整帧丢掉。
+    // 采集带缩放，所以这里先探一帧拿**实际输出尺寸**，拿不到再按显示尺寸换算。
+    const display = this.displaySize();
+    let screen = ScreenCapture.targetSize(display[0], display[1], this.config.maxLongSide);
+    const probe = await this.capture.capture(this.config.quality, this.config.maxLongSide);
+    if (probe !== null) {
+      screen = [probe.width, probe.height];
+      LrcLog.i('host: 采集尺寸 ' + display[0] + 'x' + display[1] + ' → 帧空间 ' + screen[0] + 'x' + screen[1]);
+    } else {
+      LrcLog.w('host: 握手前探测采集失败，按显示尺寸换算 ' + screen[0] + 'x' + screen[1] +
+        '（' + this.capture.errorText() + '）');
+    }
     let peerLabel = this.peerText;
     try {
       const opening = await this.readMessage(link, LrcHost.HANDSHAKE_TIMEOUT_MS);
@@ -348,6 +366,7 @@ export class LrcHost {
         ok = SessionAuth.equal(SessionAuth.hmacBytes(SessionAuth.utf8(this.config.password), data), mac);
       }
       link.sendMessage(Proto.authResult(ok, ok ? 0 : 1));
+      LrcLog.i('host: 握手完成 ok=' + ok + ' client=' + clientId.length + 'B managed=' + managed);
       if (!ok) {
         throw new Error('口令校验失败');
       }
@@ -450,13 +469,16 @@ export class LrcHost {
     }
     this.sending = true;
     try {
-      const frame = await this.capture.capture(this.config.quality);
+      const frame = await this.capture.capture(this.config.quality, this.config.maxLongSide);
       if (frame === null) {
         this.listener.onError(this.capture.errorText());
         return;
       }
       const w = frame.width;
       const h = frame.height;
+      if (w !== width || h !== height) {
+        LrcLog.w('host: 帧尺寸变化 ' + width + 'x' + height + ' → ' + w + 'x' + h + '（需重连才能更新视口）');
+      }
       const blockSize = Math.max(w, h);
       // 块载荷：[0][w u16le][h u16le][jpeg]
       const block = new Uint8Array(5 + frame.jpeg.length);
@@ -471,6 +493,10 @@ export class LrcHost {
       this.seq = (this.seq + 1) | 0;
       const msg = Proto.videoFrame(this.seq, flags, 0, blockSize, 1, 1, [entry]);
       link.sendMessage(msg);
+      if (this.frameCount === 0) {
+        LrcLog.i('host: 首帧 ' + w + 'x' + h + ' jpeg=' + frame.jpeg.length + 'B 帧消息=' + msg.length +
+          'B 分片≈' + Math.ceil(msg.length / 1200));
+      }
       this.frameCount += 1;
       this.frameBytes += msg.length;
     } catch (e) {

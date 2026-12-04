@@ -20,7 +20,10 @@ export class UdpConst {
   static readonly PUNCH_BYTE: number = 0xff;
 
   // 发送侧窗口/限速（规范 §6.6）
-  static readonly FLUSH_BURST: number = 4;
+  /** 单次 flush 最多放行的数据报数（4 太小：被控端整帧 JPEG 有 2000+ 分片，会卡死推流）。 */
+  static readonly FLUSH_BURST: number = 64;
+  /** 同时在途的 socket.send Promise 上限（ArkTS 不宜同时挂几千个未决 Promise）。 */
+  static readonly MAX_PENDING_SENDS: number = 24;
   static readonly PUMP_BATCH: number = 256;
   static readonly OUT_QUEUE_MAX: number = 16384;
   static readonly MAX_INFLIGHT_MSGS: number = 32;

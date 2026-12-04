@@ -193,6 +193,7 @@ export class UdpLink {
   private nackMissing: number = 0;
   private sentBytes: number = 0;
   private dataBytes: number = 0;
+  private pendingSends: number = 0;
   private rtoRetrans: number = 0;
   private nackRetrans: number = 0;
   private acksSent: number = 0;
@@ -412,7 +413,10 @@ export class UdpLink {
     if (this.recvMsgs.size > 0) {
       this.sendAck(false);
     }
-    this.flush();
+    // 队列里还有数据就多刷几轮：被控端推流要靠这个把整帧分片送出去
+    for (let round = 0; round < 8 && this.outQueue.length > 0; round++) {
+      this.flush();
+    }
   }
 
   private notifyDead(): void {
@@ -756,7 +760,8 @@ export class UdpLink {
     }
     const addr = this.relay !== null ? this.relay : this.peer;
     let sent = 0;
-    while (this.outQueue.length > 0 && sent < UdpConst.FLUSH_BURST) {
+    while (this.outQueue.length > 0 && sent < UdpConst.FLUSH_BURST &&
+      this.pendingSends < UdpConst.MAX_PENDING_SENDS) {
       const front = this.outQueue.shift();
       if (front === undefined) {
         return;
@@ -776,9 +781,12 @@ export class UdpLink {
       address: addr.toSocketAddress()
     };
     // 注意：data 必须是恰好覆盖 Uint8Array 的 ArrayBuffer；slice 出来的都是独立缓冲
+    this.pendingSends += 1;
     this.udp.send(opts).then(() => {
+      this.pendingSends -= 1;
     }).catch((err: BusinessError) => {
       // 非致命（例如 ICMP 端口不可达回灌）：丢掉这一包，交给重传
+      this.pendingSends -= 1;
     });
   }
 
