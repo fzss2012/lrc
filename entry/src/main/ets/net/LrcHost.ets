@@ -115,6 +115,9 @@ export class LrcHost {
   private lastReportedFps: number = 0;
   private needFull: boolean = true;
   private targetFps: number = 15;
+  /** 与 SERVER_HELLO 一致的实际帧空间（缩放后的采集尺寸），FRAME_RATE 变更时不能丢。 */
+  private frameW: number = 0;
+  private frameH: number = 0;
 
   constructor(config: HostConfig, listener: HostListener, sink: InputSink) {
     this.config = config;
@@ -319,6 +322,8 @@ export class LrcHost {
       LrcLog.w('host: 握手前探测采集失败，按显示尺寸换算 ' + screen[0] + 'x' + screen[1] +
         '（' + this.capture.errorText() + '）');
     }
+    this.frameW = screen[0];
+    this.frameH = screen[1];
     let peerLabel = this.peerText;
     try {
       const opening = await this.readMessage(link, LrcHost.HANDSHAKE_TIMEOUT_MS);
@@ -379,6 +384,8 @@ export class LrcHost {
       await this.readInputs(link);
     } finally {
       this.stopFrames();
+      this.frameW = 0;
+      this.frameH = 0;
       this.serving = false;
       this.listener.onPeerGone('会话结束');
     }
@@ -449,6 +456,10 @@ export class LrcHost {
   private restartFrameTimer(): void {
     const link = this.link;
     if (link === null) {
+      return;
+    }
+    if (this.frameW > 0 && this.frameH > 0) {
+      this.startFrames(link, this.frameW, this.frameH);
       return;
     }
     const size = this.displaySize();
