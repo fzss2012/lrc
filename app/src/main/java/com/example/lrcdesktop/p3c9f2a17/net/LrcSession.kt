@@ -1,0 +1,347 @@
+package com.example.lrcdesktop.p3c9f2a17.net
+
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import java.io.EOFException
+import java.security.SecureRandom
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
+
+/**
+ * 会话回调的投递目标。生产实现是 Android 主线程 Handler；单元测试注入同步实现，
+ * 这样伪造对端的端到端测试不需要 Looper（窗口模式规范 §10.2）。
+ */
+interface SessionDispatcher {
+    fun post(runnable: Runnable)
+    fun postDelayed(delayMs: Long, runnable: Runnable)
+    fun remove(runnable: Runnable)
+}
+
+/** 生产实现：Android 主线程。 */
+class AndroidMainDispatcher : SessionDispatcher {
+    private val handler = Handler(Looper.getMainLooper())
+    override fun post(runnable: Runnable) {
+        handler.post(runnable)
+    }
+
+    override fun postDelayed(delayMs: Long, runnable: Runnable) {
+        handler.postDelayed(runnable, delayMs)
+    }
+
+    override fun remove(runnable: Runnable) {
+        handler.removeCallbacks(runnable)
+    }
+}
+
+/**
+ * 主控端会话：建链（[PathSelector] 阶梯）→ HMAC 握手 → 收 VideoFrame 解码到 [ScreenBuffer]。
+ *
+ * 线程模型：一个工作线程负责建链/握手/收流；UI 线程只做 Bitmap 同步与绘制。
+ * 传输细节全部由 [Link] 抽象，本类不感知 TCP / direct_udp / relay_udp（P2P 规范 §3.1）。
+ *
+ * 窗口模式（窗口模式规范 §7.2）：
+ * - 收到 WINDOW_LIST 即认定对端支持窗口模式；1 秒内没收到则回调 onWindowModeAvailable(false)
+ * - 收到 CAPTURE_RECT → [ScreenBuffer.setViewport] → 清脏区 → 发 REQUEST_FULL → 回调
+ * - [selectWindow] 后 3 秒内没有 CAPTURE_RECT 回 onWindowSelectTimeout
+ */
+class LrcSession(
+    private val endpoint: Endpoint,
+    private val password: String,
+    private val screen: ScreenBuffer,
+    private val listener: Listener,
+    private val pathMemory: PathMemory = InMemoryPathMemory(),
+    private val initialFrameRate: Int = DEFAULT_FRAME_RATE,
+    private val dispatcher: SessionDispatcher = AndroidMainDispatcher(),
+) {
+    interface Listener {
+        fun onStatus(text: String)
+
+        /** 握手完成；[path] 是本次实际使用的传输路径。 */
+        fun onConnected(hello: ServerHello, path: Path)
+
+        fun onDisplays(list: List<DisplayInfo>)
+
+        /** 窗口列表下发（窗口模式规范 §5.2）。 */
+        fun onWindows(list: List<WindowInfo>)
+
+        /** 能力探测结果：false = 对端不支持窗口模式，UI 隐藏入口。 */
+        fun onWindowModeAvailable(available: Boolean)
+
+        /** 帧空间变更（CAPTURE_RECT），UI 需要更新状态栏。 */
+        fun onViewportChanged(rect: CaptureRectInfo)
+
+        /** SELECT_WINDOW 后 3 秒没有收到 CAPTURE_RECT。 */
+        fun onWindowSelectTimeout()
+
+        fun onFrameReady()
+
+        fun onDisconnected(reason: String)
+    }
+
+    private val main = dispatcher
+    private var dirty = DirtyRegion()
+    private val dirtyLock = Any()
+    private val flushPending = AtomicBoolean(false)
+    private val random = SecureRandom()
+
+    @Volatile
+    private var running = true
+
+    @Volatile
+    private var link: Link? = null
+
+    @Volatile
+    private var receivedBytes = 0L
+
+    @Volatile
+    private var currentPath: Path? = null
+
+    @Volatile
+    private var windowModeSeen = false
+
+    /** 等待 CAPTURE_RECT 的窗口 id；null = 没有待确认的切换请求。 */
+    @Volatile
+    private var pendingWindowSelect: Long? = null
+
+    @Volatile
+    private var pendingWindowSinceNs = 0L
+
+    private val windowCapabilityCheck = Runnable {
+        if (running && !windowModeSeen) {
+            Log.i("lrc", "1 秒内未收到 WINDOW_LIST，对端不支持窗口模式")
+            listener.onWindowModeAvailable(false)
+        }
+    }
+
+    fun start() {
+        Thread({ runSession() }, "lrc-session").start()
+    }
+
+    fun stop() {
+        running = false
+        main.remove(windowCapabilityCheck)
+        closeQuietly()
+    }
+
+    fun sendInput(event: InputEvent) = send(Proto.input(event))
+
+    fun selectDisplay(index: Int) = send(Proto.selectDisplay(index))
+
+    /** 切换采集窗口；0 = 整桌面，0xFFFFFFFF = 刷新列表（窗口模式规范 §5.3）。 */
+    fun selectWindow(id: Long) {
+        if (link == null) return
+        pendingWindowSelect = id
+        pendingWindowSinceNs = System.nanoTime()
+        send(Proto.selectWindow(id))
+    }
+
+    /** 主动刷新窗口列表（等同于 SELECT_WINDOW(0xFFFFFFFF)）。 */
+    fun refreshWindows() = selectWindow(WindowTopic.REFRESH)
+
+    /** 目标帧率提示（规范 §5.5；对端可忽略）。 */
+    fun requestFrameRate(fps: Int) = send(Proto.frameRate(fps))
+
+    /** UDP 链路质量；TCP 返回 null。 */
+    fun stats(): LinkStats? = try {
+        link?.stats()
+    } catch (_: Exception) {
+        null
+    }
+
+    /** 当前传输路径；未连接时为 null。 */
+    fun path(): Path? = currentPath
+
+    private fun runSession() {
+        var reason = "连接已关闭"
+        try {
+            status("选择路径…")
+            val selected = PathSelector(endpoint, pathMemory).connect { text -> status(text) }
+            val l = selected.link
+            link = l
+            currentPath = l.path
+            Log.i("lrc", "link established path=" + l.path.wireName)
+            status("握手…")
+            val hello = handshake(l)
+            Log.i("lrc", "handshake ok, remote=" + hello.width + "x" + hello.height + ", path=" + l.path.wireName)
+            status("已连接 " + hello.width + "x" + hello.height + " · " + l.path.wireName)
+            main.post(Runnable { listener.onConnected(hello, l.path) })
+            l.sendMessage(Proto.requestFull())
+            // 首帧率提示：桌面模式 60 会由对端 --fps 钳制，窗口模式下这是目标 60 fps
+            l.sendMessage(Proto.frameRate(initialFrameRate))
+            // 能力探测：鉴权成功后 1 秒内没发 WINDOW_LIST 就认定不支持（规范 §5.6）
+            main.postDelayed(WINDOW_LIST_WAIT_MS, windowCapabilityCheck)
+            readLoop(l)
+            reason = "对端关闭了连接"
+        } catch (e: AuthException) {
+            reason = e.message ?: "认证失败"
+        } catch (e: LinkDeadException) {
+            reason = if (!running) "已断开" else (e.message ?: "链路断开")
+        } catch (e: Exception) {
+            reason = if (!running) "已断开" else (e.message ?: e.javaClass.simpleName)
+            Log.w("lrc", "session ended: " + reason, e)
+        } finally {
+            running = false
+            main.remove(windowCapabilityCheck)
+            closeQuietly()
+            main.post(Runnable { listener.onDisconnected(reason) })
+        }
+    }
+
+    private class AuthException(message: String) : Exception(message)
+
+    private fun handshake(link: Link): ServerHello {
+        val clientId = ByteArray(16).also { random.nextBytes(it) }
+        val nonceC = ByteArray(16).also { random.nextBytes(it) }
+        link.sendMessage(Proto.clientHello(clientId, nonceC))
+        val hello = when (val msg = Proto.parse(readOrThrow(link, "期望 ServerHello"))) {
+            is Incoming.Hello -> msg.hello
+            else -> throw AuthException("期望 ServerHello，收到其他消息")
+        }
+        if (hello.version != 1) throw AuthException("协议版本不匹配：对端 v" + hello.version)
+        val mac = hmac(password.toByteArray(Charsets.UTF_8), nonceC + hello.nonceS)
+        link.sendMessage(Proto.authRequest(mac))
+        when (val msg = Proto.parse(readOrThrow(link, "期望 AuthResult"))) {
+            is Incoming.Auth -> if (!msg.ok) throw AuthException("认证失败：" + AuthReason.text(msg.reason))
+            else -> throw AuthException("期望 AuthResult，收到其他消息")
+        }
+        return hello
+    }
+
+    private fun readOrThrow(link: Link, what: String): ByteArray =
+        link.readMessage(HANDSHAKE_TIMEOUT_MS) ?: throw AuthException(what + " 超时（" + HANDSHAKE_TIMEOUT_MS + "ms）")
+
+    private fun readLoop(link: Link) {
+        var lastSeq = 0
+        while (running) {
+            val payload = link.readMessage(READ_TICK_MS)
+            if (payload == null) {
+                checkWindowSelectTimeout()
+                continue
+            }
+            receivedBytes += payload.size
+            val msg = try {
+                Proto.parse(payload)
+            } catch (e: ProtocolException) {
+                Log.w("lrc", "忽略非法消息: " + e.message)
+                continue
+            }
+            when (msg) {
+                is Incoming.Frame -> {
+                    if (screen.width == 0) continue
+                    val full = screen.applyFrame(msg.frame)
+                    lastSeq = msg.frame.seq
+                    markDirty(msg.frame, full)
+                    send(Proto.videoAck(lastSeq, receivedBytes))
+                }
+                is Incoming.Windows -> {
+                    val first = !windowModeSeen
+                    windowModeSeen = true
+                    if (first) main.remove(windowCapabilityCheck)
+                    main.post(Runnable {
+                        listener.onWindows(msg.list)
+                        if (first) listener.onWindowModeAvailable(true)
+                    })
+                }
+                is Incoming.CaptureRect -> onCaptureRect(link, msg.rect)
+                is Incoming.Displays -> main.post(Runnable { listener.onDisplays(msg.list) })
+                is Incoming.Ping -> send(Proto.pong(msg.tsMs))
+                is Incoming.SessionEnded -> throw EOFException("被控端结束了会话")
+                else -> Unit
+            }
+        }
+    }
+
+    private fun onCaptureRect(link: Link, rect: CaptureRectInfo) {
+        if (!rect.isValid) {
+            // 规范 §9：非法 viewport（0 或 > 16384）忽略消息，保持当前视口并记录日志
+            Log.w("lrc", "非法 CAPTURE_RECT " + rect.width + "x" + rect.height + "，保持当前视口")
+            return
+        }
+        val changed = screen.setViewport(rect.width, rect.height)
+        synchronized(dirtyLock) { dirty.reset() }
+        pendingWindowSelect = null
+        // 规范 §5.4：应用视口后应当再发一次 REQUEST_FULL（幂等，兜底）
+        link.sendMessage(Proto.requestFull())
+        Log.i("lrc", "viewport " + rect.width + "x" + rect.height + " changed=" + changed + " reason=" + rect.reasonText())
+        main.post(Runnable { listener.onViewportChanged(rect) })
+    }
+
+    private fun checkWindowSelectTimeout() {
+        val id = pendingWindowSelect ?: return
+        if (System.nanoTime() - pendingWindowSinceNs < WINDOW_SELECT_TIMEOUT_NS) return
+        pendingWindowSelect = null
+        Log.w("lrc", "SELECT_WINDOW(" + id + ") 3 秒内没有 CAPTURE_RECT")
+        main.post(Runnable { listener.onWindowSelectTimeout() })
+    }
+
+    private fun markDirty(frame: VideoFrame, full: Boolean) {
+        val w = screen.width
+        val h = screen.height
+        synchronized(dirtyLock) {
+            if (full) {
+                dirty.add(0, 0, w, h)
+            } else {
+                val bs = frame.blockSize
+                val bx = frame.blocksX
+                for (e in frame.entries) {
+                    if (e.idx < 0 || e.idx >= frame.blockCount) continue
+                    val x = (e.idx % bx) * bs
+                    val y = (e.idx / bx) * bs
+                    dirty.add(x, y, minOf(bs, w - x), minOf(bs, h - y))
+                }
+            }
+        }
+        if (flushPending.compareAndSet(false, true)) {
+            main.post(Runnable {
+                val region: DirtyRegion
+                synchronized(dirtyLock) {
+                    region = dirty
+                    dirty = DirtyRegion()
+                }
+                flushPending.set(false)
+                screen.flushToBitmap(region)
+                listener.onFrameReady()
+            })
+        }
+    }
+
+    private fun send(payload: ByteArray) {
+        val l = link ?: return
+        try {
+            l.sendMessage(payload)
+        } catch (e: Exception) {
+            Log.d("lrc", "发送失败: " + (e.message ?: ""))
+        }
+    }
+
+    private fun status(text: String) = main.post(Runnable { listener.onStatus(text) })
+
+    private fun closeQuietly() {
+        val l = link
+        link = null
+        try {
+            l?.close()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun hmac(key: ByteArray, data: ByteArray): ByteArray {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(key, "HmacSHA256"))
+        return mac.doFinal(data)
+    }
+
+    companion object {
+        /** 窗口模式规范 §5.6：鉴权成功后 1 秒内未收到 WINDOW_LIST 视为不支持。 */
+        const val WINDOW_LIST_WAIT_MS = 1000L
+
+        /** 窗口模式规范 §5.6：SELECT_WINDOW 后 3 秒内未收到 CAPTURE_RECT 提示对端未响应。 */
+        const val WINDOW_SELECT_TIMEOUT_NS = 3_000_000_000L
+
+        private const val HANDSHAKE_TIMEOUT_MS = 8000
+        private const val READ_TICK_MS = 250
+        const val DEFAULT_FRAME_RATE = 60
+    }
+}
