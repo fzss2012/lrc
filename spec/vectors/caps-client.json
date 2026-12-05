@@ -1,0 +1,16 @@
+{
+  "name": "caps-client-basic",
+  "message": "client_caps",
+  "direction": "C2H",
+  "hex": "080d010000780080000b01",
+  "fields": {
+    "features": 269,
+    "features_note": "WINDOW_MODE(1) + AUDIO_OPUS(4) + VIDEO_H264(8) + FRAME_RATE_HINT(256)",
+    "max_fps": 120,
+    "max_block_size": 128,
+    "codec_mask": 11,
+    "codec_mask_note": "LOSSLESS(1) + JPEG(2) + H264(8)",
+    "audio_mask": 1
+  },
+  "notes": "ClientCaps 0x08；10 字节载荷，小端。"
+}

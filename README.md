@@ -14,7 +14,7 @@
 | `crates/` | Rust 协议/传输/采集/编码/被控/主控/relay/目录，Windows + Linux |
 | `apps/pico/` | PICO Spatial 主控端（Kotlin/Android），原 `pico-desktop` 仓库 |
 | `apps/harmony/` | HarmonyOS 主控 + 投屏/协助（ArkTS + NAPI），原 `lrc-harmony` 仓库 |
-| `spec/` | 协议/能力协商/测试向量（待建，见 `docs/COLLABORATION.md`） |
+| `spec/` | 协议规范、能力协商、测试向量（[PROTOCOL.md](spec/PROTOCOL.md) · [CAPABILITIES.md](spec/CAPABILITIES.md)） |
 | `docs/` | 三仓协同分析、单仓迁移、部署与使用文档 |
 
 三端都改协议时，先在 `crates/lrc-proto` 和 `spec/` 收口，再同步 Kotlin/ArkTS。

@@ -1,0 +1,236 @@
+# lrc 协议规范 v1（单仓版）
+
+> 状态：2026-12-05。本文是线格式与行为契约；能力协商细节见 CAPABILITIES.md。
+> 适用范围：Rust core / Windows & Linux desktop、PICO Kotlin、HarmonyOS ArkTS。
+
+## 0. 约定
+
+- 消息层字段一律小端。
+- 可靠 UDP 分片/ACK/NACK 字段一律大端。
+- 一个 UDP 数据报 = 一条消息；TCP 路径是 4 字节小端长度前缀 + 一条消息。
+- 未识别消息类型必须丢弃并继续，不能断开连接。
+- 字符串默认 UTF-8；窗口标题按字符边界截断。
+- 当前 PROTO_VERSION = 1。
+
+## 1. 消息表
+
+| ID | 方向 | 名称 |
+|---|---|---|
+| 0x01 | C→H | ClientHello |
+| 0x02 | H→C | ServerHello |
+| 0x03 | C→H | AuthRequest |
+| 0x04 | H→C | AuthResult |
+| 0x05 | C→H | SessionHello（账号模式，带 route） |
+| 0x06 | H→C | HostProof |
+| 0x07 | H→C | SessionEnded |
+| 0x08 | C→H | ClientCaps |
+| 0x09 | H→C | HostCaps |
+| 0x10 | H→C | VideoFrame |
+| 0x11 | H→C | CursorShape |
+| 0x12 | H→C | CursorPos |
+| 0x13 | C→H | VideoAck |
+| 0x14 | H→C | VideoAu |
+| 0x15 | H→C | AudioFrame |
+| 0x20 | C→H | InputEvent |
+| 0x30 | C→H | RequestFull |
+| 0x31 | C→H | SelectDisplay |
+| 0x32 | H→C | DisplayList |
+| 0x33 | H→C | WindowList |
+| 0x34 | C→H | SelectWindow |
+| 0x35 | H→C | CaptureRect |
+| 0x36 | C→H | FrameRate |
+| 0x40 | C→H | Ping |
+| 0x41 | H→C | Pong |
+
+## 2. 握手
+
+### 2.1 旧密码模式
+
+    ClientHello  { version:u16, client_id:16B, nonce_c:16B }
+    ServerHello  { version:u16, width:u32, height:u32, rotation:u16, nonce_s:16B }
+    AuthRequest  { mac:32B }     // HMAC-SHA256(password, nonce_c || nonce_s)
+    AuthResult   { ok:u8, reason:u8 }
+
+reason：0 成功，1 密码错误，2 版本不匹配，3 限流，4 服务端环境暂不可用。
+
+### 2.2 账号模式
+
+    SessionHello { version:u16, client_id:16B, nonce_c:16B, route:u8 }
+    ServerHello  { 同上 }
+    HostProof    { proof:32B }
+    AuthRequest  { mac:32B }
+    AuthResult   { ok:u8, reason:u8 }
+
+- route：0 direct_udp，1 relay_udp，2 tcp，3 ssh_tunnel。
+- HostProof = HMAC-SHA256(secret, "LRC/session/v1/host" || encode(SessionHello) || encode(ServerHello))
+- AuthRequest.mac = HMAC-SHA256(secret, "LRC/session/v1/controller" || 同上)
+- secret 为目录下发的 64 位十六进制、仅本次会话有效。
+- 账号模式下被控密码不参与握手。
+
+### 2.3 能力协商
+
+鉴权成功后客户端发 ClientCaps（0x08），被控端收到后回 HostCaps（0x09）。客户端 300ms 内未收到 HostCaps 则按 legacy 处理；老客户端不发 ClientCaps，新被控端按 legacy 默认值处理。详见 CAPABILITIES.md。
+
+Caps 载荷固定 10 字节：
+
+    u32 features
+    u16 max_fps
+    u16 max_block_size
+    u8  codec_mask     // bit0 LOSSLESS, bit1 JPEG, bit2 RAW, bit3 H264, bit4 HEVC
+    u8  audio_mask     // bit0 Opus
+
+## 3. 画面
+
+### 3.1 VideoFrame（0x10）
+
+    seq:u32
+    flags:u8        // bit0 FULL, bit1 KEY
+    base_seq:u32
+    block_size:u16
+    blocks_x:u16
+    blocks_y:u16
+    count:u16
+    count × { idx:u32, codec:u8, len:u32, data:lenB }
+
+idx = y * blocks_x + x。codec：0 LOSSLESS（mode u8 + w u16 + h u16 + zstd），1 JPEG（0 u8 + w u16 + h u16 + jpeg），2 RAW BGRA。静止时不发帧。
+
+### 3.2 VideoAu（0x14）
+
+    ts_ms:u32
+    seq:u32
+    codec:u8      // 3 H264, 4 HEVC
+    flags:u8      // bit0 keyframe
+    data:blob
+
+VideoFrame 与 VideoAu 互斥：同一时刻一条连接只跑一种模式。客户端必须支持两种并处理 host 切换。
+
+### 3.3 AudioFrame（0x15）
+
+    ts_ms:u32
+    seq:u32
+    flags:u8      // bit0 Opus, bit1 裸 PCM s16le
+    sample_rate:u16
+    channels:u8
+    data:blob
+
+默认 Opus 48k/2ch/20ms。静音时不发空帧。
+
+### 3.4 VideoAck（0x13）
+
+    seq:u32
+    recv_bytes:u64
+
+客户端每秒至少一次；服务端用于 RTT/在途字节/丢帧策略。
+
+## 4. 光标与输入
+
+CursorPos（0x12）：x:i16, y:i16, visible:u8。坐标是当前帧空间像素坐标。
+
+CursorShape（0x11）：width:u16, height:u16, hotspot_x:i16, hotspot_y:i16, rgba:blob。长度必须 4*w*h；空表示隐藏。实际字节序为 BGRA。
+
+InputEvent（0x20）：
+
+    kind:u8
+      0 MouseMove   { x:i32, y:i32 }
+      1 MouseButton { button:u8, down:u8, x:i32, y:i32 }
+      2 Wheel       { dx:i16, dy:i16, x:i32, y:i32 }
+      3 Key         { scancode:u16, down:u8, extended:u8 }
+      4 KeyUnicode  { codepoint:u32, down:u8 }
+
+x/y 是当前视口局部坐标；被控端注入前加 origin。
+
+## 5. 显示与窗口
+
+DisplayList（0x32）：count:u8 + count × { index:u8, width:u32, height:u32, origin_x:i32, origin_y:i32, primary:u8 }。
+
+SelectDisplay（0x31）：index:u8。
+
+### 5.1 WindowList（0x33）
+
+    count:u8        // 0..64
+    count × {
+      id:u32
+      x:i32
+      y:i32
+      w:u32
+      h:u32
+      flags:u8      // bit0 聚焦 / bit1 最小化 / bit2 置顶 / bit3 跨显示器
+      title_len:u16 // ≤120 字节
+      title:u8[title_len]
+    }
+
+count=0 表示无可用窗口。标题按 UTF-8 字符边界截断。id=0 保留整桌面；id=0xFFFFFFFF 保留刷新哨兵。列表只发已鉴权连接，集合变化节流 ≥500ms。
+
+### 5.2 SelectWindow（0x34）
+
+    id:u32    // 0 回桌面；0xFFFFFFFF 刷新
+
+未知 id 时被控端回 WindowList 刷新，保持当前视口不变。
+
+### 5.3 CaptureRect（0x35）
+
+    origin_x:i32
+    origin_y:i32
+    width:u32
+    height:u32
+    reason:u8   // 0 切换 / 1 移动 / 2 缩放 / 3 回桌面 / 4 其他
+
+唯一会改变帧空间的消息。收到后客户端重建帧空间；被控端必须紧跟一帧 FULL；客户端再发 RequestFull 兜底。非法视口（0 或 >16384）忽略。移动/缩放节流 ≤10 次/秒。
+
+### 5.4 FrameRate（0x36）
+
+    fps:u16    // 1..120；0 按 1，999 按 120
+
+客户端会话建立后发一次；对端可忽略，按自身 --fps/--video-max-fps 钳制。
+
+### 5.5 对端契约 C1–C7
+
+| 编号 | 必须满足 |
+|---|---|
+| C1 | 鉴权后 1 秒内发 WindowList；否则客户端认为不支持 |
+| C2 | 视口变更先发 CaptureRect、紧跟 FULL，顺序不可颠倒 |
+| C3 | 帧内块坐标以 viewport 左上角为原点 |
+| C4 | 输入注入前加 origin 偏移 |
+| C5 | 窗口关闭/最小化时切回桌面或暂停并更新列表 |
+| C6 | CaptureRect 节流 ≤10 次/秒 |
+| C7 | 列表 id 在会话内稳定 |
+
+> 2026-12-05：PICO/Harmony 客户端已实现；Rust host 尚未实现 C1–C7。引入 FEATURE_WINDOW_MODE 后，C1 的 1 秒探测只保留给老端兼容。
+
+## 6. 控制
+
+RequestFull（0x30）：无字段，视口重建/解码异常时发送。
+
+Ping（0x40）/Pong（0x41）：ts_ms:u64。客户端每秒 Ping；Pong 原样回显；客户端算 RTT。
+
+## 7. 可靠 UDP 与 relay
+
+数据分片（大端）：0x01 | conn_id:i32 | seq:u32 | frag:u16 | fcnt:u16 | len:u16 | payload。头 15B，MTU 1200，fcnt ≤8192，inflight 32 条/256KB，RTO 200–1000ms，1s 保活，6s 死链。
+
+ACK/NACK 的头部字段、窗口位图和缺片列表见 apps/pico/docs/p2p-transport-spec.md §6（该文档的 UDP 状态机部分仍有效；路径策略部分已过时）；实现以 crates/lrc-udp 为准。
+
+relay 媒体信封：出站 0x10 | dst_tag:u32；入站 0x90 | src_tag:u32。5B 头，dst_tag=0 表示同房间。媒体载荷不加密。
+
+relay 信令（小端）：REGISTER 0x01，REGISTER_OK 0x81，CONNECT 0x02，CONNECT_OK 0x82，PEER_WANTS 0x83，ROOM_EMPTY 0x84，KEEPALIVE 0x03。AddrPort = ver:u8 | port:u16 | addr:16B。打洞双方同时发 1 字节 0xFF，2s 预算，失败降级 relay。
+
+## 8. 目录 HTTP
+
+POST {endpoint}/v1/{action}，body 为 a=b&c=d（RFC3986 百分号编码）；响应是制表符分隔、逐字段百分号编码的文本行，不是 JSON。动作：login / heartbeat / allocate / incoming / active / disconnected / end / offline / rename / logout。
+
+allocate 返回 10 字段 Grant：id、secret、controllerId、targetId、targetName、signal、room、tcp、tunnel、ttl。设备状态：available / preparing / disabled / busy / offline。心跳 10s，连续 30s 未收到判离线。
+
+## 9. 版本与兼容规则
+
+- 同一版本只做向后兼容追加：新消息、新可选字段、未知消息忽略。
+- 破坏性变更必须升 PROTO_VERSION。
+- 能力用 caps 协商，不用时序探测。
+- 消息 ID 只增不改，废弃 ID 不复用。
+- 协议变更 DoD：lrc-proto 类型/编解码/单测 + 本文 + vectors + Rust 参考实现 + 至少一个客户端互操作。
+
+## 10. 安全边界
+
+目录走 HTTPS；token 只放在 TLS 请求体，不写日志。会话用目录下发的短期 secret 做双向 HMAC。当前 relay 媒体是明文 UDP，HMAC 只做身份认证，不做媒体加密；自用/可信 VPS 可接受，对外发布前需补加密。
+
+## 11. 测试向量
+
+见 spec/vectors/README.md。至少覆盖：每条消息最小/最大/非法长度、账号 HMAC、窗口标题中文/emoji/超长/非法 UTF-8、UDP 分片/ACK/NACK/relay 信封、目录请求响应。
