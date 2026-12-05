@@ -15,7 +15,7 @@
 | `apps/pico/` | PICO Spatial 主控端（Kotlin/Android），原 `pico-desktop` 仓库 |
 | `apps/harmony/` | HarmonyOS 主控 + 投屏/协助（ArkTS + NAPI），原 `lrc-harmony` 仓库 |
 | `spec/` | 协议规范、能力协商、测试向量（[PROTOCOL.md](spec/PROTOCOL.md) · [CAPABILITIES.md](spec/CAPABILITIES.md)） |
-| `docs/` | 三仓协同分析、单仓迁移、部署与使用文档 |
+| `docs/` | 长期路线（[PLATFORM-ROADMAP.md](docs/PLATFORM-ROADMAP.md)）、协同分析、单仓迁移、部署与使用文档 |
 
 三端都改协议时，先在 `crates/lrc-proto` 和 `spec/` 收口，再同步 Kotlin/ArkTS。
 
@@ -42,7 +42,8 @@
 | `lrc-bench` | 离线带宽基准（真实桌面帧 + 五种场景） |
 | `lrc-video` | （M2）NVENC 视频通道 |
 
-设计与线格式见 `docs/DESIGN.md`，里程碑见 `docs/ROADMAP.md`，
+线格式与行为契约见 [spec/PROTOCOL.md](spec/PROTOCOL.md)，能力协商见 [spec/CAPABILITIES.md](spec/CAPABILITIES.md)，
+工程规范见 [spec/DEVELOPMENT-GUIDE.md](spec/DEVELOPMENT-GUIDE.md)，长期路线见 [docs/PLATFORM-ROADMAP.md](docs/PLATFORM-ROADMAP.md)，
 使用手册见 `docs/USAGE.md`，实测数据见 `docs/MEASUREMENTS.md`，
 **Linux（X11）被控端/控制端见 `docs/LINUX.md`**，
 **VPS 部署（lrc-relay）见 `docs/VPS-DEPLOY.md`**（含本次腾讯云部署的真实记录与排障清单）。
