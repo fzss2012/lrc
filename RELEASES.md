@@ -12,7 +12,7 @@
   - 视频：server 变体 libscrcpy_server_unix_6.8 起流，gRPC onStart → Annex-B → H.264 解码首帧 1316×2832 BGRA
   - 输入：uitest agent 1.2.3（unix uitest_socket）touch JSON-RPC + uinput Home 生效
   - 错误码/清理/重连/静态画面不误判已接入规范 §3/§4/§7
-- Huawei hosScrcpy jar 与 hdc 工具链内置在 `tools/`（个人自用/研究，禁止商用/再分发；见 THIRD-PARTY-NOTICES.md）；面板「HDC 真远控」开箱可用
+- Huawei hosScrcpy jar 与 hdc 工具链内置在 `tools/`（个人自用/研究，禁止商用/再分发；见 THIRD-PARTY-NOTICES.md）；面板设备列表合并 HDC 真远控设备（选中「（HDC 真远控，需要开发者模式）」行 → 打开远控窗口），开箱可用
 - 实现与验收细节：docs/HDC-REMOTE-IMPLEMENTATION.md
 
 ## 0.2.0-rc.1（Phase 0 地基收口）

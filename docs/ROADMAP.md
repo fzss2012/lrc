@@ -78,7 +78,7 @@
 - [x] HdcBridge：设备发现/uitest 版本门禁/组件 md5 推送/fport 36000–36999/daemon 起停与清理（`crates/lrc-hdc`）
 - [x] VideoClient：h2 手写 gRPC（onStart/IDR/onEnd）+ protobuf（实测 payload=field3、valBytes=field5）+ SPS 解析 + FFmpeg H.264 解码
 - [x] InputClient：uitest agent JSON-RPC（串行/2s 超时/节流）+ uinput 按键 + uiInput 文本 + 坐标映射
-- [x] UI：面板「HDC 远控（需要开发者模式）」入口 + 许可提示 + 独立远控窗口（D3D11）
+- [x] UI：面板设备列表合并 HDC 真远控设备（行后缀「（HDC 真远控，需要开发者模式）」，选中即连接）+ 许可提示 + 独立远控窗口（D3D11）
 - [x] 错误码/状态机/看门狗/重连/静态画面不误判/清理（规范 §3/§4/§7）
 - [x] 真机链路验证：PLA-AL10 / HarmonyOS 7.0.0.111 / uitest 7.0.0.1 / 无线调试，视频首帧 1316×2832 + 输入注入
 - [x] 华为 hosScrcpy/hdc 组件随仓库内置（`tools/`），个人自用开箱可用（`THIRD-PARTY-NOTICES.md`：禁止商用/再分发）
