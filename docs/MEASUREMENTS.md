@@ -207,23 +207,34 @@ Harmony 端 DirectoryClient.escape 曾用 util.TextEncoder.create('utf-8').encod
 （net/Utf8.ets）后心跳恢复，设备状态 offline -> disabled（被控开关关），列表立刻出现其他设备。
 SessionAuth 的 UTF-8 也统一到同一实现，避免同类空串边界。
 
-### 6.2 PICO 真机（初步，2026-12-05）
+### 6.2 PICO 真机（2026-12-05）
 
 > 设备：PICO B3110（product swan，PICO OS 6.3.1 / Android 16，Spatial SDK 6.3.4），
 > adb over USB；对端同 Windows lrc-host（--managed，个人账号）。APK：0.2.0-rc.1 debug。
+> 真机 UI 自动化：pico-cli semantic（interact query/perform）+ pico-cli capture；脚本
+> `scripts\verify-pico-device.ps1`。
 
 | 项 | 结果 |
 |---|---|
 | 账号 | 已登录（fzss），设备列表 6 台，目标 `DESKTOP-KB56TG8` 可连接 |
-| 建链 | 首次 relay_udp（打洞失败降级），第二次 **direct_udp**（打洞成功） |
+| 建链 | 多次会话：relay_udp（打洞失败降级）与 **direct_udp**（打洞成功）都跑过 |
 | 握手 + caps | remote=1920x1080；HostCaps features=0x17f、window=true、viewOnly=false |
-| 桌面推流 | **27 fps · direct_udp · rtt 10ms**（流界面状态栏） |
-| 窗口模式 | 「窗口 8」入口存在（8 个窗口）；窗口列表/选择/输入 origin 待复测（设备电量耗尽断连） |
+| 桌面推流 | **27–30 fps · direct_udp · rtt 9–11ms**（流界面状态栏）；relay 路径 39fps/rtt18ms |
+| 窗口列表（C1） | 「窗口 7」入口；列表 7 个窗口，中文标题/尺寸/最小化标记/跨屏「不可选」正确，分页 1/2 |
+| 选择窗口（C2/C3） | 选 1920x1080 窗口 → 状态栏 `窗口：… 1920x1080`；选 **IP Connection 824x485** → 日志 `viewport 824x485 changed=true reason=切换窗口`（几何变化生效） |
+| 返回桌面（C5） | ✅ 点击「返回桌面」后状态栏回到 `桌面 -` |
+| 输入 origin（C4） | ⏳ 未测：需要真机射线/触摸（adb `input tap` 不进 Compose 命中测试） |
+| 视口切换延迟（W4） | ⏳ 已在 APK 加 `switchMs` 日志；头显待机时 semantic 树会消失，未取到稳定样本 |
 
-真机发现并修复：新增的 `LrcSession.Listener.onCapabilities` 默认方法在**匿名对象**实现上
-没有生成 JVM 桥方法，收到 HostCaps 时抛 `AbstractMethodError` 直接崩溃。修复：监听器显式
-override + 编译参数 `-Xjvm-default=all`；重建 APK 后能力协商正常（日志 `能力协商: Caps(...)`）。
-复测命令：`scripts\verify-pico-device.ps1`（semantic UI 自动连接 + 窗口列表 + 截图 + 摘要）。
+真机发现并修复：
+1. 新增 `LrcSession.Listener.onCapabilities` 默认方法在**匿名对象**实现上没有 JVM 桥方法，
+   收到 HostCaps 时 `AbstractMethodError` 崩溃 → 监听器显式 override + `-Xjvm-default=all`。
+2. W3（窗口 720p ≥58fps）受**对端 caps 的 maxFps=30** 限制：host 在 HostCaps 里声明 30，
+   窗口模式请求 60fps 也不会超过 30；Phase 1 需按视口/窗口模式放宽 maxFps（例如窗口模式 60）。
+3. 连续操作时 Spatial UI 每秒刷新，旧 semantic node 会 stale → 自动化改为「现场 query + 立即点击」重试。
+
+> 截图说明：PICO 的「截屏」是空间相机画面（含透视/房间），不是面板内容；功能证据以 semantic
+> 状态 + app 日志为准（captures/pico-verify/*.png 仅作现场参考）。
 
 ### 6.3 Harmony 被控（投屏/协助）真机数据（2026-12-05）
 

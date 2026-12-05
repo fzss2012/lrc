@@ -161,10 +161,10 @@ D:\lrc\target\ship\release\lrc-host.exe --password 1234 --audio off --video off 
 | --- | --- | --- |
 | 窗口 | W1 单测随 `gradlew test` | ✅ 97 通过（含 conformance 向量） |
 | 窗口 | W2 无对端联调“选窗口→切视口→收流→回桌面” | ✅ `LrcSessionWindowE2ETest`（loopback P2P） |
-| 窗口 | W3 真机 720p ≥58fps | ⏳ 真机 1080p 桌面 27fps；窗口模式未复测 |
-| 窗口 | W4 视口切换 ≤300ms | ⏳ direct-only 后未复测（历史 TCP 口径 292ms） |
+| 窗口 | W3 真机 720p ≥58fps | ⏳ 真机窗口 1080p 30fps（受 HostCaps maxFps=30 限制，Phase 1 放宽后再验） |
+| 窗口 | W4 视口切换 ≤300ms | ⏳ APK 已加 switchMs 日志；头显待机导致语义树消失，待稳定复测 |
 | 窗口 | W5 对端不支持时入口不可见、整桌面零回归 | ✅ 单测覆盖能力探测 |
-| 窗口 | W6 码率目标实测回填 | ⏳ 待窗口模式真机复测（host 窗口模式已实现） |
+| 窗口 | W6 码率目标实测回填 | 🟡 窗口 824x485 已生效；码率待稳定采样 |
 | P2P | A1 11.1 单测随 `gradlew test` | ✅ |
 | P2P | A2 回环可靠性（含 10% 丢包） | ✅ `UdpLinkTest` |
 | P2P | A3 TCP 零回归 | — 已移除 TCP |
@@ -187,8 +187,9 @@ D:\lrc\target\ship\release\lrc-host.exe --password 1234 --audio off --video off 
   被控端声明 `VIEW_ONLY` 时本端丢弃所有输入事件。
 - **窗口模式对端契约 C1–C7 已由 Windows `lrc-host` 实现**（W-A 裁剪式，crates/lrc-host/src/window.rs）：
   本机真实 host 联调通过（`D:\lrc\scripts\verify-window-host.ps1`，新客户端 17 项 + 老客户端兼容 5 项）。
-  PICO 真机（B3110）已通过账号/建链/caps/桌面推流（direct_udp 27fps rtt10ms）；窗口模式 C1–C6
-  实机复测待做（设备电量耗尽断连），复测脚本 `scripts\verify-pico-device.ps1`（W3/W4/W6/A6）。
+  PICO 真机（B3110）已通过账号/建链/caps/桌面推流（direct_udp 27–30fps rtt10ms）+ 窗口模式 C1–C3/C5
+  （窗口列表、824x485 选择、返回桌面）；C4 输入 origin（需射线/触摸）与 W4 延迟待补测，
+  复测脚本 `scripts\verify-pico-device.ps1`（W3/W4/W6/A6）。
 - conformance：`app/src/test/.../ConformanceVectorsTest.kt` 直接读仓库根 `spec/vectors/`（三端同一组向量；
   Gradle 注入 `lrc.spec.dir`，路径 `../../spec/vectors`）。
 

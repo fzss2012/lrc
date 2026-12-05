@@ -326,10 +326,12 @@ class LrcSession(
         }
         val changed = screen.setViewport(rect.width, rect.height)
         synchronized(dirtyLock) { dirty.reset() }
+        // W4 口径：从发出 SELECT_WINDOW 到 CAPTURE_RECT 生效（协议往返 + 视口重建）
+        val switchMs = if (pendingWindowSinceNs > 0L) (System.nanoTime() - pendingWindowSinceNs) / 1_000_000L else -1L
         pendingWindowSelect = null
         // 规范 §5.4：应用视口后应当再发一次 REQUEST_FULL（幂等，兜底）
         link.sendMessage(Proto.requestFull())
-        Log.i("lrc", "viewport " + rect.width + "x" + rect.height + " changed=" + changed + " reason=" + rect.reasonText())
+        Log.i("lrc", "viewport " + rect.width + "x" + rect.height + " changed=" + changed + " reason=" + rect.reasonText() + " switchMs=" + switchMs)
         main.post(Runnable { listener.onViewportChanged(rect) })
     }
 
