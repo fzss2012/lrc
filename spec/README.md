@@ -4,6 +4,7 @@
 - [CAPABILITIES.md](CAPABILITIES.md)：0x08/0x09 能力协商、feature bits、legacy 行为。
 - [DEVELOPMENT-GUIDE.md](DEVELOPMENT-GUIDE.md)：开发指南/工程规范（构建、测试、协议变更、发布）。
 - [vectors/](vectors/)：三端 conformance 测试向量。
+- [HDC-REMOTE.md](HDC-REMOTE.md)：HDC 远控通道（Windows → HarmonyOS）规范（Draft）。
 - [rfcs/](rfcs/)：协议变更提案与模板。
 - [长期路线图](../docs/PLATFORM-ROADMAP.md)：24 个月规划、阶段/指标/风险。
 
