@@ -1,5 +1,11 @@
 # P2P 传输层规范（v1）
 
+> **2026-12-05 变更（direct-only）**：本仓库已按需求移除 `relay_udp` 与 `tcp`，只保留
+> `direct_udp`。下文的路径阶梯/降级、relay 媒体信封、TCP 兜底及各路径验收条目均已废止，
+> 仅作历史设计参考；信令（REGISTER / CONNECT / PEER_WANTS / KEEPALIVE）与打洞仍然有效。
+> 当前实现以 `app/src/main/java/com/example/lrcdesktop/p3c9f2a17/net/PathSelector.kt`、
+> `UdpLink.kt`、`UdpWire.kt` 为准。
+
 | 项 | 值 |
 | --- | --- |
 | 文档状态 | DRAFT（待实现验证） |
@@ -14,14 +20,14 @@
 
 ## 0. 摘要
 
-本项目当前只有一条传输路径：TCP 直连。本规范定义在此基础上增加两条路径——**UDP 直连（打洞成功）** 与 **UDP 中继（打洞失败时的兜底）**，并在两者都不可用时回退 TCP。
+**当前实现（2026-12-05 起）只保留 P2P 直连（`direct_udp`）**：信令经 relay 交换地址，双方打洞成功后媒体直接 UDP 互发；打洞失败即连接失败，不再有 `relay_udp`/`tcp` 兜底。下面 §2 起的多路径设计为历史版本，仅作参考。
 
-交付形态：
+当前交付形态：
 
-1. 一个与底层无关的 `Link` 抽象，会话层（握手、收流、输入）不感知走哪条路；
+1. 一个与底层无关的 `Link` 抽象，会话层（握手、收流、输入）只认 `direct_udp`；
 2. 一套可靠有序的 UDP 传输（分片、ACK/NACK、超时重传、保活、死链判定）；
-3. 一套基于房间的信令与打洞流程（REGISTER / CONNECT / PUNCH / RELAY）；
-4. 一个路径选择阶梯：`direct_udp` → `relay_udp` → `tcp`，带超时预算与降级日志。
+3. 一套基于房间的信令与打洞流程（REGISTER / CONNECT / PEER_WANTS / 0xFF PUNCH）；
+4. 建链只做 direct：`PathSelector` 解析信令 → 打洞 → `UdpLink`，失败抛 `LinkException`。
 
 **非目标（本版明确不做）**：ICE-lite / 多候选地址探测、传输层加密、QUIC、多路复用、音频通道、IPv6-only 网络专项优化。
 

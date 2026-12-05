@@ -5,10 +5,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -17,6 +15,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -30,15 +29,21 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import com.example.lrcdesktop.p3c9f2a17.net.AccountPrefs
 import com.example.lrcdesktop.p3c9f2a17.net.CaptureRectInfo
+import com.example.lrcdesktop.p3c9f2a17.net.ConnectionGrant
+import com.example.lrcdesktop.p3c9f2a17.net.Device
+import com.example.lrcdesktop.p3c9f2a17.net.DeviceCatalog
+import com.example.lrcdesktop.p3c9f2a17.net.DeviceStatus
+import com.example.lrcdesktop.p3c9f2a17.net.DirectoryClient
+import com.example.lrcdesktop.p3c9f2a17.net.DirectoryException
+import com.example.lrcdesktop.p3c9f2a17.net.DirectoryReport
 import com.example.lrcdesktop.p3c9f2a17.net.DisplayInfo
 import com.example.lrcdesktop.p3c9f2a17.net.Endpoint
 import com.example.lrcdesktop.p3c9f2a17.net.InputEvent
 import com.example.lrcdesktop.p3c9f2a17.net.LinkStats
 import com.example.lrcdesktop.p3c9f2a17.net.LrcSession
 import com.example.lrcdesktop.p3c9f2a17.net.Path
-import com.example.lrcdesktop.p3c9f2a17.net.PathPolicy
-import com.example.lrcdesktop.p3c9f2a17.net.PrefsPathMemory
 import com.example.lrcdesktop.p3c9f2a17.net.ScreenBuffer
 import com.example.lrcdesktop.p3c9f2a17.net.ServerHello
 import com.example.lrcdesktop.p3c9f2a17.net.WindowInfo
@@ -46,7 +51,10 @@ import com.example.lrcdesktop.p3c9f2a17.net.WindowTopic
 import com.pico.spatial.ui.design.Button
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.design.TextField
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private fun fitRect(canvasW: Float, canvasH: Float, imgW: Int, imgH: Int): Rect {
     if (imgW <= 0 || imgH <= 0 || canvasW <= 0f || canvasH <= 0f) return Rect(0f, 0f, 0f, 0f)
@@ -59,16 +67,18 @@ private fun fitRect(canvasW: Float, canvasH: Float, imgW: Int, imgH: Int): Rect 
 }
 
 private const val WINDOW_PAGE_SIZE = 6
+private const val DEVICE_PAGE_SIZE = 5
+private const val HEARTBEAT_MS = 10_000L
 
+/**
+ * 面板与连接流程，对齐 Windows 版本（docs/SPEC-PERSONAL-REMOTE.md）：
+ * 账号登录 → 设备目录 → 点选设备 → 目录下发授权 → P2P 直连 → 会话专用密钥握手。
+ *
+ * 不再有「密码 + 信令地址 + 房间号」的手动入口：目标、房间和密钥全部来自目录授权。
+ */
 @Composable
 fun HomePage() {
     val screen = remember { ScreenBuffer() }
-    var address by remember { mutableStateOf("10.0.2.2:17802") }
-    var password by remember { mutableStateOf("1234") }
-    var signal by remember { mutableStateOf("") }
-    var room by remember { mutableStateOf("1") }
-    var policy by remember { mutableStateOf(PathPolicy.AUTO) }
-    var preferLocalProbe by remember { mutableStateOf(true) }
 
     var status by remember { mutableStateOf("未连接") }
     var notice by remember { mutableStateOf("") }
@@ -78,6 +88,27 @@ fun HomePage() {
     var frameTick by remember { mutableIntStateOf(0) }
     var displays by remember { mutableStateOf<List<DisplayInfo>>(emptyList()) }
 
+    // ---- 账号与设备目录 ----
+    val context = LocalContext.current
+    val accountPrefs = remember { AccountPrefs(context) }
+    val directory = remember { DirectoryClient() }
+    val scope = rememberCoroutineScope()
+    val deviceId = remember { accountPrefs.deviceId() }
+    var myName by remember { mutableStateOf(accountPrefs.name()) }
+    var account by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var token by remember { mutableStateOf<String?>(null) }
+    var loggingIn by remember { mutableStateOf(false) }
+    var loginError by remember { mutableStateOf("") }
+    var devices by remember { mutableStateOf<List<Device>>(emptyList()) }
+    var sessions by remember { mutableStateOf<List<com.example.lrcdesktop.p3c9f2a17.net.DirectorySession>>(emptyList()) }
+    var snapshotAt by remember { mutableLongStateOf(0L) }
+    var staleSince by remember { mutableStateOf("") }
+    var devicePage by remember { mutableIntStateOf(0) }
+    var targetDevice by remember { mutableStateOf<Device?>(null) }
+    var grant by remember { mutableStateOf<ConnectionGrant?>(null) }
+    var panelNotice by remember { mutableStateOf("") }
+
     // ---- 窗口模式（窗口模式规范 §7.3） ----
     var windows by remember { mutableStateOf<List<WindowInfo>>(emptyList()) }
     var windowModeAvailable by remember { mutableStateOf<Boolean?>(null) }
@@ -86,15 +117,14 @@ fun HomePage() {
     var showPicker by remember { mutableStateOf(false) }
     var windowPage by remember { mutableIntStateOf(0) }
     var minimized by remember { mutableStateOf(false) }
-    // 调试用：连上并收到窗口列表后自动切到这个窗口 id（免点击联调）
-    var autoWindowId by remember { mutableStateOf<Long?>(null) }
-    // 调试用：强制显示覆盖层，便于模拟器截图验证（--ez lrc.minimize true / --ez lrc.picker true）
+    // 调试用：--es lrc.connect <device_id>，拿到设备快照后自动连接该设备（免点击联调）
+    var autoConnectId by remember { mutableStateOf<String?>(null) }
     var forceMinimized by remember { mutableStateOf(false) }
     var forcePicker by remember { mutableStateOf(false) }
+    var autoWindowId by remember { mutableStateOf<Long?>(null) }
 
     // ---- 性能（60 fps 预算） ----
     var fps by remember { mutableIntStateOf(0) }
-    // 桌面模式目标 30 fps（现状），切到窗口模式后提到 60 fps（窗口模式规范 §3）
     var targetFps by remember { mutableIntStateOf(30) }
     var frameCount by remember { mutableIntStateOf(0) }
     var fpsWindowStart by remember { mutableLongStateOf(0L) }
@@ -102,7 +132,6 @@ fun HomePage() {
     var stats by remember { mutableStateOf<LinkStats?>(null) }
 
     val sessionRef = remember { arrayOfNulls<LrcSession>(1) }
-    val context = LocalContext.current
     val launchIntent = remember { (context as? android.app.Activity)?.intent }
 
     fun resetWindowState() {
@@ -133,33 +162,92 @@ fun HomePage() {
         windowPage = 0
         notice = ""
         sessionRef[0]?.selectWindow(w?.id ?: WindowTopic.DESKTOP)
-        // 窗口模式目标 60 fps，回桌面按现状 30 fps（规范 §3 / §6.3）
         targetFps = if (w != null) 60 else 30
         lowFpsSeconds = 0
         sessionRef[0]?.requestFrameRate(targetFps)
     }
 
-    fun connect() {
-        if (connecting || connected) return
-        val text = address.trim()
-        val idx = text.lastIndexOf(':')
-        val host = if (idx > 0) text.substring(0, idx) else text
-        val port = if (idx > 0) text.substring(idx + 1).toIntOrNull() ?: 7800 else 7800
-        if (host.isBlank()) {
-            status = "请输入被控端地址"
+    /** 目录不可用时不要把列表清空，只标记"未更新"。 */
+    fun onDirectoryError(e: DirectoryException) {
+        if (e.kind == DirectoryException.Kind.UNAUTHORIZED) {
+            // 只清内存里的 token；账号名保留，下次打开只需输密码
+            token = null
+            accountPrefs.clear()
+            loginError = "登录已过期，请重新输入密码"
+            staleSince = ""
             return
         }
-        connecting = true
-        notice = ""
-        status = "连接 " + host + ":" + port + " …"
-        val endpoint = Endpoint(
-            host = host,
-            port = port,
-            signal = signal.trim().ifEmpty { null },
-            room = room.trim().toIntOrNull() ?: 1,
-            policy = policy,
-            preferLocalTcpProbe = preferLocalProbe,
-        )
+        staleSince = DeviceCatalog.localTime(System.currentTimeMillis() / 1000)
+        Log.w("lrc", "设备目录暂不可用: " + (e.message ?: ""))
+    }
+
+    fun login() {
+        if (loggingIn) return
+        val acc = account.trim()
+        if (acc.isEmpty() || password.isEmpty()) {
+            loginError = "请输入账号和密码"
+            return
+        }
+        loggingIn = true
+        loginError = ""
+        accountPrefs.rememberAccount(acc)
+        Log.i("lrc", "开始登录 account=" + acc + " device=" + deviceId + " name=" + myName)
+        status = "正在登录…"
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    directory.login(acc, password, deviceId, myName)
+                }
+                Log.i("lrc", "登录成功 room=" + result.room)
+                accountPrefs.save(result.token, acc, myName)
+                token = result.token
+                password = ""
+                status = "已登录 " + acc
+            } catch (e: DirectoryException) {
+                Log.w("lrc", "登录失败", e)
+                loginError = when (e.kind) {
+                    DirectoryException.Kind.UNAUTHORIZED -> "账号或密码错误"
+                    DirectoryException.Kind.UNAVAILABLE -> {
+                        val base = e.message ?: "暂时无法连接账号服务"
+                        val cause = e.cause?.javaClass?.simpleName
+                        if (cause != null && !base.contains(cause)) base + "（" + cause + "）" else base
+                    }
+                    else -> e.message ?: "登录被拒绝"
+                }
+            } finally {
+                loggingIn = false
+            }
+        }
+    }
+
+    fun logout() {
+        val t = token ?: return
+        disconnect("已退出")
+        targetDevice = null
+        grant = null
+        devices = emptyList()
+        token = null
+        accountPrefs.clear()
+        scope.launch {
+            runCatching { withContext(Dispatchers.IO) { directory.logout(t) } }
+            withContext(Dispatchers.IO) { runCatching { directory.offline(t) } }
+        }
+    }
+
+    /**
+     * 主控端释放本次授权。
+     *
+     * 目录里 `disconnected` 只有被控端能调用；主控端结束/取消/失败一律用 `end`，
+     * 否则目标设备会被这条会话锁住一个 WINDOW（30 秒），表现为"设备使用中"。
+     */
+    fun releaseSession(sessionId: String) {
+        val t = token ?: return
+        scope.launch {
+            runCatching { withContext(Dispatchers.IO) { directory.end(t, sessionId) } }
+        }
+    }
+
+    fun startSession(g: ConnectionGrant) {
         val listener = object : LrcSession.Listener {
             override fun onStatus(text: String) {
                 status = text
@@ -173,6 +261,14 @@ fun HomePage() {
                 status = "已连接 " + hello.width + "x" + hello.height + " · " + path.wireName
                 frameCount = 0
                 fpsWindowStart = System.currentTimeMillis()
+                val t = token
+                if (t != null) {
+                    scope.launch {
+                        runCatching {
+                            withContext(Dispatchers.IO) { directory.active(t, g.id, path.wireName) }
+                        }
+                    }
+                }
             }
 
             override fun onDisplays(list: List<DisplayInfo>) {
@@ -184,10 +280,10 @@ fun HomePage() {
                 if (windowPage * WINDOW_PAGE_SIZE >= list.size && windowPage > 0) windowPage = 0
                 val auto = autoWindowId
                 if (auto != null) {
-                    val target = list.firstOrNull { it.id == auto }
-                    if (target != null) {
+                    val found = list.firstOrNull { it.id == auto }
+                    if (found != null) {
                         autoWindowId = null
-                        switchWindow(target)
+                        switchWindow(found)
                     }
                     if (forcePicker) showPicker = true
                 }
@@ -195,7 +291,6 @@ fun HomePage() {
                 if (cur != null) {
                     val updated = list.firstOrNull { it.id == cur.id }
                     if (updated == null) {
-                        // 窗口被关闭：对端会发 WINDOW_LIST + CAPTURE_RECT（回桌面）
                         selectedWindow = null
                         minimized = false
                     } else {
@@ -233,7 +328,6 @@ fun HomePage() {
                     frameCount = 0
                     fpsWindowStart = now
                     fps = measured
-                    // 自适应降级（规范 §6.3）：连续 2 秒掉帧 > 10% 时 60 → 45 → 30
                     if (targetFps > 30 && measured > 0 && measured < targetFps * 0.9) {
                         lowFpsSeconds++
                         if (lowFpsSeconds >= 2) {
@@ -249,29 +343,127 @@ fun HomePage() {
             }
 
             override fun onDisconnected(reason: String) {
-                if (connected || connecting) {
-                    connected = false
-                    connecting = false
-                    resetWindowState()
-                    stats = null
-                    currentPath = null
-                    status = "断开：" + reason
-                }
+                val wasActive = connected || connecting
+                connected = false
+                connecting = false
+                resetWindowState()
+                stats = null
+                currentPath = null
+                targetDevice = null
+                grant = null
+                if (wasActive) status = "断开：" + reason
+                releaseSession(g.id)
             }
         }
         val session = LrcSession(
-            endpoint = endpoint,
-            password = password,
+            // 房间号在目录里是 u32，信令线格式也是 u32：按位截断成 Int 不会改变线上字节
+            endpoint = Endpoint(signal = g.signal, room = g.room.toInt()),
+            password = "",
             screen = screen,
             listener = listener,
-            pathMemory = PrefsPathMemory(context.applicationContext),
             initialFrameRate = targetFps,
+            secret = g.secret,
+            clientIdHex = g.id,
         )
         sessionRef[0] = session
         session.start()
     }
 
-    // 链路统计每秒刷新一次（rtt / loss / inflight / amplification）
+    fun connectTo(device: Device) {
+        val t = token ?: return
+        if (connecting || connected) return
+        targetDevice = device
+        connecting = true
+        panelNotice = ""
+        status = "正在分配 " + DeviceCatalog.displayName(device.id, device.name, devices) + " …"
+        scope.launch {
+            try {
+                val allocated = withContext(Dispatchers.IO) { directory.allocate(t, device.id) }
+                grant = allocated
+                startSession(allocated)
+            } catch (e: DirectoryException) {
+                // 目标被"使用中"挡住时，先收掉本机遗留的会话再重试一次：
+                // 上一次连接若因进程被强制结束而没来得及 end，会话会一直挂着（active 无 deadline）。
+                val stale = sessions.firstOrNull { it.controllerId == deviceId }
+                if (stale != null && e.message?.contains("使用中") == true) {
+                    Log.i("lrc", "回收本机遗留会话 " + stale.id)
+                    runCatching { withContext(Dispatchers.IO) { directory.end(t, stale.id) } }
+                    try {
+                        val retry = withContext(Dispatchers.IO) { directory.allocate(t, device.id) }
+                        grant = retry
+                        startSession(retry)
+                        return@launch
+                    } catch (_: DirectoryException) {
+                    }
+                }
+                connecting = false
+                targetDevice = null
+                grant = null
+                val name = DeviceCatalog.displayName(device.id, device.name, devices)
+                status = "暂时连不上 " + name + (e.message?.let { "：" + it } ?: "")
+                onDirectoryError(e)
+            }
+        }
+    }
+
+    fun cancelConnect() {
+        grant?.id?.let { releaseSession(it) }
+        sessionRef[0]?.stop()
+        sessionRef[0] = null
+        connecting = false
+        connected = false
+        targetDevice = null
+        grant = null
+        status = "已取消"
+    }
+
+    // 心跳：10 秒一次，目录不可用时保留旧列表并标记更新时间（规格 §3）
+    LaunchedEffect(token) {
+        val t = token ?: return@LaunchedEffect
+        while (true) {
+            try {
+                val snapshot = withContext(Dispatchers.IO) {
+                    directory.heartbeat(t, DirectoryReport(allow = false, ready = true))
+                }
+                devices = snapshot.devices
+                sessions = snapshot.sessions
+                snapshotAt = snapshot.updatedAt
+                staleSince = ""
+                Log.i("lrc", "目录快照: " + snapshot.devices.size + " 台设备 · 更新于 " + snapshot.updatedAt)
+                val auto = autoConnectId
+                if (auto != null && !connecting && !connected) {
+                    val found = snapshot.devices.firstOrNull { it.id == auto }
+                    if (found != null) {
+                        autoConnectId = null
+                        Log.i("lrc", "自动连接 " + found.name)
+                        connectTo(found)
+                    }
+                }
+            } catch (e: DirectoryException) {
+                onDirectoryError(e)
+                if (e.kind == DirectoryException.Kind.UNAUTHORIZED) break
+            }
+            delay(HEARTBEAT_MS)
+        }
+    }
+
+    // 恢复登录态；调试用 intent extras（窗口/覆盖层）仍然保留
+    LaunchedEffect(Unit) {
+        // 账号名总是预填（token 失效时用户只需补密码）
+        accountPrefs.savedAccount().takeIf { it.isNotBlank() }?.let { account = it }
+        myName = accountPrefs.name()
+        accountPrefs.load()?.let { saved ->
+            if (saved.account.isNotBlank()) account = saved.account
+            token = saved.token
+        }
+        val intent = launchIntent ?: return@LaunchedEffect
+        intent.getStringExtra("lrc.connect")?.takeIf { it.isNotBlank() }?.let { autoConnectId = it }
+        intent.getStringExtra("lrc.window")?.toLongOrNull()?.let { autoWindowId = it }
+        if (intent.getBooleanExtra("lrc.minimize", false)) forceMinimized = true
+        if (intent.getBooleanExtra("lrc.picker", false)) forcePicker = true
+    }
+
+    // 链路统计每秒刷新一次
     LaunchedEffect(connected) {
         while (connected) {
             delay(1000)
@@ -280,83 +472,100 @@ fun HomePage() {
         }
     }
 
-    // 调试/自动化入口：
-    // am start -n ... --es lrc.host 10.0.2.2:17802 --es lrc.password 1234 --ez lrc.auto true
-    //   [--es lrc.signal 10.0.2.2:7801 --ei lrc.room 1234 --es lrc.path auto]
-    LaunchedEffect(Unit) {
-        val intent = launchIntent ?: return@LaunchedEffect
-        intent.getStringExtra("lrc.host")?.takeIf { it.isNotBlank() }?.let { address = it }
-        intent.getStringExtra("lrc.password")?.takeIf { it.isNotBlank() }?.let { password = it }
-        intent.getStringExtra("lrc.signal")?.takeIf { it.isNotBlank() }?.let { signal = it }
-        intent.getStringExtra("lrc.path")?.let { policy = PathPolicy.fromWire(it) }
-        // lrc.room 既支持 --ei（int，规范 §10）也支持 --es（字符串）
-        val roomInt = intent.getIntExtra("lrc.room", Int.MIN_VALUE)
-        if (roomInt != Int.MIN_VALUE) room = roomInt.toString()
-        else intent.getStringExtra("lrc.room")?.toIntOrNull()?.let { room = it.toString() }
-        if (intent.hasExtra("lrc.probe")) preferLocalProbe = intent.getBooleanExtra("lrc.probe", true)
-        intent.getStringExtra("lrc.window")?.toLongOrNull()?.let { autoWindowId = it }
-        if (intent.getBooleanExtra("lrc.minimize", false)) forceMinimized = true
-        if (intent.getBooleanExtra("lrc.picker", false)) forcePicker = true
-        if (intent.getBooleanExtra("lrc.auto", false)) connect()
-    }
-
     if (!connected) {
         Column(
             modifier = Modifier.fillMaxSize().padding(28.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text("lrc 远程桌面")
-            Text("被控端地址（模拟器访问本机用 10.0.2.2）")
-            TextField(
-                value = address,
-                onValueChange = { address = it },
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Text("连接密码")
-            TextField(
-                value = password,
-                onValueChange = { password = it },
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Text("信令地址（留空 = 只用 TCP；例如 10.0.2.2:7801）")
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            val t = token
+            if (t == null) {
+                Text("登录后，这台头显会加入「我的电脑」；在另一台电脑登录同一账号即可互相连接。")
+                Text("账号")
                 TextField(
-                    value = signal,
-                    onValueChange = { signal = it },
-                    modifier = Modifier.weight(0.72f),
+                    value = account,
+                    onValueChange = { account = it },
+                    modifier = Modifier.fillMaxWidth(),
                 )
+                Text("密码")
                 TextField(
-                    value = room,
-                    onValueChange = { room = it.filter { c -> c.isDigit() } },
-                    modifier = Modifier.weight(0.24f),
+                    value = password,
+                    onValueChange = { password = it },
+                    modifier = Modifier.fillMaxWidth(),
                 )
-            }
-            Text("路径策略：direct_udp → relay_udp → tcp")
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                for (p in listOf(PathPolicy.AUTO, PathPolicy.DIRECT, PathPolicy.RELAY, PathPolicy.TCP)) {
-                    Button(onClick = { policy = p }) {
-                        Text((if (policy == p) "● " else "") + p.wireName)
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(onClick = { login() }) {
+                        Text(if (loggingIn) "登录中…" else "登录")
                     }
                 }
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Button(onClick = { connect() }) {
-                    Text(if (connecting) "连接中…" else "连接")
+                if (loginError.isNotEmpty()) Text(loginError)
+                Text("账号服务 " + DirectoryClient.DEFAULT_ENDPOINT)
+            } else {
+                Text("本机")
+                Text(myName + "    " + deviceId.takeLast(6) + "    只作控制端")
+                Text("我的其他电脑")
+                val others = devices.filter { it.id != deviceId }
+                if (others.isEmpty()) {
+                    Text("在另一台电脑登录同一账号，它就会出现在这里")
+                } else {
+                    val pageCount = maxOf(1, (others.size + DEVICE_PAGE_SIZE - 1) / DEVICE_PAGE_SIZE)
+                    if (devicePage >= pageCount) devicePage = pageCount - 1
+                    val start = devicePage * DEVICE_PAGE_SIZE
+                    for (i in start until minOf(start + DEVICE_PAGE_SIZE, others.size)) {
+                        val d = others[i]
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text(DeviceCatalog.row(d, devices))
+                            if (d.status == DeviceStatus.AVAILABLE && !connecting) {
+                                Button(onClick = { connectTo(d) }) {
+                                    Text("连接")
+                                }
+                            }
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(onClick = { if (devicePage > 0) devicePage-- }) {
+                            Text("上一页 " + (devicePage + 1) + "/" + pageCount)
+                        }
+                        Button(onClick = { if (devicePage + 1 < pageCount) devicePage++ }) {
+                            Text("下一页")
+                        }
+                    }
                 }
-                Button(onClick = { preferLocalProbe = !preferLocalProbe }) {
-                    Text("同网段探测：" + if (preferLocalProbe) "开" else "关")
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(onClick = { logout() }) {
+                        Text("退出登录")
+                    }
                 }
+                if (staleSince.isNotEmpty()) {
+                    Text("设备列表未更新 · " + DeviceCatalog.localTime(snapshotAt) + "（" + staleSince + " 尝试刷新失败）")
+                }
+                Text("账号 " + account)
             }
+            if (panelNotice.isNotEmpty()) Text(panelNotice)
             Text(status)
-            if (displays.isNotEmpty()) {
-                Text("显示输出 " + displays.size + " 个")
+            if (displays.isNotEmpty()) Text("显示输出 " + displays.size + " 个")
+        }
+
+        // 连接中：始终显示目标设备名，可取消（规格 §2）
+        val target = targetDevice
+        if (target != null) {
+            Box(Modifier.fillMaxSize().drawBehind { drawRect(Color(0xD0000000.toInt())) }) {
+                Column(
+                    modifier = Modifier.align(Alignment.Center),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text("正在连接 " + DeviceCatalog.displayName(target.id, target.name, devices))
+                    Text(status)
+                    Button(onClick = { cancelConnect() }) {
+                        Text("取消")
+                    }
+                }
             }
         }
         return
     }
 
     Box(Modifier.fillMaxSize()) {
-        // ---- 远程画面 ----
         Box(
             Modifier
                 .fillMaxSize()
@@ -377,7 +586,6 @@ fun HomePage() {
                         while (true) {
                             val event = awaitPointerEvent()
                             val change = event.changes.firstOrNull() ?: continue
-                            // 输入坐标一律是 viewport 局部坐标（窗口模式规范 §4.1），由对端加 origin
                             val iw = screen.width
                             val ih = screen.height
                             if (iw <= 0 || ih <= 0) continue
@@ -402,7 +610,6 @@ fun HomePage() {
                 },
         )
 
-        // ---- 顶部工具栏 ----
         Row(
             modifier = Modifier.align(Alignment.TopStart).padding(12.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -410,7 +617,6 @@ fun HomePage() {
             Button(onClick = { disconnect("已断开") }) {
                 Text("断开")
             }
-            // 只有对端确认支持窗口模式才出现入口（规范 W5：不支持时不可见）
             if (windowModeAvailable == true) {
                 if (selectedWindow != null) {
                     Button(onClick = { switchWindow(null) }) {
@@ -423,14 +629,13 @@ fun HomePage() {
             }
         }
 
-        // ---- 状态栏：窗口标题/尺寸 · fps · path · rtt（规范 §7.3） ----
         Column(
             modifier = Modifier.align(Alignment.TopEnd).padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             val win = selectedWindow
-            val dims = if (win != null) win.width.toString() + "×" + win.height
-            else viewport?.let { it.width.toString() + "×" + it.height } ?: "-"
+            val dims = if (win != null) win.width.toString() + "x" + win.height
+            else viewport?.let { it.width.toString() + "x" + it.height } ?: "-"
             Text((if (win != null) "窗口：" + win.title else "桌面") + "  " + dims)
             val st = stats
             val rtt = if (st != null) " · rtt " + String.format("%.0f", st.rttMs) + "ms" else ""
@@ -439,7 +644,6 @@ fun HomePage() {
             if (windowModeAvailable == false) Text("对端不支持窗口模式")
         }
 
-        // ---- 窗口选择覆盖层 ----
         if (showPicker || forcePicker) {
             Box(Modifier.fillMaxSize().drawBehind { drawRect(Color(0xF0000000.toInt())) }) {
                 Column(
@@ -459,18 +663,14 @@ fun HomePage() {
                             enabled = w.selectable,
                         ) {
                             val extra = if (w.isMinimized) "（最小化）" else if (w.isCrossDisplay) "（跨显示器）" else ""
-                            Text(w.title.take(48) + "  " + w.width + "×" + w.height + extra)
+                            Text(w.title.take(48) + "  " + w.width + "x" + w.height + extra)
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Button(onClick = {
-                            if (windowPage > 0) windowPage--
-                        }) {
+                        Button(onClick = { if (windowPage > 0) windowPage-- }) {
                             Text("上一页 " + (windowPage + 1) + "/" + pageCount)
                         }
-                        Button(onClick = {
-                            if (windowPage + 1 < pageCount) windowPage++
-                        }) {
+                        Button(onClick = { if (windowPage + 1 < pageCount) windowPage++ }) {
                             Text("下一页")
                         }
                         Button(onClick = { sessionRef[0]?.refreshWindows() }) {
@@ -487,7 +687,6 @@ fun HomePage() {
             }
         }
 
-        // ---- 最小化覆盖层：不显示过期画面（规范 §7.3 / §9） ----
         if (minimized || forceMinimized) {
             Box(Modifier.fillMaxSize().drawBehind { drawRect(Color(0xF0000000.toInt())) }) {
                 Column(

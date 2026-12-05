@@ -22,7 +22,6 @@ import com.example.lrcdesktop.p3c9f2a17.net.UdpWire.NACK_STALE_MS
 import com.example.lrcdesktop.p3c9f2a17.net.UdpWire.OUT_QUEUE_MAX
 import com.example.lrcdesktop.p3c9f2a17.net.UdpWire.PING_IDLE_MS
 import com.example.lrcdesktop.p3c9f2a17.net.UdpWire.PUMP_BATCH
-import com.example.lrcdesktop.p3c9f2a17.net.UdpWire.RELAY_HDR
 import com.example.lrcdesktop.p3c9f2a17.net.UdpWire.RTO_BURST
 import com.example.lrcdesktop.p3c9f2a17.net.UdpWire.SOCKET_BUFFER
 import com.example.lrcdesktop.p3c9f2a17.net.UdpWire.TYPE_DATA
@@ -51,15 +50,17 @@ import java.util.concurrent.TimeUnit
  * 完整消息投递到 [LinkedBlockingQueue] 由会话线程通过 [readMessage] 取走。
  *
  * @param channel 已绑定、未注册 selector 的 DatagramChannel（构造后会设为非阻塞）
- * @param peer Direct 时是对端地址；Relay 时忽略（用 [UdpMode.Relay.relay]）
+ * @param peer 打洞得到的对端地址（relay 模式下仅用于日志）
+ * @param relay 非空即 **relay 转发模式**：所有包发给 relay 并加 0x10 信封，
+ *   入站剥掉 0x90 信封再当普通包处理。打洞失败时由 [PathSelector] 选择。
  */
 class UdpLink(
     private val channel: DatagramChannel,
     private val peer: InetSocketAddress,
-    private val mode: UdpMode,
     private val deadAfterMs: Long = DEAD_AFTER_MS.toLong(),
+    private val relay: InetSocketAddress? = null,
 ) : Link {
-    override val path: Path = Path.of(mode)
+    override val path: Path = if (relay != null) Path.RELAY_UDP else Path.DIRECT_UDP
 
     private val lock = Any()
     private val selector: Selector = Selector.open()
@@ -109,7 +110,7 @@ class UdpLink(
     @Volatile
     private var closed = false
 
-    private val pumpBuf: ByteBuffer = ByteBuffer.allocate(DATA_HDR + MTU_PAYLOAD + RELAY_HDR + 64)
+    private val pumpBuf: ByteBuffer = ByteBuffer.allocate(DATA_HDR + MTU_PAYLOAD + 64)
 
     init {
         try {
@@ -150,7 +151,7 @@ class UdpLink(
             var off = 0
             for (i in 0 until fcnt) {
                 val len = minOf(MTU_PAYLOAD, payload.size - off)
-                frags.add(UdpWire.dataFragment(mode, connId, seq, i, fcnt, payload, off, len))
+                frags.add(UdpWire.dataFragment(connId, seq, i, fcnt, payload, off, len))
                 off += len
             }
             var wire = 0
@@ -302,23 +303,26 @@ class UdpLink(
             pumpBuf.flip()
             val raw = ByteArray(n)
             pumpBuf.get(raw)
-            handlePacket(raw)
+            // relay 模式：剥掉入站信封；不是 0x90 信封就当直连包（打洞探测包等）
+            val inner = if (relay != null) RelayEnvelope.unwrap(raw) ?: raw else raw
+            handlePacket(inner)
         }
     }
 
-    private fun handlePacket(raw: ByteArray) {
-        val inner = UdpWire.unwrapRaw(raw, raw.size) ?: return
+    private fun handlePacket(packet: ByteArray) {
+        // 1 字节打洞探测包、残缺包都直接丢弃
+        if (packet.size < UdpWire.CTRL_LEN) return
         val now = nowMs()
         lastRecvAny = now
-        when (inner[0].toInt() and 0xff) {
-            TYPE_DATA -> onData(inner, now)
-            UdpWire.TYPE_ACK -> onAck(inner, now)
+        when (packet[0].toInt() and 0xff) {
+            TYPE_DATA -> onData(packet, now)
+            UdpWire.TYPE_ACK -> onAck(packet, now)
             TYPE_PING -> {
-                val nonce = readU32(inner, 5)
+                val nonce = readU32(packet, 5)
                 sendControl(TYPE_PONG, nonce)
             }
             TYPE_PONG -> {
-                val nonce = readU32(inner, 5)
+                val nonce = readU32(packet, 5)
                 if (nonce == pingNonce && pingSentAt >= 0) {
                     updateRtt(now - pingSentAt)
                     pingSentAt = -1L
@@ -649,14 +653,17 @@ class UdpLink(
 
     private fun flush() {
         val addr = sendAddress()
+        val relayAddr = relay
         var sent = 0
         while (true) {
             val front = outQueue.peekFirst() ?: return
             if (sent >= FLUSH_BURST) return
             sent += 1
             try {
+                // relay 模式：加 [0x10][dst_tag] 信封后发给 relay，由它按房间转发
+                val datagram = if (relayAddr != null) RelayEnvelope.wrap(front) else front
                 // Android 的 DatagramChannel 无 write(buf, addr) 重载，用 send()
-                val n = channel.send(ByteBuffer.wrap(front), addr)
+                val n = channel.send(ByteBuffer.wrap(datagram), addr)
                 if (n == 0) return
                 sentBytes += front.size
                 outQueue.pollFirst()
@@ -670,10 +677,8 @@ class UdpLink(
         }
     }
 
-    private fun sendAddress(): java.net.SocketAddress = when (mode) {
-        UdpMode.Direct -> peer
-        is UdpMode.Relay -> mode.relay
-    }
+    /** relay 模式下所有包发给 relay（由它转发），直连模式发给对端。 */
+    private fun sendAddress(): java.net.SocketAddress = relay ?: peer
 
     /** 入队一个已组好的数据报并尽力刷出去。 */
     private fun emit(datagram: ByteArray) {
@@ -685,9 +690,9 @@ class UdpLink(
         flush()
     }
 
-    /** 组一个带当前模式信封的控制/ACK 包发出去。 */
+    /** 发一个控制/ACK 包。 */
     private fun emitInner(inner: ByteArray) {
-        emit(UdpWire.wrap(mode, inner))
+        emit(inner)
     }
 
     private fun sendControl(kind: Int, nonce: Int) {
@@ -726,7 +731,8 @@ class UdpLink(
 
     private fun deadMessage(): String = "udp: 对端 " + String.format("%.1f", deadAfterMs / 1000.0) + " 秒无响应（NAT 映射可能已过期）"
 
-    override fun toString(): String = "UdpLink(" + path.wireName + " peer=" + peer + ", mode=" + mode + ")"
+    override fun toString(): String =
+        "UdpLink(" + path.wireName + " peer=" + peer + (if (relay != null) " relay=" + relay else "") + ")"
 
     /** 诊断快照（单测排障用）。 */
     internal fun debugCounters(): String = synchronized(lock) {

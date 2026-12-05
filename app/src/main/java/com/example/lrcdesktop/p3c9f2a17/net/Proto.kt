@@ -57,6 +57,30 @@ object AuthReason {
     }
 }
 
+/** 会话路由：标签 ↔ 路由字节（lrc-proto SessionRoute）。 */
+object SessionRoute {
+    const val DIRECT_UDP = 0
+    const val RELAY_UDP = 1
+    const val TCP = 2
+    const val TUNNEL = 3
+
+    fun label(route: Int): String = when (route) {
+        DIRECT_UDP -> "direct_udp"
+        RELAY_UDP -> "relay_udp"
+        TCP -> "tcp"
+        TUNNEL -> "ssh_tunnel"
+        else -> "direct_udp"
+    }
+
+    fun of(label: String): Int = when (label) {
+        "direct_udp" -> DIRECT_UDP
+        "relay_udp" -> RELAY_UDP
+        "tcp" -> TCP
+        "ssh_tunnel", "tunnel" -> TUNNEL
+        else -> DIRECT_UDP
+    }
+}
+
 /** 窗口列表条目 flags（窗口模式规范 §5.2）。 */
 object WindowFlags {
     const val FOCUSED = 1
@@ -175,6 +199,8 @@ class VideoAu(
 
 sealed class Incoming {
     class Hello(val hello: ServerHello) : Incoming()
+    /** 被控端证明（0x06）：账号会话模式下先于 AuthRequest 下发。 */
+    class Proof(val tag: ByteArray) : Incoming()
     class Auth(val ok: Boolean, val reason: Int) : Incoming()
     class Displays(val list: List<DisplayInfo>) : Incoming()
 
@@ -207,6 +233,7 @@ object Proto {
                     nonceS = r.bytes(16),
                 ),
             )
+            MsgType.HOST_PROOF -> Incoming.Proof(r.bytes(32))
             MsgType.AUTH_RESULT -> Incoming.Auth(r.bool(), r.u8())
             MsgType.DISPLAY_LIST -> {
                 val n = r.u8()
@@ -303,6 +330,29 @@ object Proto {
         w.u16(1)
         w.bytes(clientId)
         w.bytes(nonceC)
+        return w.toByteArray()
+    }
+
+    /** SESSION_HELLO：ClientHello 字段 + 路由字节（账号会话模式）。 */
+    fun sessionHello(clientId: ByteArray, nonceC: ByteArray, route: Int): ByteArray {
+        val w = ByteWriter()
+        w.u8(MsgType.SESSION_HELLO)
+        w.u16(1)
+        w.bytes(clientId)
+        w.bytes(nonceC)
+        w.u8(route)
+        return w.toByteArray()
+    }
+
+    /** SERVER_HELLO 的编码形式，仅用于会话证词转录（与对端逐字节一致）。 */
+    fun serverHello(hello: ServerHello): ByteArray {
+        val w = ByteWriter()
+        w.u8(MsgType.SERVER_HELLO)
+        w.u16(hello.version)
+        w.u32(hello.width)
+        w.u32(hello.height)
+        w.u16(hello.rotation)
+        w.bytes(hello.nonceS)
         return w.toByteArray()
     }
 

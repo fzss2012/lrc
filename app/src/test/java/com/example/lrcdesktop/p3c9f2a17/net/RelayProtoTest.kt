@@ -7,7 +7,7 @@ import org.junit.Assert.fail
 import org.junit.Test
 import java.net.InetSocketAddress
 
-/** 信令层编解码单测（P2P 传输层规范 §11.1：9 种消息 + IPv4/IPv6 AddrPort）。 */
+/** 信令层编解码单测（P2P 传输层规范 §11.1：7 种消息 + IPv4/IPv6 AddrPort）。 */
 class RelayProtoTest {
 
     private val host = InetSocketAddress("192.168.1.42", 65535)
@@ -68,22 +68,6 @@ class RelayProtoTest {
     }
 
     @Test
-    fun relayOutInCarryBinaryPayload() {
-        val payload = ByteArray(256) { it.toByte() }
-        val out = roundtrip(RelayMsg.RelayOut(43, payload)) as RelayMsg.RelayOut
-        assertEquals(43, out.dstTag)
-        assertArrayEquals(payload, out.payload)
-        val send = RelayMsg.RelayOut(43, payload).encode()
-        assertEquals(1 + 4 + payload.size, send.size)
-        assertEquals(RelayMsg.T_RELAY_OUT, send[0].toInt() and 0xff)
-
-        val inMsg = roundtrip(RelayMsg.RelayIn(42, payload)) as RelayMsg.RelayIn
-        assertEquals(42, inMsg.srcTag)
-        assertArrayEquals(payload, inMsg.payload)
-        assertEquals(RelayMsg.T_RELAY_IN, RelayMsg.RelayIn(42, payload).encode()[0].toInt() and 0xff)
-    }
-
-    @Test
     fun ipv6AddrPortRoundtrip() {
         val v6 = InetSocketAddress("2460:20:100::1", 7801)
         val m = roundtrip(RelayMsg.ConnectOk(1, 2, v6)) as RelayMsg.ConnectOk
@@ -135,8 +119,6 @@ class RelayProtoTest {
         assertEquals(0x83, RelayMsg.T_PEER_WANTS)
         assertEquals(0x84, RelayMsg.T_ROOM_EMPTY)
         assertEquals(0x03, RelayMsg.T_KEEPALIVE)
-        assertEquals(0x10, RelayMsg.T_RELAY_OUT)
-        assertEquals(0x90, RelayMsg.T_RELAY_IN)
         assertEquals(7801, RelayMsg.DEFAULT_RELAY_PORT)
     }
 }

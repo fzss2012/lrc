@@ -16,7 +16,7 @@ import java.nio.channels.DatagramChannel
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * 可靠 UDP 端到端单测（P2P 规范 §11.2）：回环收发、分片/重组、保活、死链、relay 信封。
+ * 可靠 UDP 端到端单测（P2P 规范 §11.2）：回环直连收发、分片/重组、保活、死链。
  */
 class UdpLinkTest {
 
@@ -42,8 +42,8 @@ class UdpLinkTest {
     private fun directPair(): Pair<UdpLink, UdpLink> {
         val chA = openChannel()
         val chB = openChannel()
-        val a = UdpLink(chA, chB.localAddress as InetSocketAddress, UdpMode.Direct)
-        val b = UdpLink(chB, chA.localAddress as InetSocketAddress, UdpMode.Direct)
+        val a = UdpLink(chA, chB.localAddress as InetSocketAddress)
+        val b = UdpLink(chB, chA.localAddress as InetSocketAddress)
         links.add(a)
         links.add(b)
         return a to b
@@ -138,77 +138,8 @@ class UdpLinkTest {
     }
 
     @Test
-    fun relayModeRoundtripThroughForwarder() {
-        // 用本地转发器模拟 relay：剥 0x10 信封，按房间语义转给另一端（0x90 信封）
-        val forwarder = DatagramSocket(0, InetAddress.getLoopbackAddress())
-        sockets.add(forwarder)
-        val relayAddr = InetSocketAddress(InetAddress.getLoopbackAddress(), forwarder.localPort)
-        val peers = ArrayList<InetSocketAddress>()
-        val running = AtomicBoolean(true)
-        val fwd = Thread {
-            val buf = ByteArray(2048)
-            forwarder.soTimeout = 200
-            while (running.get()) {
-                try {
-                    val pkt = DatagramPacket(buf, buf.size)
-                    forwarder.receive(pkt)
-                    val raw = pkt.data.copyOfRange(pkt.offset, pkt.offset + pkt.length)
-                    val from = pkt.socketAddress as InetSocketAddress
-                    synchronized(peers) {
-                        if (peers.none { it == from }) peers.add(from)
-                    }
-                    if (raw.isEmpty() || raw[0] != UdpWire.TYPE_RELAY_OUT.toByte()) continue
-                    val inner = raw.copyOfRange(5, raw.size)
-                    val dst: InetSocketAddress?
-                    synchronized(peers) {
-                        dst = peers.firstOrNull { it != from }
-                    }
-                    if (dst == null) continue
-                    val out = ByteArray(5 + inner.size)
-                    out[0] = UdpWire.TYPE_RELAY_IN.toByte()
-                    UdpWire.putU32(out, 1, 0)
-                    System.arraycopy(inner, 0, out, 5, inner.size)
-                    forwarder.send(DatagramPacket(out, out.size, dst))
-                } catch (_: Exception) {
-                }
-            }
-        }.apply { isDaemon = true }
-        fwd.start()
-
-        val chA = openChannel()
-        val chB = openChannel()
-        val relayModeA = UdpMode.Relay(relayAddr, 1, UdpWire.RELAY_DST_TAG_ROOM)
-        val relayModeB = UdpMode.Relay(relayAddr, 2, UdpWire.RELAY_DST_TAG_ROOM)
-        val a = UdpLink(chA, relayAddr, relayModeA)
-        val b = UdpLink(chB, relayAddr, relayModeB)
-        links.add(a)
-        links.add(b)
-        assertEquals(Path.RELAY_UDP, a.path)
-
-        val payload = ByteArray(3000) { (it % 256).toByte() }
-        a.sendMessage(payload)
-        val got = b.readMessage(6000)
-        assertNotNull("relay 模式应能收到消息", got)
-        assertArrayEquals(payload, got)
-        // b 的 ACK 也要经 relay 回到 a：a 的 inflight 应归零
-        assertTrue(awaitTrue(5000) { a.stats().inflight == 0 })
-
-        b.sendMessage(byteArrayOf(7, 8, 9))
-        val back = a.readMessage(6000)
-        assertNotNull(back)
-        assertArrayEquals(byteArrayOf(7, 8, 9), back)
-
-        running.set(false)
-        fwd.join(1000)
-    }
-
-    @Test
     fun pathNames() {
         assertEquals("direct_udp", Path.DIRECT_UDP.wireName)
-        assertEquals("relay_udp", Path.RELAY_UDP.wireName)
-        assertEquals("tcp", Path.TCP.wireName)
-        assertEquals(Path.DIRECT_UDP, Path.of(UdpMode.Direct))
-        assertEquals(Path.RELAY_UDP, Path.of(UdpMode.Relay(InetSocketAddress("127.0.0.1", 1), 0, 0)))
     }
 
     /**
@@ -261,8 +192,8 @@ class UdpLinkTest {
         spin(proxyA, bAddr)
         spin(proxyB, aAddr)
 
-        val a = UdpLink(chA, proxyAAddr, UdpMode.Direct) // a 的包发到 proxyA，由它转给 b
-        val b = UdpLink(chB, proxyBAddr, UdpMode.Direct) // b 的包发到 proxyB，由它转给 a
+        val a = UdpLink(chA, proxyAAddr) // a 的包发到 proxyA，由它转给 b
+        val b = UdpLink(chB, proxyBAddr) // b 的包发到 proxyB，由它转给 a
         links.add(a)
         links.add(b)
 

@@ -2,25 +2,38 @@
 
 PICO OS 6 / Spatial SDK 6.3.4 的可安装 APK，把 D:\lrc 的自研远控协议（lrc-proto）
 在 Android 侧用 Kotlin 重新实现：连上 Windows 被控端 `lrc-host`，逐块解码桌面并显示在
-平面 WindowContainer 里。M4 起支持**窗口模式**（只推单个窗口，目标 60 fps）与
-**P2P 传输**（direct_udp → relay_udp → tcp 阶梯）。
+平面 WindowContainer 里。M4 起支持**窗口模式**（只推单个窗口，目标 60 fps）。
+
+> **2026-12-05 传输收敛**：移除 TCP 直连（`tcp`）。客户端保留两条路径：
+> **`direct_udp`（打洞成功，媒体点对点）** 与 **`relay_udp`（打洞失败自动降级，媒体经 relay 转发）**。
+>
+> **2026-12-05 恢复 relay 兜底**：实测对称 NAT（手机热点 / CGNAT）与"同 NAT 但路由器不做
+> hairpin"两种环境下打洞**物理上不可能成功**（relay 通告的地址与实际发包的源端口对不上，
+> 且两端都要求回包源地址严格等于通告地址）。因此 `PathSelector` 在 2 秒打洞超时后
+> **自动降级**到 relay 转发，任何 NAT 组合都能连上，代价是媒体多绕一跳 VPS。
 
 - Project root: `Y:\pico-desktop`
 - Package: `com.example.lrcdesktop.p3c9f2a17`（临时演示身份，正式发布前可改）
 - Template: `planar`（DefaultWindowContainer，窗口 1080x640 dp）
 - SDK: Spatial BOM 6.3.4 · compileSdk/minSdk 35 · Kotlin 2.1.20 · AGP 8.13.2
 - Launch activity: `com.example.lrcdesktop.p3c9f2a17/.platform.LaunchActivity`
-- 规范：`docs/window-mode-spec.md`（窗口模式 v1）、`docs/p2p-transport-spec.md`（P2P v1）
+- 规范：`docs/window-mode-spec.md`（窗口模式 v1）、`docs/p2p-transport-spec.md`（P2P v1，其中 relay/tcp 已废止）
 
 ## 当前能力（M1–M4）
 
 传输与会话：
-- **Link 抽象**：会话层不感知 TCP / UDP（P2P 规范 §4）；TCP 侧 4 字节小端长度前缀，UDP 侧一个数据报 = 一条消息
-- **可靠 UDP**（`UdpLink`）：分片/重组、ACK/NACK、RTO 重传、1s PING 保活、6s 死链判定、relay 信封（大端线格式，逐函数对齐 `D:\lrc\crates\lrc-udp`）
-- **P2P 信令与打洞**（`RelayClient`）：REGISTER/CONNECT/PEER_WANTS/KEEPALIVE、双向 0xFF 探测、失败自动转 relay
-- **路径阶梯**（`PathSelector`）：`direct_udp → relay_udp → tcp`，带超时预算、降级日志、SharedPreferences 路径记忆（`lrc.path.last`）
-- **同网段优化**：AUTO 策略下先 300 ms TCP 探测用户填的地址，命中直接走 tcp（P2P 规范 §8.4 对策 2，可在连接页/Intent 关闭）
+- **Link 抽象**：会话层只认 `direct_udp` / `relay_udp`；UDP 侧一个数据报 = 一条消息，消息体**不带**长度前缀
+- **可靠 UDP**（`UdpLink`）：分片/重组、ACK/NACK、RTO 重传、1s PING 保活、6s 死链判定
+  （大端线格式，逐函数对齐 `D:\lrc\crates\lrc-udp`）；relay 模式下每个数据报外包一层信封
+- **P2P 信令与打洞**（`RelayClient`）：REGISTER/CONNECT/PEER_WANTS/KEEPALIVE、双向 0xFF 探测；
+  `connectOrRelay` 在打洞失败时返回 relay 转发模式而不是抛异常
+- **建链**（`PathSelector`）：信令地址解析 → CONNECT → 双向打洞（2 秒，与 lrc-host 的 `PUNCH_TIMEOUT` 一致）
+  → 成功 `direct_udp`，失败**自动降级** `relay_udp`（`RelayEnvelope` 加 `0x10` 信封、剥 `0x90` 信封）
 - HMAC-SHA256 握手（`ClientHello → ServerHello → AuthRequest → AuthResult`，protocol v1）
+- **账号会话模式**（2026-12-05 起为唯一入口）：目录下发 `Grant{signal, room, secret, id}` 后，
+  客户端发 `SESSION_HELLO`（带路由字节）→ `SERVER_HELLO` → 校验 `HOST_PROOF`（HMAC 转录：
+  角色标签 + SESSION_HELLO + SERVER_HELLO）→ 回送 controller 证词作为 `AUTH_REQUEST`。
+  被控密码不再参与握手
 
 画面：
 - 块模式收流：`LOSSLESS`（zstd + 左预测 / 调色板 8bit·4bit）、`JPEG`、`RAW`
@@ -32,7 +45,7 @@ PICO OS 6 / Spatial SDK 6.3.4 的可安装 APK，把 D:\lrc 的自研远控协�
   - 非法视口（0 / >16384）忽略并保持当前视口
 - 帧率：连接后发 `FRAME_RATE`（桌面 30、窗口 60）；连续 2 秒掉帧 >10% 自适应降到 45 → 30
 - UI：窗口选择覆盖层（分页）、`返回桌面`、`窗口已最小化` 覆盖层、状态栏
-  `窗口：<标题> W×H · fps · path=direct_udp|relay_udp|tcp · rtt`
+  `窗口：<标题> W×H · fps · path=direct_udp · rtt`
 - 输入：触摸/射线坐标 → viewport 局部坐标（对端负责加 origin），发送 MouseMove / MouseButton 左键
 - 会话结束/断开后回到连接页；显示端尺寸来自 ServerHello
 
@@ -46,17 +59,23 @@ PICO OS 6 / Spatial SDK 6.3.4 的可安装 APK，把 D:\lrc 的自研远控协�
 | `.../net/Wire.kt` | 小端 Reader/Writer，对应 `D:\lrc\crates\lrc-proto\src\wire.rs` |
 | `.../net/Proto.kt` | 消息类型、编码/解码、InputEvent；窗口模式 4 条消息（0x33–0x36） |
 | `.../net/ScreenBuffer.kt` | 块解码 + 帧空间（视口）切换；宽高/pixels/Bitmap 同锁保护 |
-| `.../net/Link.kt` | `Link` 接口、`Path`、`PathPolicy`、`Endpoint`、`PathMemory`、`UdpMode`、`LinkStats` |
-| `.../net/TcpLink.kt` | TCP 长度前缀收发 + 局域网 TCP 探测 |
-| `.../net/UdpWire.kt` | 可靠 UDP 线格式（大端）纯函数：分片/ACK/控制包/信封 |
-| `.../net/UdpLink.kt` | 可靠有序 UDP（分片、ACK/NACK、RTO、保活、死链），`udp-driver` 单线程 + Selector |
-| `.../net/RelayClient.kt` | 信令编解码（小端）+ CONNECT/打洞/relay 模式，含自测用 HostSession |
-| `.../net/PathSelector.kt` | 路径阶梯、超时预算、路径记忆（`PrefsPathMemory`） |
-| `.../net/LrcSession.kt` | 建链 → 握手 → 收流循环；窗口模式消息处理与回调 |
-| `.../content/HomePage.kt` | SpatialUI 连接页（地址/密码/信令/房间/策略）+ 流视图（窗口覆盖层、状态栏） |
+| `.../net/Link.kt` | `Link` 接口、`Path`（`direct_udp` / `relay_udp`）、`Endpoint`（信令+房间）、`LinkStats` |
+| `.../net/UdpWire.kt` | 可靠 UDP 线格式（大端）纯函数：分片/ACK/控制包 |
+| `.../net/UdpLink.kt` | 可靠有序 UDP（分片、ACK/NACK、RTO、保活、死链），`udp-driver` 单线程 + Selector；`relay` 参数控制信封模式 |
+| `.../net/RelayClient.kt` | 信令编解码（小端）+ CONNECT/打洞；含自测用 HostSession |
+| `.../net/PathSelector.kt` | 建链：解析信令 → 打洞（2s）→ 成功直连 / 失败降级 relay 转发 |
+| `.../net/RelayEnvelope.kt` | relay 媒体信封：出站 `[0x10][dst_tag]`、入站剥 `[0x90][src_tag]`，对齐 `lrc-relay` |
+| `.../net/LrcSession.kt` | 建链 → 握手 → 收流循环；窗口模式消息处理与回调；`linkFactory` 供测试注入 |
+| `.../net/AccountPrefs.kt` | 账号登录状态（token/账号/设备名/device_id）；device_id 取 ANDROID_ID（16 位十六进制） |
+| `.../net/DirectoryClient.kt` | 账号与设备目录客户端，逐函数对齐 `D:\lrc\crates\lrc-directory`（HTTPS 表单 + 制表符行，不是 JSON） |
+| `.../net/DeviceCatalog.kt` | 设备名去重后缀、状态文案、路径中文名，对齐 `lrc-panel/src/devices.rs` |
+| `.../net/SessionAuth.kt` | 账号会话双向证词（HMAC 转录），对齐 `lrc-transport/src/account.rs` |
+| `.../content/HomePage.kt` | SpatialUI 面板（账号登录 + 设备列表）+ 流视图（窗口覆盖层、状态栏） |
 | `app/libs/zstd-jni-1.5.6-8.aar` | zstd 解码（**本地 AAR**：Maven Central 直连很慢，已下载入库；含 arm64-v8a/x86_64 .so） |
-| `tools/fake-window-peer.py` | 伪造窗口模式被控端（TCP 17802），免对端联调/截图用 |
 | `.pico/accessibility/contract.json` | A11Y Contract（当前无 Entity/Attachment 组件，空契约） |
+
+> `tools/fake-window-peer.py` 是旧的 TCP 伪造被控端，direct-only 后已不适用；
+> 窗口模式回归改由 JVM 测试里的 `FakePeerServer`（loopback `UdpLink`）覆盖。
 
 ## 构建 / 安装 / 运行
 
@@ -64,7 +83,7 @@ PICO OS 6 / Spatial SDK 6.3.4 的可安装 APK，把 D:\lrc 的自研远控协�
 $env:JAVA_HOME = 'C:\Program Files\Microsoft\jdk-17.0.18.8-hotspot'   # JDK 25 会挂 AGP
 cd Y:\pico-desktop
 .\gradlew.bat assembleDebug
-.\gradlew.bat testDebugUnitTest        # 84 个 JVM 单测（协议/传输/窗口模式/伪造对端）
+.\gradlew.bat testDebugUnitTest        # 91 个 JVM 单测（协议/传输/窗口模式/伪造对端/目录/会话证词/relay 信封）
 .\gradlew.bat test                    # 同上
 
 pico-cli emulator start --avd Pico_Emulator_6_2      # x86_64，API 36
@@ -72,62 +91,53 @@ adb -s emulator-5554 install -r app\build\outputs\apk\debug\app-debug.apk
 adb -s emulator-5554 shell am start -n com.example.lrcdesktop.p3c9f2a17/.platform.LaunchActivity
 ```
 
-被控端（本机测试，TCP）：
-
-```powershell
-D:\lrc\target\ship\release\lrc-host.exe --listen 0.0.0.0:17802 --password 1234 --audio off --video off --stats
-```
-
-P2P relay 联调（真实 relay + host，客户端 --es lrc.path relay）：
+P2P 直连联调（真实 relay + host；媒体不走 relay）：
 
 ```powershell
 D:\lrc\target\release\lrc-relay.exe --udp 0.0.0.0:7801 --stats
-D:\lrc\target\ship\release\lrc-host.exe --listen 0.0.0.0:17802 --password 1234 --audio off --video off --stats ^
-  --signal 127.0.0.1:7801 --room 1234 --p2p relay
+D:\lrc\target\ship\release\lrc-host.exe --password 1234 --audio off --video off --stats ^
+  --signal 127.0.0.1:7801 --room 1234 --p2p direct
 ```
 
-窗口模式无对端联调（伪造被控端，窗口视口 640x360，含动画）：
+`--p2p direct` 下 host 只登记/打洞，不监听 TCP。打洞失败时两端都会自动降级到 relay 转发
+（`path=relay_udp`），因此同 NAT / 对称 NAT / 手机热点下也能连上，只是媒体多绕一跳 VPS。
 
-```powershell
-& "$python" Y:\pico-desktop\tools\fake-window-peer.py 17802
-```
+面板流程（对齐 Windows `docs/SPEC-PERSONAL-REMOTE.md`，2026-12-05 起**没有手动填地址的入口**）：
 
-调试/自动化入口（免点击）：Activity intent extras
+1. 账号登录（服务地址内置 `https://118.24.79.47`，请求 `/v1/login`）→ 本机以 16 位十六进制
+   `device_id`（ANDROID_ID）登记，登录态存 `lrc.account` SharedPreferences
+2. 首页「本机」卡片（只作控制端，心跳 `allow=0`）+「我的其他电脑」列表，状态文案与 Windows 一致
+   （可连接 / 正在准备 / 被控已关闭 / 使用中 / 离线 · 最后在线）；10 秒心跳
+3. 点「连接」→ `/v1/allocate` 拿授权 → P2P 打洞（2s）→ 失败自动降级 relay 转发 →
+   会话专用密钥握手 → 上报 `active`；`allocate` 报「设备使用中」时先回收本机遗留会话再重试一次
+4. 断开/取消 → 上报 `disconnected`；连接中可取消，目标设备名始终可见
 
-```powershell
-# TCP 直连 + 自动连接
-adb shell am start -n com.example.lrcdesktop.p3c9f2a17/.platform.LaunchActivity ^
-  --es lrc.host 10.0.2.2:17802 --es lrc.password 1234 --ez lrc.auto true --es lrc.path tcp
+调试用 extras 只剩窗口相关：`--es lrc.window 100`、`--ez lrc.minimize/picker true`。
+已移除：`lrc.host`、`lrc.path`、`lrc.probe`、`lrc.signal`、`lrc.room`、`lrc.password`、`lrc.auto`。
 
-# P2P relay（--ei lrc.room 是 int，也接受 --es）
-adb shell am start -n com.example.lrcdesktop.p3c9f2a17/.platform.LaunchActivity ^
-  --es lrc.host 10.0.2.2:17802 --es lrc.password 1234 --ez lrc.auto true ^
-  --es lrc.signal 10.0.2.2:7801 --ei lrc.room 1234 --es lrc.path relay
+## 验证状态（2026-12-05，direct + relay）
 
-# 窗口模式联调：自动选窗口 100；--ez lrc.minimize/picker 强制覆盖层（截图用）
-... --es lrc.window 100 --ez lrc.minimize true
-```
-
-策略 `lrc.path`：`auto | direct | relay | tcp`（默认 auto）；`--ez lrc.probe false` 关闭同网段 TCP 探测。
-
-## 验证状态（2026-12-04，M4）
-
-- `assembleDebug` 通过；APK ~36 MB（含 SpatialUI + zstd 原生库）
-- **84 个 JVM 单测全部通过**（`gradlew testDebugUnitTest`，0 失败，含 10% 丢包 + 20% 乱序可靠性用例）
-- 模拟器 + 真实 `lrc-host`（TCP）：`handshake ok, remote=1920x1080`、`path=tcp`，30fps 连续收流；
-  真实 host 不认 `FRAME_RATE(0x36)` 只记日志，不影响会话
-- **真实 P2P**：`lrc-relay.exe` + `lrc-host --p2p relay`，模拟器客户端 `path=relay_udp`，
-  host 侧统计 `path=relay_udp udp_rtt=5 udp_loss=0`，UDP 上完成握手并稳定收流
-- **窗口模式**（伪造对端 `tools/fake-window-peer.py`）：`SELECT_WINDOW(100)` → 视口切到
-  640×360（日志 `viewport 640x360 changed=true reason=切换窗口`，握手完成→视口生效 292 ms）→ 收 full 帧；
-  状态栏显示 `窗口：记事本 — 窗口模式演示 640×360 · 10 fps · path=tcp`
-- 能力探测：真实 host 下 1s 后 `对端不支持窗口模式`，UI 无“窗口”按钮（W5 零回归）
-- 截屏：`artifacts/20-tcp-windowless.png`、`21-relay-windowless.png`、`22-window-mode.png`
+- `assembleDebug` 通过；`testDebugUnitTest` **91 个单测全部通过**（0 失败）
+- 单测覆盖：
+  - `UdpLinkTest`：回环直连、分片/重组、保活、死链、10% 丢包 + 20% 乱序
+  - `RelayE2ETest`：REGISTER/CONNECT/PEER_WANTS + 双向打洞 → `direct_udp` 收发
+  - `PathSelectorTest`：打洞成功、房间无人、信令非法/为空
+  - `LrcSessionWindowE2ETest`：loopback `UdpLink` 注入，窗口模式全流程（不再依赖 TCP）
+  - `RelayEnvelopeTest`：信封编解码与字节序；`FakeRelayServer` 真实转发 `0x10`→`0x90`，
+    双向 1300B/300B 消息贯通；打洞成功时仍走 `direct_udp`（不误降级）
 - **未验证**：
-  - 真机 60 fps / 掉帧率（模拟器软件渲染只有 10–20 fps，自适应已自动降档）
-  - 真机 direct_udp 打洞（模拟器出站被 NAT 成 127.0.0.1，无法构造打洞场景；打洞逻辑由回环 relay 单测覆盖）
+  - **已实测（2026-12-05，模拟器 + 真实目录 + 真实 host + 真实 relay）**：
+    `打洞失败，降级 relay 转发` → `link established path=relay_udp` →
+    `handshake ok, remote=1920x1080, path=relay_udp`，画面正常显示
+    （`9 fps · path=relay_udp · rtt 22ms`）；打洞成功时同一路径为
+    `path=direct_udp`（`15 fps · rtt 10ms`）。截图见 `docs/screenshots/remote-desktop-*.png`
+  - relay 带宽/延迟未做长时压测（当前仅功能验证）
+  - 真机/模拟器上的实际打洞（模拟器出站被 NAT 成 127.0.0.1；回环单测不代表真实 NAT）
+  - 真机 60 fps / 掉帧率（模拟器软件渲染只有 10–20 fps）
   - 输入回放（`adb shell input tap` 不会进入 Spatial 窗口的 Compose 命中测试，需真机手柄射线或系统级鼠标注入）
-  - 窗口覆盖层（选择器/最小化）截图：模拟器固件版本弹窗会在启动约 3.7s 后把应用窗口移出舞台，来不及截图
+  - 窗口覆盖层（选择器/最小化）截图：模拟器固件版本弹窗会在启动约 3.7s 后把应用窗口移出舞台
+- 历史结果（2026-12-04，M4，保留作参考）：TCP/relay_udp 路径曾在模拟器 + 真实 host 上验证；
+  这些路径已在 2026-12-05 移除，相关日志/截图不再代表当前版本。
 - 踩坑记录：
   - `io.airlift:aircompressor` 在 Android 上崩溃（`sun.misc.Unsafe.ARRAY_BYTE_ARRAY_BASE_OFFSET` 不存在），改用 zstd-jni AAR
   - Gradle 直连 Maven Central 拉 zstd-jni 会卡住，已改为 `app/libs` 本地 AAR
@@ -140,17 +150,17 @@ adb shell am start -n com.example.lrcdesktop.p3c9f2a17/.platform.LaunchActivity 
 
 | 规范 | 条目 | 状态 |
 | --- | --- | --- |
-| 窗口 | W1 单测随 `gradlew test` | ✅ 84 通过 |
-| 窗口 | W2 无对端联调“选窗口→切视口→收流→回桌面” | ✅ `LrcSessionWindowE2ETest` |
+| 窗口 | W1 单测随 `gradlew test` | ✅ 91 通过 |
+| 窗口 | W2 无对端联调“选窗口→切视口→收流→回桌面” | ✅ `LrcSessionWindowE2ETest`（loopback P2P） |
 | 窗口 | W3 真机 720p ≥58fps | ⏳ 待真机 |
-| 窗口 | W4 视口切换 ≤300ms | ✅ 视口生效 292ms（模拟器；首帧口径待真机） |
-| 窗口 | W5 对端不支持时入口不可见、整桌面零回归 | ✅ 真实 host 验证 |
+| 窗口 | W4 视口切换 ≤300ms | ⏳ direct-only 后未复测（历史 TCP 口径 292ms） |
+| 窗口 | W5 对端不支持时入口不可见、整桌面零回归 | ✅ 单测覆盖能力探测 |
 | 窗口 | W6 码率目标实测回填 | ⏳ 待真机（真实 host 无窗口模式） |
 | P2P | A1 11.1 单测随 `gradlew test` | ✅ |
 | P2P | A2 回环可靠性（含 10% 丢包） | ✅ `UdpLinkTest` |
-| P2P | A3 TCP 零回归 | ✅ assembleDebug + 模拟器收流 |
-| P2P | A4 三条路径在 UI/日志一致 | ✅ UI 状态栏 `path=`，日志同值 |
-| P2P | A5 任一路径失败 15s 内降级 | ✅ 房间无人→tcp、relay 不可达→tcp（单测） |
+| P2P | A3 TCP 零回归 | — 已移除 TCP |
+| P2P | A4 路径在 UI/日志一致 | ✅ 状态栏显示 `path=direct_udp` / `path=relay_udp` |
+| P2P | A5 任一路径失败 15s 内降级 | ✅ 打洞 2s 超时即降级 relay（单测覆盖） |
 | P2P | A6 1 小时会话内存 <30MiB | ⏳ 未测 |
 
 ## 约束
@@ -159,13 +169,15 @@ adb shell am start -n com.example.lrcdesktop.p3c9f2a17/.platform.LaunchActivity 
 - `androidx.compose.foundation:foundation` 被依赖排除：**没有** `LazyColumn`/`verticalScroll`/`clickable`，
   列表用 `Column/Row` + 设计组件分页实现
 - 协议以 `D:\lrc\crates\lrc-proto` 为准；改协议先改 Rust 再同步 Kotlin
-- 可靠 UDP / 信令实现以 `D:\lrc\crates\lrc-udp`、`lrc-relay` 为准（本仓库为 Kotlin 移植，需保持线格式兼容）
+- 可靠 UDP / 信令线格式以 `D:\lrc\crates\lrc-udp`、`lrc-relay` 为准；
+  relay 媒体信封（`0x10`/`0x90`）按 `lrc-relay` 实现，`dst_tag` 恒为 0（由 relay 按房间路由）
 - 视频通道到来前，被控端需 `--video off`（否则客户端只认块模式）
 - 窗口模式协议只在客户端实现：真实 `lrc-host` 尚无 `WINDOW_LIST/CAPTURE_RECT`，对端契约 C1–C7 待 Rust 侧补齐
 
 ## 下一步（建议顺序）
 
-1. 真机验证输入（手柄射线/扳机/键盘）与 direct_udp 打洞；回填 W3/W6/A6 实测数据
+1. 真机验证 direct_udp 打洞与输入（手柄射线/扳机/键盘）；回填 W3/W4/W6/A6 实测数据
 2. 被控端（D:\lrc）实现窗口模式对端契约 C1–C7，联调真实窗口裁剪与输入 origin 偏移
 3. MediaCodec 硬解 `VideoAu`（HEVC/H.264）→ 替换块模式作为主路径
 4. 多显示器切换（DisplayList + SelectDisplay）、滚轮/右键/中键、断线自动重连
+5. relay 兜底已恢复（2026-12-05）；后续可评估 relay 带宽成本，或在 VPS 侧加多路复用

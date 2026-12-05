@@ -2,7 +2,6 @@ package com.example.lrcdesktop.p3c9f2a17.net
 
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.net.InetSocketAddress
 
 /**
  * 可靠 UDP 线格式（P2P 传输层规范 §5）。
@@ -18,15 +17,12 @@ object UdpWire {
     const val DATA_HDR = 15
     const val ACK_HDR = 20
     const val CTRL_LEN = 9
-    const val RELAY_HDR = 5
     const val MAX_NACK = 64
 
     const val TYPE_DATA = 0x01
     const val TYPE_ACK = 0x02
     const val TYPE_PING = 0x03
     const val TYPE_PONG = 0x04
-    const val TYPE_RELAY_OUT = 0x10
-    const val TYPE_RELAY_IN = 0x90
 
     /** 打洞探测包 */
     const val PUNCH_BYTE = 0xFF.toByte()
@@ -65,11 +61,10 @@ object UdpWire {
     fun fragCount(size: Int): Int = (size + MTU_PAYLOAD - 1) / MTU_PAYLOAD
 
     /**
-     * 把一个数据分片组包（含 relay 信封）。
+     * 把一个数据分片组包。
      * 返回的字节数组即一个完整 UDP 数据报。
      */
     fun dataFragment(
-        mode: UdpMode,
         connId: Int,
         seq: Int,
         frag: Int,
@@ -86,42 +81,10 @@ object UdpWire {
         inner.putShort(fcnt.toShort())
         inner.putShort(len.toShort())
         inner.put(payload, offset, len)
-        return wrap(mode, inner.array())
+        return inner.array()
     }
 
-    /** 给内层包加 relay 信封（Direct 原样返回）。 */
-    fun wrap(mode: UdpMode, inner: ByteArray): ByteArray {
-        return when (mode) {
-            UdpMode.Direct -> inner
-            is UdpMode.Relay -> {
-                val out = ByteArray(RELAY_HDR + inner.size)
-                out[0] = TYPE_RELAY_OUT.toByte()
-                putU32(out, 1, mode.dstTag)
-                System.arraycopy(inner, 0, out, RELAY_HDR, inner.size)
-                out
-            }
-        }
-    }
-
-    /**
-     * 剥 relay 入站信封。返回内层包；长度不足（例如 1 字节 0xFF 打洞包）返回 null。
-     */
-    fun unwrapRaw(raw: ByteArray, len: Int): ByteArray? {
-        val innerOff: Int
-        val innerLen: Int
-        if (len >= RELAY_HDR && raw[0] == TYPE_RELAY_IN.toByte()) {
-            innerOff = RELAY_HDR
-            innerLen = len - RELAY_HDR
-        } else {
-            innerOff = 0
-            innerLen = len
-        }
-        if (innerLen < CTRL_LEN) return null
-        if (innerOff == 0 && innerLen == raw.size) return raw
-        return raw.copyOfRange(innerOff, innerOff + innerLen)
-    }
-
-    /** ACK/NACK 包（内层，未加 relay 信封）。 */
+    /** ACK/NACK 包。 */
     fun ackPacket(
         connId: Int,
         ack: Int,
@@ -143,7 +106,7 @@ object UdpWire {
         return b.array()
     }
 
-    /** PING/PONG 包（内层）。 */
+    /** PING/PONG 包。 */
     fun controlPacket(kind: Int, connId: Int, nonce: Int): ByteArray {
         val b = ByteBuffer.allocate(CTRL_LEN).order(ByteOrder.BIG_ENDIAN)
         b.put(kind.toByte())
@@ -159,9 +122,5 @@ object UdpWire {
         b[off + 3] = (v and 0xff).toByte()
     }
 
-    /** 中继按房间路由的保留 dst tag。 */
-    const val RELAY_DST_TAG_ROOM = 0
-
     // 信令层（小端）集中在 RelayClient.kt，与这里的大端线格式分开。
-    fun addrOf(host: String, port: Int): InetSocketAddress = InetSocketAddress(host, port)
 }

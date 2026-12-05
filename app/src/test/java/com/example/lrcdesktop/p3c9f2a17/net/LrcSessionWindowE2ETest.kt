@@ -69,12 +69,12 @@ class LrcSessionWindowE2ETest {
         val screen = ScreenBuffer()
         val rec = Recording(screen)
         val session = LrcSession(
-            endpoint = Endpoint("127.0.0.1", peer.port, policy = PathPolicy.TCP, preferLocalTcpProbe = false),
+            endpoint = Endpoint("127.0.0.1:7801", 1),
             password = "1234",
             screen = screen,
             listener = rec,
-            pathMemory = InMemoryPathMemory(),
             initialFrameRate = 60,
+            linkFactory = { peer.clientLink },
             dispatcher = DirectDispatcher(),
         )
         session.start()
@@ -87,7 +87,7 @@ class LrcSessionWindowE2ETest {
         val peer = FakePeerServer().start()
         try {
             val (session, screen, rec) = startSession(peer)
-            assertEquals(Path.TCP, rec.path)
+            assertEquals(Path.DIRECT_UDP, rec.path)
             assertEquals(1920, rec.hello!!.width)
             assertEquals(1080, rec.hello!!.height)
 
@@ -160,7 +160,7 @@ class LrcSessionWindowE2ETest {
             // 规范 §9：非法 viewport 忽略，保持当前视口，不崩溃、不断流
             assertEquals(1920 to 1080, screen.viewport())
             assertTrue(rec.disconnects.isEmpty())
-            assertEquals(Path.TCP, rec.path)
+            assertEquals(Path.DIRECT_UDP, rec.path)
             session.stop()
         } finally {
             peer.close()
@@ -204,13 +204,13 @@ class LrcSessionWindowE2ETest {
     }
 
     @Test
-    fun tcpPathReportsNullLinkStats() {
+    fun directPathReportsLinkStats() {
         val peer = FakePeerServer().start()
         try {
             val (session, _, rec) = startSession(peer)
             assertNotNull(session)
-            assertEquals(null, session.stats())
-            assertEquals(Path.TCP, session.path())
+            assertNotNull("P2P 直连应返回链路统计", session.stats())
+            assertEquals(Path.DIRECT_UDP, session.path())
             assertFalse(rec.disconnects.isNotEmpty())
             session.stop()
         } finally {

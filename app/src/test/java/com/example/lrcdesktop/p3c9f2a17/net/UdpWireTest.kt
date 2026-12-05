@@ -3,11 +3,8 @@ package com.example.lrcdesktop.p3c9f2a17.net
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.net.InetSocketAddress
 
 /** 可靠 UDP 线格式单测（P2P 传输层规范 §11.1）。 */
 class UdpWireTest {
@@ -45,7 +42,7 @@ class UdpWireTest {
     @Test
     fun dataFragmentLayout() {
         val payload = ByteArray(1201) { (it % 251).toByte() }
-        val frag = UdpWire.dataFragment(UdpMode.Direct, 0x11223344, 0x01020304, 3, 2, payload, 1200, 1)
+        val frag = UdpWire.dataFragment(0x11223344, 0x01020304, 3, 2, payload, 1200, 1)
         assertEquals(UdpWire.DATA_HDR + 1, frag.size)
         assertEquals(UdpWire.TYPE_DATA, frag[0].toInt() and 0xff)
         assertEquals(0x11223344, UdpWire.readU32(frag, 1))
@@ -54,45 +51,6 @@ class UdpWireTest {
         assertEquals(2, UdpWire.readU16(frag, 11))
         assertEquals(1, UdpWire.readU16(frag, 13))
         assertEquals(payload[1200], frag[15])
-    }
-
-    @Test
-    fun wrapDirectIsIdentity() {
-        val inner = byteArrayOf(1, 2, 3)
-        assertArrayEquals(inner, UdpWire.wrap(UdpMode.Direct, inner))
-    }
-
-    @Test
-    fun wrapRelayAddsEnvelope() {
-        val inner = ByteArray(UdpWire.CTRL_LEN) { it.toByte() }
-        val relay = UdpMode.Relay(InetSocketAddress("127.0.0.1", 7801), 7, 0)
-        val out = UdpWire.wrap(relay, inner)
-        assertEquals(inner.size + UdpWire.RELAY_HDR, out.size)
-        assertEquals(UdpWire.TYPE_RELAY_OUT, out[0].toInt() and 0xff)
-        assertEquals(0, UdpWire.readU32(out, 1)) // dst_tag
-        assertArrayEquals(inner, out.copyOfRange(5, out.size))
-        // 入站信封是 0x90（RELAY_IN），剥壳后拿到内层包
-        val inbound = ByteArray(5 + inner.size)
-        inbound[0] = 0x90.toByte()
-        UdpWire.putU32(inbound, 1, 42)
-        System.arraycopy(inner, 0, inbound, 5, inner.size)
-        val back = UdpWire.unwrapRaw(inbound, inbound.size)!!
-        assertArrayEquals(inner, back)
-    }
-
-    @Test
-    fun unwrapDropsPunchPacket() {
-        assertNull(UdpWire.unwrapRaw(byteArrayOf(UdpWire.PUNCH_BYTE), 1))
-        assertNull(UdpWire.unwrapRaw(ByteArray(8) { 1 }, 8))
-        assertNull(UdpWire.unwrapRaw(byteArrayOf(UdpWire.TYPE_RELAY_IN.toByte()) + ByteArray(8) { 1 }, 9))
-    }
-
-    @Test
-    fun unwrapDirectReturnsInput() {
-        val raw = ByteArray(UdpWire.CTRL_LEN) { 7 }
-        val out = UdpWire.unwrapRaw(raw, raw.size)
-        assertNotNull(out)
-        assertArrayEquals(raw, out)
     }
 
     @Test

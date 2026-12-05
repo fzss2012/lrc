@@ -36,10 +36,10 @@ class AndroidMainDispatcher : SessionDispatcher {
 }
 
 /**
- * 主控端会话：建链（[PathSelector] 阶梯）→ HMAC 握手 → 收 VideoFrame 解码到 [ScreenBuffer]。
+ * 主控端会话：建链（P2P 打洞）→ HMAC 握手 → 收 VideoFrame 解码到 [ScreenBuffer]。
  *
  * 线程模型：一个工作线程负责建链/握手/收流；UI 线程只做 Bitmap 同步与绘制。
- * 传输细节全部由 [Link] 抽象，本类不感知 TCP / direct_udp / relay_udp（P2P 规范 §3.1）。
+ * 传输细节全部由 [Link] 抽象，本类只认 P2P 直连（P2P 规范 §3.1）。
  *
  * 窗口模式（窗口模式规范 §7.2）：
  * - 收到 WINDOW_LIST 即认定对端支持窗口模式；1 秒内没收到则回调 onWindowModeAvailable(false)
@@ -51,8 +51,13 @@ class LrcSession(
     private val password: String,
     private val screen: ScreenBuffer,
     private val listener: Listener,
-    private val pathMemory: PathMemory = InMemoryPathMemory(),
     private val initialFrameRate: Int = DEFAULT_FRAME_RATE,
+    /** 账号会话模式下目录下发的会话专用密钥（64 位十六进制）；非空即走受管握手。 */
+    private val secret: String? = null,
+    /** 目录下发的会话 ID（32 位十六进制），受管握手时作为 client_id。 */
+    private val clientIdHex: String? = null,
+    /** 测试注入：跳过打洞，直接使用给定链路；生产为 null。 */
+    private val linkFactory: (() -> Link)? = null,
     private val dispatcher: SessionDispatcher = AndroidMainDispatcher(),
 ) {
     interface Listener {
@@ -143,7 +148,7 @@ class LrcSession(
     /** 目标帧率提示（规范 §5.5；对端可忽略）。 */
     fun requestFrameRate(fps: Int) = send(Proto.frameRate(fps))
 
-    /** UDP 链路质量；TCP 返回 null。 */
+    /** 链路质量；未连接返回 null。 */
     fun stats(): LinkStats? = try {
         link?.stats()
     } catch (_: Exception) {
@@ -156,9 +161,8 @@ class LrcSession(
     private fun runSession() {
         var reason = "连接已关闭"
         try {
-            status("选择路径…")
-            val selected = PathSelector(endpoint, pathMemory).connect { text -> status(text) }
-            val l = selected.link
+            status("P2P 打洞连接…")
+            val l = linkFactory?.invoke() ?: PathSelector(endpoint).connect { text -> status(text) }
             link = l
             currentPath = l.path
             Log.i("lrc", "link established path=" + l.path.wireName)
@@ -192,15 +196,36 @@ class LrcSession(
     private class AuthException(message: String) : Exception(message)
 
     private fun handshake(link: Link): ServerHello {
-        val clientId = ByteArray(16).also { random.nextBytes(it) }
+        val managed = secret != null
+        val clientId = if (managed) {
+            SessionAuth.parseId(clientIdHex.orEmpty())
+                ?: throw AuthException("会话 ID 非法：" + clientIdHex)
+        } else {
+            ByteArray(16).also { random.nextBytes(it) }
+        }
         val nonceC = ByteArray(16).also { random.nextBytes(it) }
-        link.sendMessage(Proto.clientHello(clientId, nonceC))
+        val route = SessionRoute.of(currentPath?.wireName ?: link.path.wireName)
+        // 受管会话用 SESSION_HELLO 携带路由；旧模式仍是 CLIENT_HELLO
+        val opening = if (managed) Proto.sessionHello(clientId, nonceC, route) else Proto.clientHello(clientId, nonceC)
+        link.sendMessage(opening)
         val hello = when (val msg = Proto.parse(readOrThrow(link, "期望 ServerHello"))) {
             is Incoming.Hello -> msg.hello
             else -> throw AuthException("期望 ServerHello，收到其他消息")
         }
         if (hello.version != 1) throw AuthException("协议版本不匹配：对端 v" + hello.version)
-        val mac = hmac(password.toByteArray(Charsets.UTF_8), nonceC + hello.nonceS)
+        val mac = if (managed) {
+            val serverBytes = Proto.serverHello(hello)
+            val key = secret!!
+            when (val msg = Proto.parse(readOrThrow(link, "期望 HostProof"))) {
+                is Incoming.Proof -> if (!SessionAuth.verifyHost(key, opening, serverBytes, msg.tag)) {
+                    throw AuthException("目标设备身份验证失败")
+                }
+                else -> throw AuthException("期望 HostProof，收到其他消息")
+            }
+            SessionAuth.controllerProof(key, opening, serverBytes)
+        } else {
+            hmac(password.toByteArray(Charsets.UTF_8), nonceC + hello.nonceS)
+        }
         link.sendMessage(Proto.authRequest(mac))
         when (val msg = Proto.parse(readOrThrow(link, "期望 AuthResult"))) {
             is Incoming.Auth -> if (!msg.ok) throw AuthException("认证失败：" + AuthReason.text(msg.reason))

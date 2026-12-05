@@ -28,7 +28,11 @@ sealed class RelayMsg {
     class PeerWants(val room: Int, val client: InetSocketAddress) : RelayMsg()
     class RoomEmpty(val room: Int) : RelayMsg()
     class Keepalive(val room: Int, val tag: Int) : RelayMsg()
+
+    /** relay 转发：dst_tag=0 表示"同房间的另一端"（由 relay 按房间路由）。 */
     class RelayOut(val dstTag: Int, val payload: ByteArray) : RelayMsg()
+
+    /** relay 转发回来的内层包。 */
     class RelayIn(val srcTag: Int, val payload: ByteArray) : RelayMsg()
 
     fun encode(): ByteArray {
@@ -73,8 +77,8 @@ sealed class RelayMsg {
         is PeerWants -> "PEER_WANTS(room=$room, client=$client)"
         is RoomEmpty -> "ROOM_EMPTY(room=$room)"
         is Keepalive -> "KEEPALIVE(room=$room, tag=$tag)"
-        is RelayOut -> "RELAY_OUT(dst=$dstTag, ${payload.size}B)"
-        is RelayIn -> "RELAY_IN(src=$srcTag, ${payload.size}B)"
+        is RelayOut -> "RELAY_OUT(dst=$dstTag, " + payload.size + "B)"
+        is RelayIn -> "RELAY_IN(src=" + srcTag + ", " + payload.size + "B)"
     }
 
     companion object {
@@ -85,6 +89,8 @@ sealed class RelayMsg {
         const val T_PEER_WANTS = 0x83
         const val T_ROOM_EMPTY = 0x84
         const val T_KEEPALIVE = 0x03
+
+        /** relay 媒体转发（P2P 规范 §7.5）。 */
         const val T_RELAY_OUT = 0x10
         const val T_RELAY_IN = 0x90
 
@@ -143,40 +149,58 @@ sealed class RelayMsg {
     }
 }
 
-/** 打洞/信令完成后的产物：一个已绑定的 UDP channel + 下行模式（规范 §9.3）。 */
+/** 打洞/信令完成后的产物：一个已绑定到对端地址的 UDP channel。 */
 class Established(
     val channel: DatagramChannel,
     val peer: InetSocketAddress,
-    val mode: UdpMode,
-    val directPeer: InetSocketAddress?,
-) {
-    /** 传给 UdpLink 的 peer 参数（relay 模式下被忽略）。 */
-    fun connPeer(): InetSocketAddress = directPeer ?: when (mode) {
-        UdpMode.Direct -> peer
-        is UdpMode.Relay -> peer
-    }
-}
+    /** true = 打洞失败，媒体改由 relay 转发（同一个 channel，relay 已记住这个源地址）。 */
+    val viaRelay: Boolean = false,
+)
 
 /**
  * relay 信令 + 打洞客户端（P2P 规范 §7）。
  *
- * 主控端走 [connect]：CONNECT 拿房间对端地址 → 双向 0xFF 探测 → 成功 direct，失败 relay。
+ * 主控端走 [connect]：CONNECT 拿房间对端地址 → 双向 0xFF 探测 → 成功返回直连；失败抛异常。
  * [register] 是被控端侧供本机自测/端到端测试使用。
  */
 object RelayClient {
     /**
-     * 建立 UDP 链路。
+     * 建立 P2P 直连链路：CONNECT 拿对端地址 → 双向 0xFF 打洞。
      *
-     * @param punchTimeoutMs 打洞超时；<= 0 表示跳过打洞直接走 relay（--p2p relay）
-     * @param allowRelay 打洞失败是否允许降级 relay；false 时失败抛 [RelayException]
+     * 打洞失败直接抛 [RelayException]；需要兜底请用 [connectOrRelay]。
+     *
+     * @param punchTimeoutMs 打洞预算（毫秒），必须 > 0
      */
     fun connect(
         relay: InetSocketAddress,
         room: Int,
         punchTimeoutMs: Int,
-        allowRelay: Boolean = true,
         tries: Int = RelayMsg.REGISTER_TRIES,
         perTryTimeoutMs: Int = RelayMsg.REGISTER_TIMEOUT_MS,
+    ): Established = connectSession(relay, room, punchTimeoutMs, tries, perTryTimeoutMs, allowRelay = false)
+
+    /**
+     * 同 [connect]，但打洞失败时**不抛异常**，改为返回 relay 转发模式。
+     *
+     * 对称 NAT（手机热点 / 运营商 CGNAT）或同 NAT 且路由器不做 hairpin 时，
+     * 打洞在物理上不可能成功；这时由 relay 转发媒体，任何 NAT 组合都能连上，
+     * 代价是媒体多绕一跳公网。
+     */
+    fun connectOrRelay(
+        relay: InetSocketAddress,
+        room: Int,
+        punchTimeoutMs: Int,
+        tries: Int = RelayMsg.REGISTER_TRIES,
+        perTryTimeoutMs: Int = RelayMsg.REGISTER_TIMEOUT_MS,
+    ): Established = connectSession(relay, room, punchTimeoutMs, tries, perTryTimeoutMs, allowRelay = true)
+
+    private fun connectSession(
+        relay: InetSocketAddress,
+        room: Int,
+        punchTimeoutMs: Int,
+        tries: Int,
+        perTryTimeoutMs: Int,
+        allowRelay: Boolean,
     ): Established {
         val sess = UdpSession.open()
         var tag = 0
@@ -212,21 +236,17 @@ object RelayClient {
                 ?: throw RelayException(RelayErrorKind.TIMEOUT, "CONNECT room=" + room + " 超时（relay " + relay + " 没响应）")
             Log.i("lrc", "relay CONNECT_OK room=" + room + " tag=" + tag + " host=" + hostAddr)
 
-            // 2) 打洞：双方同时向对端公网地址发 0xFF，收到任何包即直连成功
-            var direct = false
-            if (punchTimeoutMs > 0) {
-                direct = punchSession(sess, hostAddr, punchTimeoutMs)
-                if (!direct && !allowRelay) {
-                    throw RelayException(RelayErrorKind.TIMEOUT, "打洞失败（对端 " + hostAddr + "）且不允许降级 relay")
+            // 2) 打洞：双方同时向对端公网地址发 0xFF，收到对端包即直连成功
+            val punched = punchTimeoutMs > 0 && punchSession(sess, hostAddr, punchTimeoutMs)
+            if (!punched) {
+                if (!allowRelay) {
+                    throw RelayException(RelayErrorKind.TIMEOUT, "打洞失败（对端 " + hostAddr + "）")
                 }
+                // NAT 不给机会时不要失败：切 relay 转发，媒体走 relay 的 RELAY_OUT/RELAY_IN
+                Log.i("lrc", "打洞失败，降级 relay 转发 relay=" + relay + " peer=" + hostAddr)
+                return Established(sess.detachChannel(), hostAddr, viaRelay = true)
             }
-            val mode: UdpMode = if (direct) {
-                UdpMode.Direct
-            } else {
-                UdpMode.Relay(relay, tag, UdpWire.RELAY_DST_TAG_ROOM)
-            }
-            val peer = if (direct) hostAddr else relay
-            return Established(sess.detachChannel(), peer, mode, if (direct) hostAddr else null)
+            return Established(sess.detachChannel(), hostAddr)
         } catch (e: Throwable) {
             sess.closeQuietly()
             throw e

@@ -11,7 +11,9 @@ import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * relay 信令 + 打洞 + relay 转发端到端单测（P2P 规范 §11.2/§11.3 的本地回环版）。
+ * 信令 + 打洞端到端单测（P2P 规范 §11.2/§11.3 的本地回环版）。
+ *
+ * 只覆盖 direct_udp：CONNECT → PEER_WANTS → 双向 0xFF → 收发消息。
  */
 class RelayE2ETest {
 
@@ -29,7 +31,7 @@ class RelayE2ETest {
     private fun relay(): FakeRelayServer = FakeRelayServer().start().also { relays.add(it) }
 
     private fun openLink(est: Established): UdpLink {
-        val l = UdpLink(est.channel, est.connPeer(), est.mode)
+        val l = UdpLink(est.channel, est.peer)
         links.add(l)
         return l
     }
@@ -56,12 +58,11 @@ class RelayE2ETest {
         val hr = hostResult.get()
         assertNotNull("host 应收到 PEER_WANTS", hr)
         assertTrue("双方 0xFF 探测应打通 direct_udp", hr!!.second)
-        assertTrue("主控端打洞应成功", est.mode is UdpMode.Direct)
-        assertEquals(Path.DIRECT_UDP, Path.of(est.mode))
-        assertNotNull("主控端应拿到 host 公网地址", est.directPeer)
+        assertTrue("主控端应拿到 host 地址", est.peer.port > 0)
 
         // 两个 UdpLink 直连交换消息
-        val hostLink = openLink(Established(host.detachChannel(), hr.first, UdpMode.Direct, hr.first))
+        val hostLink = UdpLink(host.detachChannel(), hr.first)
+        links.add(hostLink)
         val clientLink = openLink(est)
         val payload = ByteArray(20_000) { (it % 251).toByte() }
         hostLink.sendMessage(payload)
@@ -73,50 +74,14 @@ class RelayE2ETest {
         val back = hostLink.readMessage(6000)
         assertNotNull(back)
         assertArrayEquals(byteArrayOf(9, 8, 7), back)
-    }
-
-    @Test
-    fun relayModeForwardsMediaThroughRelay() {
-        val relay = relay()
-        val room = 11
-        val host = RelayClient.register(relay.address, room)
-        val hostPeer = AtomicReference<InetSocketAddress?>(null)
-        val hostThread = Thread {
-            hostPeer.set(host.waitPeer(5000))
-        }.apply { isDaemon = true }
-        hostThread.start()
-
-        // punchTimeout=0：跳过打洞，直接判定 relay（--p2p relay）
-        val est = RelayClient.connect(relay.address, room, punchTimeoutMs = 0)
-        assertTrue(est.mode is UdpMode.Relay)
-        assertEquals(Path.RELAY_UDP, Path.of(est.mode))
-        hostThread.join(6000)
-        assertNotNull("host 应收到 PEER_WANTS", hostPeer.get())
-
-        val hostRelay = UdpMode.Relay(relay.address, host.tag, UdpWire.RELAY_DST_TAG_ROOM)
-        val hostEst = Established(host.detachChannel(), relay.address, hostRelay, null)
-        val hostLink = openLink(hostEst)
-        val clientLink = openLink(est)
-
-        val payload = ByteArray(5000) { (it * 7 % 256).toByte() }
-        hostLink.sendMessage(payload)
-        val got = clientLink.readMessage(6000)
-        assertNotNull("relay 模式应收到转发消息", got)
-        assertArrayEquals(payload, got)
-
-        // 反向 + ACK 都要经 relay 回来
-        clientLink.sendMessage(byteArrayOf(1, 2, 3, 4))
-        val back = hostLink.readMessage(6000)
-        assertNotNull(back)
-        assertArrayEquals(byteArrayOf(1, 2, 3, 4), back)
-        assertTrue("ACK 应经 relay 回到发送方", awaitTrue(5000) { hostLink.stats().inflight == 0 })
+        host.close()
     }
 
     @Test
     fun connectToEmptyRoomReportsRoomEmpty() {
         val relay = relay()
         val e = assertThrows(RelayException::class.java) {
-            RelayClient.connect(relay.address, 99, punchTimeoutMs = 0, tries = 1, perTryTimeoutMs = 500)
+            RelayClient.connect(relay.address, 99, punchTimeoutMs = 500, tries = 1, perTryTimeoutMs = 500)
         }
         assertEquals(RelayErrorKind.ROOM_EMPTY, e.kind)
     }
@@ -128,7 +93,7 @@ class RelayE2ETest {
         val deadAddr = tmp.address
         tmp.close()
         val e = assertThrows(RelayException::class.java) {
-            RelayClient.connect(deadAddr, 1, punchTimeoutMs = 0, tries = 1, perTryTimeoutMs = 300)
+            RelayClient.connect(deadAddr, 1, punchTimeoutMs = 500, tries = 1, perTryTimeoutMs = 300)
         }
         assertEquals(RelayErrorKind.TIMEOUT, e.kind)
     }

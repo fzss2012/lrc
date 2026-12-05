@@ -44,3 +44,6 @@ dist/
 
 # adb 录屏/日志
 *.png.tmp
+
+# 联调截图体积大：保留在本地，不随仓库迁移
+docs/screenshots/

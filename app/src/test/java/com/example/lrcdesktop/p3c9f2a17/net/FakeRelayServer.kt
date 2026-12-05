@@ -8,7 +8,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * 测试用最小 relay：实现 REGISTER / CONNECT / KEEPALIVE / RELAY_OUT→RELAY_IN 的房间路由语义
+ * 测试用最小 relay：实现 REGISTER / CONNECT / KEEPALIVE 的房间登记与地址交换。
  * （P2P 规范 §7.1 / §7.6）。只跑在 loopback 上。
  */
 class FakeRelayServer : AutoCloseable {
@@ -16,6 +16,8 @@ class FakeRelayServer : AutoCloseable {
     private val running = AtomicBoolean(true)
     private val nextTag = AtomicInteger(0x1000)
     private val rooms = HashMap<Int, Room>()
+    /** 统计真正转发过的媒体包，供测试断言"确实走了 relay"。 */
+    val relayed = AtomicInteger(0)
     private val buf = ByteArray(65535)
 
     val address: InetSocketAddress get() = InetSocketAddress(InetAddress.getLoopbackAddress(), socket.localPort)
@@ -87,16 +89,16 @@ class FakeRelayServer : AutoCloseable {
                 }
             }
             is RelayMsg.RelayOut -> {
-                // 按房间路由：发给"房间里另一个"（dstTag=0 表示同房间另一端）
-                var target: InetSocketAddress? = null
-                for (room in rooms.values) {
-                    val isHost = room.host?.addr == from
-                    val isClient = room.client?.addr == from
-                    if (isHost) target = room.client?.addr
-                    if (isClient) target = room.host?.addr
+                // 对齐真实 relay：dst_tag=0 时按"发送方所在房间的另一端"路由
+                val room = rooms.values.firstOrNull { it.host?.addr == from || it.client?.addr == from }
+                    ?: return
+                val senderIsHost = room.host?.addr == from
+                val other = if (senderIsHost) room.client else room.host
+                val srcTag = if (senderIsHost) room.host!!.tag else room.client!!.tag
+                if (other != null) {
+                    relayed.incrementAndGet()
+                    send(RelayMsg.RelayIn(srcTag, msg.payload), other.addr)
                 }
-                val dst = target ?: return
-                send(RelayMsg.RelayIn(0, msg.payload), dst)
             }
             else -> Unit
         }
