@@ -164,3 +164,45 @@ powershell -NoProfile -File scripts\verify-e2e-v2.ps1 -HostDisplay 1 -ObserveSec
 # 办公场景带宽（会用测试画面覆盖被采集那块屏）
 powershell -NoProfile -File scripts\measure-phase.ps1 -Mode typing -HostDisplay 1
 ```
+
+## 6. Phase 0 真机联调（2026-12-05，Harmony 主控 → Windows 被控）
+
+> 口径：release 构建的 lrc-host（--managed，经个人账号目录 + relay 信令）→ HarmonyOS 真机
+> HUAWEI Mate 70 Pro+（PLA-AL10，OpenHarmony 7.0.0.111 / API 26，Wi-Fi）。单次会话采样，
+> 不是 30 分钟长跑（长跑见 Phase 1 验收项）。
+
+| 指标 | 桌面模式 1920x1080 | 窗口模式 626x653 |
+|---|---|---|
+| 显示帧率 | 23-33 fps（多数秒 >=30） | 22-30 fps |
+| 解码耗时 | 2.2-7.0 ms/帧 | 2.4-5.6 ms/帧 |
+| 上屏 flush | 2.3-3.8 ms | 2.5-3.2 ms |
+| 绘制 | 0.2-0.7 ms | 0.2-0.6 ms |
+| 接收码率 | 1.1-2.6 Mbps（办公窗口变化） | 1.1-2.6 Mbps |
+| RTT | 12-17 ms | 12-17 ms |
+| 丢包 | 0-1‰（重传 0-1） | 0-1‰ |
+| 链路 | **direct_udp**（打洞成功，媒体不过 relay） | 同左 |
+| 目录心跳 | HTTP 200，约 30-60 ms / 10 s | — |
+
+窗口模式契约（C1-C5 真机验证）：
+
+| 项 | 实测 |
+|---|---|
+| C1 窗口列表 | 展示 6 个窗口，中文标题/尺寸正常，跨屏窗口标「跨显示器（不可选）」 |
+| C2 CaptureRect->FULL | 选择 626x653 窗口后状态栏变「626x653 · 窗口：远程控制服务」，画面只显示该窗口 |
+| C3 视口坐标 | 窗口内容以视口左上角为原点，无错位 |
+| C4 输入 origin | 窗口在 (208,208) 时点手机屏中心 -> Windows 光标 (528,565)；窗口移到 (288,268) 后同一点 -> (602,625)，Δ=(74,60) 约等于窗口位移 (80,60) |
+| C5 关闭/最小化 | 最小化后帧率降到约 4 fps（暂停推流），恢复后回到 29 fps；返回桌面后状态栏恢复「1920x1080 · 桌面」 |
+| C6 节流 | 单测覆盖（移动合并 + 100ms 节流）；真机移动窗口只触发少量 CaptureRect（无刷屏） |
+
+同时验证：能力协商（HostCaps features=0x17f，window=true/viewOnly=false）、账号目录
+登录/心跳/allocate、relay 信令 + UDP 打洞。已知问题：控制端调用 /v1/active 返回 403
+「无权操作此会话」，不影响画面/输入，Phase 1 主线 C 修。
+
+### 6.1 真机发现并修复的 Harmony 目录心跳 bug
+
+Harmony 端 DirectoryClient.escape 曾用 util.TextEncoder.create('utf-8').encodeInto(value)：
+真机（API 26）对空字符串返回 undefined，而心跳的 tcp/tunnel/active_* 恰好是空串，
+于是每次心跳都抛 Cannot read property length of undefined，设备一直 offline、控制端
+设备列表永远为空（与基线「Harmony 账号未真实验证」一致）。改为项目自带纯 UTF-8 实现
+（net/Utf8.ets）后心跳恢复，设备状态 offline -> disabled（被控开关关），列表立刻出现其他设备。
+SessionAuth 的 UTF-8 也统一到同一实现，避免同类空串边界。

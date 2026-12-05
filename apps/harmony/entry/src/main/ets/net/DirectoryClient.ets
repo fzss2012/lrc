@@ -7,8 +7,8 @@
  */
 import { http } from '@kit.NetworkKit';
 import { BusinessError } from '@kit.BasicServicesKit';
-import { util } from '@kit.ArkTS';
 import { LrcLog } from './LrcLog';
+import { Utf8 } from './Utf8';
 
 export class DirectoryErrorKind {
   static readonly UNAUTHORIZED: string = 'unauthorized';
@@ -252,7 +252,10 @@ export class DirectoryClient {
 
   /** 逐字节对齐 Rust 的 escape()：仅保留 ASCII 字母数字和 -_.~ ，其余 %XX 大写。 */
   static escape(value: string): string {
-    const bytes = util.TextEncoder.create('utf-8').encodeInto(value);
+    // 注意：不能用 util.TextEncoder.encodeInto —— 真机（API 26）上对空字符串会返回
+    // undefined，heartbeat 的 tcp/tunnel/active_* 字段恰好是空串，整条心跳就崩了
+    // （表现为设备一直 offline、控制端列表永远为空）。用项目自带纯 UTF-8 实现更稳。
+    const bytes = Utf8.encode(value);
     const hex = '0123456789ABCDEF';
     let out = '';
     for (let i = 0; i < bytes.length; i++) {
@@ -290,7 +293,11 @@ export class DirectoryClient {
     for (let k = 0; k < bytes.length; k++) {
       raw[k] = bytes[k];
     }
-    return util.TextDecoder.create('utf-8').decodeToString(raw);
+    try {
+      return Utf8.decode(raw);
+    } catch (e) {
+      throw new DirectoryException(DirectoryErrorKind.UNAVAILABLE, '非法 UTF-8：' + (e as Error).message);
+    }
   }
 
   private static hexDigit(c: number): number {

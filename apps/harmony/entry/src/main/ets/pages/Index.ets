@@ -303,6 +303,7 @@ struct Index {
       this.localName = await this.prefs.name();
       this.account = await this.prefs.savedAccount();
       const saved = await this.prefs.load();
+      LrcLog.i('boot: saved=' + (saved === null ? 'null' : 'yes'));
       if (saved !== null) {
         this.saved = saved;
         this.token = saved.token;
@@ -412,6 +413,7 @@ struct Index {
       this.errorText = '';
     } catch (e) {
       const err = e as DirectoryException;
+      LrcLog.e('heartbeat: 失败 kind=' + err.kind + ' msg=' + err.message);
       if (err.kind === 'unauthorized') {
         this.token = '';
         this.saved = null;

@@ -30,13 +30,18 @@
 **验证与工程**
 - 本机真实 lrc-host 联调：window-probe 新客户端 17 项 + 老客户端兼容 5 项全通过（scripts/verify-window-host.ps1）。
 - 桌面主控端 ↔ 真实 host：能力协商生效（client features 0x17a、host 按协商启动 HEVC 编码器/关音频），块模式收流正常。
+- **Harmony 真机联调（Mate 70 Pro+ / OpenHarmony 7.0.0.111）通过**：账号目录登录/心跳/allocate、relay 信令 + UDP 打洞 direct_udp、能力协商（window=true）、
+  窗口模式 C1–C5（窗口列表/选择 626x653 窗口/输入 origin/最小化暂停/返回桌面），桌面 1920x1080 下 23–33 fps、解码 2.2–7.0ms、RTT 12–17ms。
+- **修复 Harmony 目录心跳 bug**：util.TextEncoder 对空字符串返回 undefined 导致心跳崩溃、设备长期 offline（控制端列表永远为空）；
+  改用项目纯 UTF-8 实现后恢复，并统一 SessionAuth 的 UTF-8 路径。
+- Harmony 本地单测：40/40 通过（含新增 conformance caps/window/HMAC 向量测试）；本机 DevEco/hvigor 可直接跑。
 - 单元测试：cargo test --workspace 全绿（含 host 92 / client 53 / proto 25）；PICO testDebugUnitTest 97 项全通过。
 - CI：.github/workflows/ci.yml（Rust Windows 全量 + Ubuntu 共享核心、PICO JDK17、向量同步、self-hosted 窗口实机）；
   Harmony 走 harmony-nightly.yml（self-hosted，变量 HARMONY_RUNNER=true）。
 
 ### 未完成 / 下一阶段
 
-- PICO/Harmony 与真实 lrc-host 的窗口真机联调（C1–C7 客户端侧已实现，缺真机验收数据）。
-- Harmony 本地单测未在本机执行（缺 DevEco/hvigor 工具链），CI 走 self-hosted。
+- PICO 与真实 lrc-host 的窗口真机联调：PICO 设备尚未通过 adb 接入本机（Harmony 已通过，见上）。
+- Harmony 真机只做了单次窗口/桌面会话采样（1080p 下 23–33 fps），未做 30 分钟长跑与弱网/重连；CI 的 Harmony 单测仍走 self-hosted（本机 DevEco 已可手动执行）。
 - Linux 被控端（lrc-host-linux）暂未接 caps/窗口模式：Phase 0 只要求 Windows 被控端；Phase 1 主线 C 补齐。
 - 媒体加密、发布签名仍在 Phase 3（见路线图 §9 决策门 G2）。

@@ -6,8 +6,8 @@
  * 用目录下发的、仅用于本次会话的密钥做 HMAC-SHA256。
  */
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
-import { util } from '@kit.ArkTS';
 import { ProtocolException } from './Wire';
+import { Utf8 } from './Utf8';
 
 export class SessionAuth {
   static readonly ROLE_HOST: string = 'LRC/session/v1/host';
@@ -119,12 +119,14 @@ export class SessionAuth {
     return out;
   }
 
+  // 统一走项目自带纯 UTF-8 实现：真机上 util.TextEncoder.encodeInto 对空字符串返回
+  // undefined（心跳空字段曾因此崩溃），纯实现没有这个坑，也便于本地单测。
   static utf8(text: string): Uint8Array {
-    return util.TextEncoder.create('utf-8').encodeInto(text);
+    return Utf8.encode(text);
   }
 
   static text(bytes: Uint8Array): string {
-    return util.TextDecoder.create('utf-8').decodeToString(bytes);
+    return Utf8.decode(bytes);
   }
 
   private static hex(c: number): number {

@@ -100,7 +100,7 @@
 |---|---|---|
 | 1. Rust host/client 接 caps | ✅ Windows | lrc-proto caps 语义（legacy/交集/VIEW_ONLY）、lrc-host 300ms 收 ClientCaps + HostCaps 回包 + 媒体/窗口门控、lrc-client 发 caps/收 HostCaps/VIEW_ONLY 丢弃输入 |
 | 2. Rust host 窗口 C1–C7（W-A） | ✅ Windows | crates/lrc-host/src/window.rs（枚举/稳定 id/节流/视口状态机）+ session 集成；GDI 补 FULL 保证 C2；窗口模式仅块模式 |
-| 3. PICO/Harmony 真实 host 窗口联调 | ⏳ 待真机 | 客户端侧窗口 UI + caps 已接；缺真机验收数据（本机无 PICO/Harmony 设备） |
+| 3. PICO/Harmony 真实 host 窗口联调 | 🟡 Harmony ✅ / PICO ⏳ | Harmony Mate 70 Pro+ 真机通过 C1–C5 + 输入 origin + direct_udp（见 docs/MEASUREMENTS.md §6）；PICO 设备未接 adb |
 | 4. CI Rust Win/Ubuntu + PICO + Harmony | ✅ 配置完成 | .github/workflows/ci.yml + harmony-nightly.yml；Harmony 走 self-hosted（本机无工具链） |
 | 5. conformance（caps + 窗口 + HMAC） | ✅ | spec/vectors 33 条 + crates/lrc-conformance + PICO 单测读文件 + Harmony 生成常量；三端同源 |
 | 6. 0.2.0-rc 发布（三端） | 🟡 部分 | scripts/release.ps1 + RELEASES.md；desktop 产物本机可出，PICO/Harmony 依赖本机工具链（缺失则 SKIP） |
@@ -108,8 +108,8 @@
 验收对照：
 
 - 老客户端连新 host：只块模式、不崩 → ✅（window-probe --legacy 5 项 + Rust 单测）。
-- 新 PICO/Harmony 连新 host：窗口列表→选择→全帧→输入 origin → 🟡 协议侧全链路已用 Rust 探针验证 17 项；
-  真机联调待做（C1–C7 客户端实现已在 PICO/Harmony 仓库侧）。
+- 新 PICO/Harmony 连新 host：窗口列表→选择→全帧→输入 origin → ✅ Harmony 真机（Mate 70 Pro+）已验证；
+  PICO 真机待把设备接入 adb 后按同一脚本复验。
 - 三端 conformance 全绿 → ✅ Rust + PICO 本机执行；Harmony 依赖 self-hosted CI。
 - 主分支无未提交 WIP → 发布前保持干净（0.2.0-rc.1 提交）。
 
