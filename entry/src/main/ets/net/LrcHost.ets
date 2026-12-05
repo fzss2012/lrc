@@ -22,6 +22,7 @@ import { SessionAuth } from './SessionAuth';
 import { ScreenCapture } from './ScreenCapture';
 import { InputSink } from './InputInjector';
 import { LrcLog } from './LrcLog';
+import { EncodedFrame, HostEncoder } from './HostEncoder';
 
 export class HostConfig {
   signal: string = '';
@@ -31,6 +32,10 @@ export class HostConfig {
   quality: number = 55;
   /** 采集长边上限（像素）；0 = 不缩放。真机 1316×2832 全量 JPEG 2–3MB，必须缩。 */
   maxLongSide: number = 1280;
+  /** true = 块级差分 + zstd 无损（静止 0 字节）；false = 整帧单块 MJPEG（旧路径）。 */
+  useBlockDiff: boolean = true;
+  /** zstd 压缩级别 1..19。 */
+  zstdLevel: number = 3;
   /** 受管会话（账号模式）下由目录下发；非空即校验 controller 证词。 */
   secret: string | null = null;
 }
@@ -98,6 +103,7 @@ export class LrcHost {
   private listener: HostListener;
   private sink: InputSink;
   private capture: ScreenCapture = new ScreenCapture();
+  private encoder: HostEncoder = new HostEncoder();
   private queue: HostMsgQueue = new HostMsgQueue();
 
   private running: boolean = false;
@@ -111,6 +117,7 @@ export class LrcHost {
   private frameTimer: number = -1;
   private frameCount: number = 0;
   private frameBytes: number = 0;
+  private idleFrames: number = 0;
   private statsAt: number = 0;
   private lastReportedFps: number = 0;
   private needFull: boolean = true;
@@ -377,6 +384,7 @@ export class LrcHost {
       }
 
       this.serving = true;
+      this.encoder.reset();
       this.listener.onPeerConnected(peerLabel);
       this.listener.onStatus('已被主控：' + screen[0] + '×' + screen[1]);
       this.queue.clear();
@@ -386,6 +394,7 @@ export class LrcHost {
       this.stopFrames();
       this.frameW = 0;
       this.frameH = 0;
+      this.encoder.reset();
       this.serving = false;
       this.listener.onPeerGone('会话结束');
     }
@@ -423,6 +432,7 @@ export class LrcHost {
         link.sendMessage(Proto.pong(r.u64()));
       } else if (type === MsgType.REQUEST_FULL) {
         this.needFull = true;
+        this.encoder.requestFull();
       } else if (type === MsgType.FRAME_RATE) {
         const r = new ByteReader(payload);
         r.u8();
@@ -473,13 +483,17 @@ export class LrcHost {
     }
   }
 
-  /** 抓一帧 → JPEG 编码 → 整帧单块 VIDEO_FRAME。 */
+  /** 抓一帧 → 块级差分编码（或旧路径整帧 MJPEG）→ VIDEO_FRAME。 */
   private async sendOneFrame(link: UdpLink, width: number, height: number): Promise<void> {
     if (this.sending || !this.serving) {
       return;
     }
     this.sending = true;
     try {
+      if (this.config.useBlockDiff) {
+        await this.sendDiffFrame(link, width, height);
+        return;
+      }
       const frame = await this.capture.capture(this.config.quality, this.config.maxLongSide);
       if (frame === null) {
         this.listener.onError(this.capture.errorText());
@@ -518,6 +532,36 @@ export class LrcHost {
     }
   }
 
+  /** 块级差分：只把变化的 64×64 块用 zstd 无损发出去；整帧无变化时一字节都不发。 */
+  private async sendDiffFrame(link: UdpLink, width: number, height: number): Promise<void> {
+    const raw = await this.capture.captureRaw(this.config.maxLongSide);
+    if (raw === null) {
+      this.listener.onError(this.capture.errorText());
+      return;
+    }
+    if (raw.width !== width || raw.height !== height) {
+      LrcLog.w('host: 帧尺寸变化 ' + width + 'x' + height + ' → ' + raw.width + 'x' + raw.height);
+    }
+    const encoded = this.encoder.encode(raw, this.config.zstdLevel);
+    if (encoded === null) {
+      // 静止：零变化零发送（协议设计目标）
+      this.idleFrames += 1;
+      return;
+    }
+    this.seq = (this.seq + 1) | 0;
+    const flags = encoded.full ? 1 : 0;
+    const msg = Proto.videoFrame(this.seq, flags, 0, encoded.blockSize,
+      encoded.blocksX, encoded.blocksY, encoded.entries);
+    link.sendMessage(msg);
+    if (this.frameCount === 0) {
+      LrcLog.i('host: 首帧(差分) ' + raw.width + 'x' + raw.height + ' blocks=' + encoded.blocksX + 'x' +
+        encoded.blocksY + ' 脏块=' + encoded.changedBlocks + '/' + (encoded.blocksX * encoded.blocksY) +
+        ' 载荷=' + encoded.rawBytes + 'B 帧消息=' + msg.length + 'B');
+    }
+    this.frameCount += 1;
+    this.frameBytes += msg.length;
+  }
+
   private reportStats(): void {
     const now = Date.now();
     if (now - this.statsAt < 1000) {
@@ -529,6 +573,7 @@ export class LrcHost {
     this.lastReportedFps = fps;
     this.frameCount = 0;
     this.frameBytes = 0;
+    this.idleFrames = 0;
     this.statsAt = now;
     const size = this.displaySize();
     this.listener.onFrameStats(fps, kbps, size[0], size[1]);

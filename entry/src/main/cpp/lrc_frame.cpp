@@ -314,6 +314,61 @@ napi_value BlitRgba(napi_env env, napi_callback_info info) {
     return out;
 }
 
+/**
+ * 压缩一段原始像素（被控端块级差分用）：返回压缩后的字节，失败返回空数组。
+ * 参数：src(ArrayBuffer) / level(number, 1..19)
+ */
+napi_value CompressBlock(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {nullptr};
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok || argc < 2) {
+        napi_value empty;
+        napi_create_arraybuffer(env, 0, nullptr, &empty);
+        return empty;
+    }
+    uint8_t* src = nullptr;
+    size_t srcLen = 0;
+    int32_t level = 3;
+    if (!GetBytes(env, args[0], &src, &srcLen) || !GetInt(env, args[1], &level)) {
+        napi_value empty;
+        napi_create_arraybuffer(env, 0, nullptr, &empty);
+        return empty;
+    }
+    if (srcLen == 0 || srcLen > 64u * 1024u * 1024u) {
+        napi_value empty;
+        napi_create_arraybuffer(env, 0, nullptr, &empty);
+        return empty;
+    }
+    if (level < 1) {
+        level = 1;
+    }
+    if (level > 19) {
+        level = 19;
+    }
+    size_t bound = ZSTD_compressBound(srcLen);
+    void* out = nullptr;
+    napi_value arrayBuffer = nullptr;
+    if (napi_create_arraybuffer(env, bound, &out, &arrayBuffer) != napi_ok || out == nullptr) {
+        napi_value empty;
+        napi_create_arraybuffer(env, 0, nullptr, &empty);
+        return empty;
+    }
+    size_t written = ZSTD_compress(out, bound, src, srcLen, level);
+    if (ZSTD_isError(written)) {
+        napi_value empty;
+        napi_create_arraybuffer(env, 0, nullptr, &empty);
+        return empty;
+    }
+    // 用 typed array 视图把"实际长度"交给 ArkTS，避免再拷一次
+    napi_value view = nullptr;
+    if (napi_create_typedarray(env, napi_uint8_array, written, arrayBuffer, 0, &view) != napi_ok) {
+        napi_value empty;
+        napi_create_arraybuffer(env, 0, nullptr, &empty);
+        return empty;
+    }
+    return view;
+}
+
 napi_value ZstdVersion(napi_env env, napi_callback_info info) {
     napi_value out;
     napi_create_string_utf8(env, ZSTD_versionString(), NAPI_AUTO_LENGTH, &out);
@@ -329,6 +384,7 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"blitRaw", nullptr, BlitRaw, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"blitRgba", nullptr, BlitRgba, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"zstdVersion", nullptr, ZstdVersion, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"compressBlock", nullptr, CompressBlock, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
     return exports;

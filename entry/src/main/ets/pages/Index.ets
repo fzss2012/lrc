@@ -153,6 +153,8 @@ struct Index {
   @State hostPassword: string = '1234';
   @State hostFps: string = '10';
   @State hostQuality: string = '55';
+  /** true = 块级差分 + zstd 无损（静止 0 字节）；false = 整帧 MJPEG。 */
+  @State hostBlockDiff: boolean = true;
 
   private host: LrcHost | null = null;
   private hostSink: NullInputSink = new NullInputSink();
@@ -179,6 +181,10 @@ struct Index {
   private canvasH: number = 0;
   private frameCounter: number = 0;
   private fpsStartedAt: number = 0;
+  private avgPaintMs: number = 0;
+  private perfLoggedAt: number = 0;
+  private lastRxBytes: number = 0;
+  private lastRxBytesAt: number = 0;
   private drawnOnce: boolean = false;
 
   aboutToAppear(): void {
@@ -513,6 +519,7 @@ struct Index {
     config.password = this.hostPassword;
     config.fps = Number.isNaN(fps) ? 10 : fps;
     config.quality = Number.isNaN(quality) ? 55 : quality;
+    config.useBlockDiff = this.hostBlockDiff;
     const host = new LrcHost(config, this.hostListener, this.hostSink);
     this.host = host;
     this.hostRunning = true;
@@ -604,6 +611,28 @@ struct Index {
   onFrameReady(): void {
     this.paint();
     this.frameCounter += 1;
+    const now0 = Date.now();
+    if (this.perfLoggedAt === 0) {
+      this.perfLoggedAt = now0;
+    } else if (now0 - this.perfLoggedAt >= 2000) {
+      const session = this.session;
+      let rxKbps = 0;
+      let linkText = 'link=none';
+      if (session !== null) {
+        const bytes = session.receivedByteCount();
+        if (this.lastRxBytesAt > 0) {
+          rxKbps = Math.round(((bytes - this.lastRxBytes) * 8) / (now0 - this.lastRxBytesAt));
+        }
+        this.lastRxBytes = bytes;
+        this.lastRxBytesAt = now0;
+        linkText = session.linkStatsText();
+      }
+      LrcLog.i('perf: decode=' + this.screen.avgDecodeMs.toFixed(1) + 'ms flush=' +
+        this.screen.avgFlushMs.toFixed(1) + 'ms paint=' + this.avgPaintMs.toFixed(1) +
+        'ms jpegBlocks=' + this.screen.jpegBlocks() + ' rx=' + rxKbps + 'kbps ' + linkText +
+        ' fps=' + this.fpsText);
+      this.perfLoggedAt = now0;
+    }
     const now = Date.now();
     if (this.fpsStartedAt === 0) {
       this.fpsStartedAt = now;
@@ -621,6 +650,13 @@ struct Index {
 
   /** 把 PixelMap 按 letterbox 画进 Canvas。 */
   private paint(): void {
+    const t0 = Date.now();
+    this.paintInner();
+    const dt = Date.now() - t0;
+    this.avgPaintMs = this.avgPaintMs === 0 ? dt : this.avgPaintMs * 0.8 + dt * 0.2;
+  }
+
+  private paintInner(): void {
     const pm = this.screen.getPixelMap();
     if (pm === null || this.canvasW <= 0 || this.canvasH <= 0) {
       return;
@@ -805,7 +841,17 @@ struct Index {
       if (this.hostError.length > 0) {
         Text(this.hostError).fontSize(12).fontColor('#F85149').width('100%')
       }
-      Text('画面：整帧 MJPEG（先跑通链路与解码闭环）。\n输入：可接收并回显；真正注入其他应用需要系统权限或无障碍扩展，见文档。')
+      Row({ space: 8 }) {
+        Toggle({ type: ToggleType.Checkbox, isOn: this.hostBlockDiff })
+          .enabled(!this.hostRunning)
+          .onChange((on: boolean) => {
+            this.hostBlockDiff = on;
+          })
+        Text('块级差分 + zstd 无损（静止 0 字节，只传变化块）').fontSize(12).fontColor('#8B949E')
+      }
+      .width('100%')
+      Text('输入：可接收并回显；真正注入其他应用需要系统权限或无障碍扩展，见文档。')
+        .fontSize(11).fontColor('#484F58').width('100%')
         .fontSize(11).fontColor('#484F58').width('100%')
       Blank()
     }

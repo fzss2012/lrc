@@ -8,4 +8,4 @@
 /.clangd
 /.clang-tidy
 /build
-/artifacts/*.tmp
+/artifacts/*.tmp/entry/.test

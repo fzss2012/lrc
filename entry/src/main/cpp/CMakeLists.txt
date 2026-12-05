@@ -1,4 +1,4 @@
-# HarmonyOS 原生层：块解码（zstd / 调色板 / 左预测）+ 帧缓冲
+# HarmonyOS 原生层：块解码/编码（zstd / 调色板 / 左预测）
 cmake_minimum_required(VERSION 3.5.0)
 project(lrc)
 
@@ -12,9 +12,10 @@ include_directories(${NATIVERENDER_ROOT_PATH}
                     ${NATIVERENDER_ROOT_PATH}/include)
 
 set(ZSTD_LIB ${NATIVERENDER_ROOT_PATH}/third_party/zstd-1.5.6/lib)
-file(GLOB ZSTD_SOURCES
+file(GLOB ZSTD_SOURCES CONFIGURE_DEPENDS
      ${ZSTD_LIB}/common/*.c
-     ${ZSTD_LIB}/decompress/*.c)
+     ${ZSTD_LIB}/decompress/*.c
+     ${ZSTD_LIB}/compress/*.c)
 
 add_library(entry SHARED
     napi_init.cpp

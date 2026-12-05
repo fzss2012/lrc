@@ -79,6 +79,11 @@ class MsgQueue {
     return this.q.length === 0;
   }
 
+  /** 队列里还有多少条未处理消息（判断是否积压）。 */
+  size(): number {
+    return this.q.length;
+  }
+
   clear(): void {
     this.q = [];
     if (this.wakeId >= 0) {
@@ -116,6 +121,9 @@ export class LrcSession {
   private pendingWindowSince: number = 0;
   private lastFlushAt: number = 0;
   private framesApplied: number = 0;
+  private framesDropped: number = 0;
+  /** 积压超过这个条数就丢弃旧帧（解码不过来时优先降时延，而不是降帧率）。 */
+  private static readonly BACKLOG_DROP_AT: number = 6;
 
   constructor(endpoint: Endpoint, password: string, screen: ScreenBuffer, listener: SessionListener,
               secret: string | null = null, clientIdHex: string | null = null,
@@ -184,6 +192,26 @@ export class LrcSession {
 
   frameCount(): number {
     return this.framesApplied;
+  }
+
+  droppedFrameCount(): number {
+    return this.framesDropped;
+  }
+
+  /** 已收到的字节数（诊断带宽用）。 */
+  receivedByteCount(): number {
+    return this.receivedBytes;
+  }
+
+  /** 链路质量快照（诊断用一行文本）。 */
+  linkStatsText(): string {
+    const link = this.link;
+    if (link === null) {
+      return 'link=none';
+    }
+    const s = link.stats();
+    return 'rtt=' + s.rttMs.toFixed(0) + 'ms loss=' + s.lossPermille + '‰ retr=' + s.retransmits +
+      ' inflight=' + s.inflight + ' pending=' + s.pending + ' amp=' + s.amplification.toFixed(2);
   }
 
   isRunning(): boolean {
@@ -336,6 +364,13 @@ export class LrcSession {
       }
       if (msg.kind === IncomingKind.FRAME && msg.frame !== null) {
         if (this.screen.width === 0) {
+          continue;
+        }
+        // 积压丢帧：链路带宽 > 本机解码能力时，追最新帧比逐帧补画更不容易累积延迟
+        if (this.queue.size() > LrcSession.BACKLOG_DROP_AT) {
+          this.framesDropped += 1;
+          lastSeq = msg.frame.seq;
+          this.send(Proto.videoAck(lastSeq, this.receivedBytes));
           continue;
         }
         await this.screen.applyFrame(msg.frame);

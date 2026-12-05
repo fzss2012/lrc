@@ -28,6 +28,10 @@ export class ScreenBuffer {
   private pixelMap: image.PixelMap | null = null;
   private decodeErrors: number = 0;
   private lastError: string = '';
+  /** 性能埋点（EMA，毫秒）：解码一帧 / 写一次 PixelMap。 */
+  avgDecodeMs: number = 0;
+  avgFlushMs: number = 0;
+  private jpegBlocksLast: number = 0;
 
   get width(): number {
     return this._width;
@@ -95,6 +99,16 @@ export class ScreenBuffer {
 
   /** 解码一帧增量，返回是否整帧重建。 */
   async applyFrame(frame: VideoFrame): Promise<boolean> {
+    const t0 = Date.now();
+    try {
+      return await this.applyFrameInner(frame);
+    } finally {
+      const dt = Date.now() - t0;
+      this.avgDecodeMs = this.avgDecodeMs === 0 ? dt : this.avgDecodeMs * 0.8 + dt * 0.2;
+    }
+  }
+
+  private async applyFrameInner(frame: VideoFrame): Promise<boolean> {
     const bs = frame.blockSize;
     const bx = frame.blocksX;
     if (bs <= 0 || bx <= 0 || frame.blocksY <= 0 || this._width <= 0 || this._height <= 0) {
@@ -125,6 +139,7 @@ export class ScreenBuffer {
       }
       await this.decodeBlock(e, x, y, w, h);
     }
+    this.jpegBlocksLast = jpegs.length;
     if (jpegs.length > 0) {
       await this.decodeJpegBatch(jpegs);
     }
@@ -222,10 +237,19 @@ export class ScreenBuffer {
     if (pm === null) {
       return;
     }
+    const t0 = Date.now();
     try {
       await pm.writeBufferToPixels(this.pixels.buffer as ArrayBuffer);
     } catch (e) {
       this.lastError = 'writeBufferToPixels 失败: ' + (e as Error).message;
+    } finally {
+      const dt = Date.now() - t0;
+      this.avgFlushMs = this.avgFlushMs === 0 ? dt : this.avgFlushMs * 0.8 + dt * 0.2;
     }
+  }
+
+  /** 一帧里 JPEG 块的数量（诊断：串行/并行解码的成本来源）。 */
+  jpegBlocks(): number {
+    return this.jpegBlocksLast;
   }
 }

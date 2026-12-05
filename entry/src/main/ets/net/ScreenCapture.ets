@@ -13,6 +13,19 @@ import screenshot from '@ohos.screenshot';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { LrcLog } from './LrcLog';
 
+/** 一帧原始像素（RGBA8888，行优先）。 */
+export class RawFrame {
+  width: number;
+  height: number;
+  rgba: Uint8Array;
+
+  constructor(width: number, height: number, rgba: Uint8Array) {
+    this.width = width;
+    this.height = height;
+    this.rgba = rgba;
+  }
+}
+
 export class CapturedFrame {
   width: number;
   height: number;
@@ -80,6 +93,53 @@ export class ScreenCapture {
     } catch (e) {
       const err = e as BusinessError;
       this.fail('屏幕采集失败：' + err.message + '（code=' + err.code + '）');
+      return null;
+    } finally {
+      if (pixelMap !== null) {
+        await pixelMap.release();
+      }
+    }
+  }
+
+  /**
+   * 抓一帧**原始像素**（被控端块级差分用）。缩放规则与 capture() 一致，
+   * 输出统一为 RGBA8888（若系统给的是 BGRA 会在本函数内换序）。
+   */
+  async captureRaw(maxLongSide: number = 1280): Promise<RawFrame | null> {
+    let pixelMap: image.PixelMap | null = null;
+    try {
+      pixelMap = await screenshot.capture();
+      const info = pixelMap.getImageInfoSync();
+      const srcW = info.size.width;
+      const srcH = info.size.height;
+      if (srcW <= 0 || srcH <= 0) {
+        this.fail('采集尺寸非法 ' + srcW + 'x' + srcH);
+        return null;
+      }
+      const target = ScreenCapture.targetSize(srcW, srcH, maxLongSide);
+      if (target[0] !== srcW || target[1] !== srcH) {
+        await pixelMap.scale(target[0] / srcW, target[1] / srcH);
+      }
+      const info2 = pixelMap.getImageInfoSync();
+      const w = info2.size.width;
+      const h = info2.size.height;
+      const buffer = new ArrayBuffer(w * h * 4);
+      await pixelMap.readPixelsToBuffer(buffer);
+      const rgba = new Uint8Array(buffer);
+      const isBgra = info2.pixelFormat === image.PixelMapFormat.BGRA_8888;
+      if (isBgra) {
+        // 解码端（原生 blitBgra）吃的是 BGRA，但块编码走 RGBA，这里统一换序
+        for (let i = 0; i < rgba.length; i += 4) {
+          const b = rgba[i];
+          rgba[i] = rgba[i + 2];
+          rgba[i + 2] = b;
+        }
+      }
+      this.captureCount += 1;
+      return new RawFrame(w, h, rgba);
+    } catch (e) {
+      const err = e as BusinessError;
+      this.fail('原始像素采集失败：' + err.message + '（code=' + err.code + '）');
       return null;
     } finally {
       if (pixelMap !== null) {
