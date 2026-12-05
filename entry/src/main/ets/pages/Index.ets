@@ -15,7 +15,7 @@ import {
 } from '../net/DirectoryClient';
 import { DeviceCatalog } from '../net/DeviceCatalog';
 import { Endpoint } from '../net/PathSelector';
-import { InputEvent, ServerHello } from '../net/Proto';
+import { CaptureRectInfo, InputEvent, ServerHello, WindowInfo, WindowTopic } from '../net/Proto';
 import { LrcSession, SessionListener } from '../net/LrcSession';
 import { ScreenBuffer } from '../net/ScreenBuffer';
 import { HostConfig, HostListener, LrcHost } from '../net/LrcHost';
@@ -58,7 +58,7 @@ class PageSessionListener implements SessionListener {
   }
 
   onWindows(list: import('../net/Proto').WindowInfo[]): void {
-    this.page.onSessionWindows(list.length);
+    this.page.onSessionWindows(list);
   }
 
   onWindowModeAvailable(available: boolean): void {
@@ -70,7 +70,7 @@ class PageSessionListener implements SessionListener {
   }
 
   onWindowSelectTimeout(): void {
-    this.page.onSessionStatus('目标窗口未响应');
+    this.page.onSessionWindowTimeout();
   }
 
   onFrameReady(): void {
@@ -139,6 +139,13 @@ struct Index {
   @State remoteSize: string = '';
   @State fpsText: string = '';
   @State windowMode: boolean = false;
+  // ---- 窗口模式（协议 0x33–0x36）----
+  @State windows: WindowInfo[] = [];
+  @State windowPickerOpen: boolean = false;
+  @State windowPage: number = 0;
+  @State currentWindowId: number = 0;
+  @State currentWindowTitle: string = '';
+  @State windowNotice: string = '';
   @State connectBusy: boolean = false;
   // 直连（调试）入口：不依赖账号目录，直接对 relay/房间/密码建链
   @State debugOpen: boolean = false;
@@ -614,21 +621,42 @@ struct Index {
     }
   }
 
-  onSessionWindows(count: number): void {
+  onSessionWindows(list: WindowInfo[]): void {
     this.windowMode = true;
+    this.windows = list;
+    this.windowPage = 0;
+    if (this.windowNotice.length > 0) {
+      this.windowNotice = '';
+    }
   }
 
   onSessionWindowMode(available: boolean): void {
     this.windowMode = available;
+    if (!available) {
+      this.windowPickerOpen = false;
+      this.windows = [];
+      this.currentWindowId = 0;
+      this.currentWindowTitle = '';
+    }
   }
 
   onSessionViewport(width: number, height: number): void {
     this.remoteSize = width + '×' + height;
+    this.windowNotice = '';
+  }
+
+  onSessionWindowTimeout(): void {
+    this.windowNotice = '对端未响应：3 秒内没有切换画面';
   }
 
   onSessionDisconnected(reason: string): void {
     this.streamStatus = '已断开：' + reason;
     this.session = null;
+    this.windows = [];
+    this.windowPickerOpen = false;
+    this.currentWindowId = 0;
+    this.currentWindowTitle = '';
+    this.windowMode = false;
     setTimeout(() => {
       if (this.currentScreen === 'stream') {
         this.backToDevices();
@@ -707,6 +735,50 @@ struct Index {
     this.ctx.fillRect(0, 0, this.canvasW, this.canvasH);
     this.ctx.drawImage(pm, dx, dy, dw, dh);
     this.drawnOnce = true;
+  }
+
+  // ------------------------------------------------------------------
+  // 窗口模式操作
+  // ------------------------------------------------------------------
+
+  private static readonly WINDOW_PAGE_SIZE: number = 5;
+
+  private windowPageCount(): number {
+    if (this.windows.length === 0) {
+      return 1;
+    }
+    return Math.ceil(this.windows.length / Index.WINDOW_PAGE_SIZE);
+  }
+
+  private windowPageItems(): WindowInfo[] {
+    const start = this.windowPage * Index.WINDOW_PAGE_SIZE;
+    return this.windows.slice(start, start + Index.WINDOW_PAGE_SIZE);
+  }
+
+  /** 选择采集窗口；id=0 表示整桌面。 */
+  private selectWindow(id: number, title: string): void {
+    const session = this.session;
+    if (session === null) {
+      return;
+    }
+    this.currentWindowId = id;
+    this.currentWindowTitle = title;
+    this.windowPickerOpen = false;
+    this.windowNotice = '';
+    session.selectWindow(id);
+  }
+
+  private backToDesktop(): void {
+    this.selectWindow(WindowTopic.DESKTOP, '');
+  }
+
+  private refreshWindows(): void {
+    const session = this.session;
+    if (session === null) {
+      return;
+    }
+    session.refreshWindows();
+    this.windowNotice = '正在刷新窗口列表…';
   }
 
   /** XComponent 原生渲染：把当前 RGBA 帧直接画进 Surface（不经过 PixelMap）。 */
@@ -1057,6 +1129,87 @@ struct Index {
   }
 
   @Builder
+  windowPickerOverlay() {
+    Column({ space: 10 }) {
+      Row() {
+        Text('选择采集窗口').fontSize(16).fontColor('#E6EDF3').fontWeight(FontWeight.Medium)
+        Blank()
+        Text('关闭').fontSize(13).fontColor('#8B949E')
+          .onClick(() => {
+            this.windowPickerOpen = false;
+          })
+      }
+      .width('100%')
+
+      if (this.windows.length === 0) {
+        Text('暂无可选窗口（对端可能不支持窗口模式）').fontSize(13).fontColor('#8B949E')
+          .width('100%').padding({ top: 20, bottom: 20 })
+      } else {
+        ForEach(this.windowPageItems(), (w: WindowInfo) => {
+          Row({ space: 8 }) {
+            Column({ space: 2 }) {
+              Text(w.title.length > 0 ? w.title : ('窗口 ' + w.id))
+                .fontSize(14).fontColor(w.selectable() ? '#E6EDF3' : '#6E7681')
+                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+              Text(w.width + '×' + w.height +
+                (w.isMinimized() ? ' · 已最小化' : '') +
+                (w.isCrossDisplay() ? ' · 跨显示器（不可选）' : ''))
+                .fontSize(11).fontColor('#8B949E')
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+            if (w.selectable()) {
+              Text('选择').fontSize(13).fontColor('#58A6FF')
+                .onClick(() => {
+                  this.selectWindow(w.id, w.title);
+                })
+            }
+          }
+          .width('100%')
+          .padding(10)
+          .backgroundColor(this.currentWindowId === w.id ? '#1F6FEB33' : '#21262D')
+          .borderRadius(8)
+        }, (w: WindowInfo) => w.id.toString())
+
+        Row({ space: 16 }) {
+          Text('上一页').fontSize(13).fontColor(this.windowPage > 0 ? '#58A6FF' : '#484F58')
+            .onClick(() => {
+              if (this.windowPage > 0) {
+                this.windowPage -= 1;
+              }
+            })
+          Text((this.windowPage + 1) + ' / ' + this.windowPageCount()).fontSize(12).fontColor('#8B949E')
+          Text('下一页').fontSize(13)
+            .fontColor(this.windowPage < this.windowPageCount() - 1 ? '#58A6FF' : '#484F58')
+            .onClick(() => {
+              if (this.windowPage < this.windowPageCount() - 1) {
+                this.windowPage += 1;
+              }
+            })
+        }
+        .width('100%')
+        .justifyContent(FlexAlign.Center)
+      }
+
+      Row({ space: 12 }) {
+        Text('整桌面').fontSize(13).fontColor('#58A6FF')
+          .onClick(() => {
+            this.backToDesktop();
+          })
+        Text('刷新列表').fontSize(13).fontColor('#58A6FF')
+          .onClick(() => {
+            this.refreshWindows();
+          })
+      }
+      .width('100%')
+    }
+    .width('88%')
+    .padding(16)
+    .backgroundColor('#161B22')
+    .borderRadius(12)
+  }
+
+  @Builder
   streamView() {
     Stack({ alignContent: Alignment.TopStart }) {
       if (this.nativeRender) {
@@ -1106,10 +1259,49 @@ struct Index {
             .fontSize(12).fontColor('#3FB950')
         }
         .width('100%')
+        Row({ space: 12 }) {
+          if (this.currentWindowId !== 0 && this.currentWindowTitle.length > 0) {
+            Text('窗口：' + this.currentWindowTitle).fontSize(12).fontColor('#D29922').maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+          } else {
+            Text('桌面').fontSize(12).fontColor('#8B949E').layoutWeight(1)
+          }
+          if (this.windowMode) {
+            Text('窗口列表').fontSize(12).fontColor('#58A6FF')
+              .onClick(() => {
+                this.windowPickerOpen = true;
+                this.windowPage = 0;
+                this.refreshWindows();
+              })
+            if (this.currentWindowId !== 0) {
+              Text('返回桌面').fontSize(12).fontColor('#58A6FF')
+                .onClick(() => {
+                  this.backToDesktop();
+                })
+            }
+          }
+        }
+        .width('100%')
+        if (this.windowNotice.length > 0) {
+          Text(this.windowNotice).fontSize(11).fontColor('#D29922').width('100%')
+        }
       }
       .width('100%')
       .padding({ left: 14, right: 14, top: 10, bottom: 10 })
       .backgroundColor('#CC161B22')
+
+      if (this.windowPickerOpen) {
+        Column() {
+          this.windowPickerOverlay()
+        }
+        .width('100%')
+        .height('100%')
+        .justifyContent(FlexAlign.Center)
+        .backgroundColor('#99000000')
+        .onClick(() => {
+          this.windowPickerOpen = false;
+        })
+      }
     }
     .width('100%')
     .height('100%')

@@ -4,8 +4,8 @@
  *
  * 一个 UDP 消息 = 一条 payload，首字节是消息类型；字段全部**小端**。
  */
-import { util } from '@kit.ArkTS';
 import { ByteReader, ByteWriter, ProtocolException } from './Wire';
+import { Utf8 } from './Utf8';
 
 export class MsgType {
   static readonly CLIENT_HELLO: number = 0x01;
@@ -691,12 +691,12 @@ export class Proto {
     return null;
   }
 
-  /** UTF-8 解码（ArkTS 没有内置 TextDecoder 的稳定全局，用 util 的实现）。 */
+  /** UTF-8 解码（纯实现，见 net/Utf8.ets）。 */
   static utf8(bytes: Uint8Array): string {
-    return util.TextDecoder.create('utf-8').decodeToString(bytes);
+    return Utf8.decode(bytes);
   }
 
   static utf8Encode(text: string): Uint8Array {
-    return util.TextEncoder.create('utf-8').encodeInto(text);
+    return Utf8.encode(text);
   }
 }
