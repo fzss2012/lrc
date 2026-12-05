@@ -180,6 +180,16 @@ export class DirectoryClient {
       ['token=' + DirectoryClient.escape(token), 'session=' + DirectoryClient.escape(sessionId)]);
   }
 
+  /**
+   * 结束本次会话授权（控制端可调用）。
+   *
+   * 目录的 active/disconnected 只接受**被控端**上报（服务端校验 identity == target，
+   * 控制端调用会 403「无权操作此会话」）；控制端主动结束/返回时用 end 释放授权即可。
+   */
+  async end(token: string, sessionId: string): Promise<void> {
+    await this.request('end', ['token=' + DirectoryClient.escape(token), 'session=' + DirectoryClient.escape(sessionId)]);
+  }
+
   async logout(token: string): Promise<void> {
     await this.request('logout', ['token=' + DirectoryClient.escape(token)]);
   }

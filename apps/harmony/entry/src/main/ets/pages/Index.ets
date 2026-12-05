@@ -499,7 +499,8 @@ struct Index {
     const sessionId = this.sessionId;
     this.sessionId = '';
     if (sessionId.length > 0 && this.token.length > 0) {
-      this.client.disconnected(this.token, sessionId).catch((e: BusinessError) => {
+      // 控制端结束会话：用 end 释放授权；active/disconnected 只允许被控端上报。
+      this.client.end(this.token, sessionId).catch((e: BusinessError) => {
         // 忽略
       });
     }
@@ -509,7 +510,12 @@ struct Index {
     this.closeSession('用户返回');
     this.drawnOnce = false;
     this.currentScreen = 'devices';
-    this.tickHeartbeat();
+    // 重启心跳定时器（而不是只 tick 一次）：会话结束到目录把目标释放为 available 有延迟，
+    // 只 tick 一次会把「使用中」的旧快照留在列表上；重启后每 10s 会再刷新一次。
+    this.startHeartbeat();
+    setTimeout(() => {
+      this.tickHeartbeat();
+    }, 1200);
   }
 
   // ------------------------------------------------------------------
@@ -626,11 +632,8 @@ struct Index {
     }).catch((e: Error) => {
       this.streamStatus = '建立视口失败：' + e.message;
     });
-    if (this.sessionId.length > 0) {
-      this.client.active(this.token, this.sessionId, path).catch((e: BusinessError) => {
-        // 忽略
-      });
-    }
+    // 不在这里上报 active：目录的 active/disconnected 由被控端（lrc-host）在鉴权成功后上报，
+    // 控制端调用会被服务端以 403「无权操作此会话」拒绝。
   }
 
   onSessionWindows(list: WindowInfo[]): void {
@@ -1144,11 +1147,13 @@ struct Index {
         .borderRadius(10)
       } else {
         List({ space: 8 }) {
+          // key 里必须带 status/name：ArkUI 的 ForEach 只在 key 变化时重建子项，
+          // 只按 device.id 做 key 会让「使用中 -> 可连接」这类状态变化永远不刷新（真机踩坑）。
           ForEach(this.deviceList, (device: Device) => {
             ListItem() {
               this.deviceRow(device);
             }
-          }, (device: Device) => device.id)
+          }, (device: Device) => device.id + ':' + device.status + ':' + device.name)
         }
         .layoutWeight(1)
         .width('100%')

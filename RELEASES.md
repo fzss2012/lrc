@@ -34,6 +34,8 @@
   窗口模式 C1–C5（窗口列表/选择 626x653 窗口/输入 origin/最小化暂停/返回桌面），桌面 1920x1080 下 23–33 fps、解码 2.2–7.0ms、RTT 12–17ms。
 - **修复 Harmony 目录心跳 bug**：util.TextEncoder 对空字符串返回 undefined 导致心跳崩溃、设备长期 offline（控制端列表永远为空）；
   改用项目纯 UTF-8 实现后恢复，并统一 SessionAuth 的 UTF-8 路径。
+- **修复控制端越权上报**：控制端不应调用目录 active/disconnected（服务端只接受被控端上报，调用会 403）；PICO/Harmony 改为连接后不上报、结束用 end，日志 403 消失。
+- 链路回退复验：Harmony 真机第二次连接打洞失败自动降级 relay_udp，1920×1080 桌面仍 29 fps。
 - Harmony 本地单测：40/40 通过（含新增 conformance caps/window/HMAC 向量测试）；本机 DevEco/hvigor 可直接跑。
 - 单元测试：cargo test --workspace 全绿（含 host 92 / client 53 / proto 25）；PICO testDebugUnitTest 97 项全通过。
 - CI：.github/workflows/ci.yml（Rust Windows 全量 + Ubuntu 共享核心、PICO JDK17、向量同步、self-hosted 窗口实机）；

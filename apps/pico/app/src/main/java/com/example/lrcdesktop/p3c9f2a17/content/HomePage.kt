@@ -261,14 +261,8 @@ fun HomePage() {
                 status = "已连接 " + hello.width + "x" + hello.height + " · " + path.wireName
                 frameCount = 0
                 fpsWindowStart = System.currentTimeMillis()
-                val t = token
-                if (t != null) {
-                    scope.launch {
-                        runCatching {
-                            withContext(Dispatchers.IO) { directory.active(t, g.id, path.wireName) }
-                        }
-                    }
-                }
+                // 不上报 directory.active：目录的 active/disconnected 由被控端在鉴权成功后上报，
+                // 控制端调用会被服务端以 403「无权操作此会话」拒绝（见 scripts/deploy/directory.py）。
             }
 
             override fun onDisplays(list: List<DisplayInfo>) {

@@ -195,8 +195,8 @@ powershell -NoProfile -File scripts\measure-phase.ps1 -Mode typing -HostDisplay 
 | C6 节流 | 单测覆盖（移动合并 + 100ms 节流）；真机移动窗口只触发少量 CaptureRect（无刷屏） |
 
 同时验证：能力协商（HostCaps features=0x17f，window=true/viewOnly=false）、账号目录
-登录/心跳/allocate、relay 信令 + UDP 打洞。已知问题：控制端调用 /v1/active 返回 403
-「无权操作此会话」，不影响画面/输入，Phase 1 主线 C 修。
+登录/心跳/allocate、relay 信令 + UDP 打洞（直连 direct_udp 与打洞失败自动降级 relay_udp 两条路径都验证过，relay 路径 1920×1080 约 29 fps）。控制端越权调用 /v1/active 的问题已修
+（PICO/Harmony 连接后不再上报 active，结束会话用 end）。
 
 ### 6.1 真机发现并修复的 Harmony 目录心跳 bug
 
