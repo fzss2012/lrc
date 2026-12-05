@@ -1,6 +1,7 @@
 package com.example.lrcdesktop.p3c9f2a17.net
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -30,8 +31,8 @@ class AudioProtoTest {
     }
 
     @Test
-    fun clientCapsDeclaresOpusAudio() {
-        val caps = Proto.mobileControllerCaps()
-        assertTrue(caps.audioOpus)
+    fun clientCapsDoesNotDeclareAudioWhilePaused() {
+        // 音频代码保留，但 PICO MediaCodec Opus 解码器不出 PCM，暂不声明 AUDIO_OPUS
+        assertFalse(Proto.mobileControllerCaps().audioOpus)
     }
 }

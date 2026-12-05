@@ -114,12 +114,13 @@ class Caps(
             features = FeatureBits.WINDOW_MODE or
                 FeatureBits.MULTI_DISPLAY or
                 FeatureBits.FRAME_RATE_HINT or
-                FeatureBits.VIDEO_H264 or
-                FeatureBits.AUDIO_OPUS,
+                FeatureBits.VIDEO_H264,
             maxFps = maxFps,
             maxBlockSize = maxBlockSize,
             codecMask = CodecBits.BLOCKS or CodecBits.H264,
-            audioMask = AudioBits.OPUS,
+            // 音频代码保留（OpusAudioPlayer），但 PICO 6.3 的 MediaCodec Opus 解码器不出 PCM，
+            // 先不声明 AUDIO_OPUS（待 NDK libopus 再打开）。见 AGENTS「音频卡点」。
+            audioMask = 0,
         )
 
         /** 老端（不发 caps）的默认值，仅用于测试/日志说明。 */

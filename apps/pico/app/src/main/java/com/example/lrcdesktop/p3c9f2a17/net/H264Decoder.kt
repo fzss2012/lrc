@@ -43,6 +43,11 @@ class H264Decoder(
     private var renderedOut = 0L
     private var loggedNoImage = false
     private var convertNs = 0L
+    // 复用缓冲：避免每帧分配 ~11MB（1080p 30fps 约 330MB/s GC 压力）
+    private var yArr = ByteArray(0)
+    private var uArr = ByteArray(0)
+    private var vArr = ByteArray(0)
+    private var outPixels = IntArray(0)
     private val yuvPool = Executors.newFixedThreadPool(4) { r ->
         Thread(r, "lrc-yuv").apply { isDaemon = true }
     }
@@ -227,6 +232,7 @@ class H264Decoder(
     private fun convert(img: Image): IntArray {
         val w = img.width
         val h = img.height
+        val uvH = (h + 1) shr 1
         val yp = img.planes[0]
         val up = img.planes[1]
         val vp = img.planes[2]
@@ -236,13 +242,14 @@ class H264Decoder(
         val yPix = yp.pixelStride
         val uPix = up.pixelStride
         val vPix = vp.pixelStride
-        val uvH = (h + 1) shr 1
-        // 先 bulk copy 三个平面（memcpy 速度），再按行切片多线程转换。
-        // 单线程 62ms/帧（1080p）不够 30fps；4 线程约 15ms。
-        val yArr = copyPlane(yp, h, ys)
-        val uArr = copyPlane(up, uvH, us)
-        val vArr = copyPlane(vp, uvH, vs)
-        val out = IntArray(w * h)
+        if (yArr.size < ys * h) yArr = ByteArray(ys * h)
+        if (uArr.size < us * uvH) uArr = ByteArray(us * uvH)
+        if (vArr.size < vs * uvH) vArr = ByteArray(vs * uvH)
+        copyPlaneInto(yp, h, ys, yArr)
+        copyPlaneInto(up, uvH, us, uArr)
+        copyPlaneInto(vp, uvH, vs, vArr)
+        if (outPixels.size != w * h) outPixels = IntArray(w * h)
+        val out = outPixels
         val lanes = 4
         val chunk = (h + lanes - 1) / lanes
         val latch = CountDownLatch(lanes)
@@ -267,15 +274,13 @@ class H264Decoder(
         return out
     }
 
-    private fun copyPlane(plane: Image.Plane, rows: Int, rowStride: Int): ByteArray {
+    private fun copyPlaneInto(plane: Image.Plane, rows: Int, rowStride: Int, dst: ByteArray) {
         val buf = plane.buffer
-        val arr = ByteArray(rowStride * rows)
         for (r in 0 until rows) {
             buf.position(r * rowStride)
             val n = minOf(rowStride, buf.remaining())
-            if (n > 0) buf.get(arr, r * rowStride, n)
+            if (n > 0) buf.get(dst, r * rowStride, n)
         }
-        return arr
     }
 
     private fun convertRows(

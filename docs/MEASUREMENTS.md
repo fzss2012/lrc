@@ -243,7 +243,7 @@ SessionAuth 的 UTF-8 也统一到同一实现，避免同类空串边界。
 | 解码器 | `c2.qti.avc.decoder`（MediaCodec 硬解，H.264） |
 | 码流 | 16667 B/AU × ~30 AU/s ≈ **4.0 Mbps CBR**（host `--video-bitrate 4M`） |
 | 解码帧率 | **≈30 fps**（与 host 视频帧率一致）；流界面状态 `35 fps · rtt 22ms`（relay 会话） |
-| YUV→ARGB | 单线程 283ms/帧 → 先 bulk copy 三平面 + **4 线程按行切片 = 20–22 ms/帧**（1080p） |
+| YUV→ARGB | 单线程 283ms/帧 → bulk copy 三平面 + **4 线程按行切片 = 20–25 ms/帧**（1080p）；三平面/输出 IntArray 已复用 |
 | 尺寸 | 1920x1080（Image stride=1920、slice-height=1080） |
 | 互切 | 静止/块模式与视频模式互切：客户端同时处理 VideoFrame 与 VideoAu；选窗后 host 强制块模式 |
 
@@ -258,7 +258,7 @@ SessionAuth 的 UTF-8 也统一到同一实现，避免同类空串边界。
 已知待优化：每帧分配 IntArray(8MB)+三个平面 ByteArray（~11MB/帧，30fps 约 330MB/s GC 压力）；
 下一步改成环形复用 + 可选 NDK NEON 转换；音频（Opus→AudioTrack）尚未实现。
 
-### 6.2.2 PICO 音频通道（Phase 1 首版，2026-12-05）
+### 6.2.2 PICO 音频通道（Phase 1 暂停，2026-12-05）
 
 | 项 | 实现 / 实测 |
 |---|---|
@@ -266,7 +266,7 @@ SessionAuth 的 UTF-8 也统一到同一实现，避免同类空串边界。
 | 客户端解码 | 拆 Ogg 页 → OpusHead 作 csd-0 → `c2.android.opus.decoder` → PCM |
 | 播放 | AudioTrack 48k/2ch PCM16，抖动队列 3 帧预缓冲，积压 >500ms 丢旧帧 |
 | 单测 | AudioProtoTest（AudioFrame 线格式）+ caps 断言 ✅ |
-| 真机出声 | ⏳ **未出声**：OpusHead（`4f70…0000`，48k/2ch）、解码器启动、输入回调 50 包/s 都正常；`c2.android.opus.decoder` 与 `OMX.google.opus.decoder` 都无 output callback，AudioTrack 未创建。已试 48000Hz 配置/csd-0±csd-1/OMX，均无输出；下一步 NDK libopus |
+| 真机出声 | ⏸ **暂停**：OpusHead（`4f70…0000`，48k/2ch）、解码器启动、输入回调 50 包/s 都正常；`c2.android.opus.decoder` 与 `OMX.google.opus.decoder` 都无 output callback，AudioTrack 未创建。已试 48000Hz 配置/csd-0±csd-1/OMX，均无输出；下一步 NDK libopus |
 
 踩坑：AudioFrame.data 不是裸 Opus 包而是 Ogg 页，直接喂解码器会 `Error 0xe`；必须先提取 OpusHead 作
 csd-0 并拆出音频页载荷。解码器 / AudioTrack 的启动也必须避免持业务锁调用 MediaCodec.start()。

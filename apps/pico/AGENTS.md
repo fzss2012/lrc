@@ -46,10 +46,9 @@ PICO OS 6 / Spatial SDK 6.3.4 的可安装 APK，把 D:\lrc 的自研远控协�
 - **Opus 音频通道（Phase 1 首版，2026-12-05）**：AudioFrame.data 是 **Ogg 页**（host 用 ffmpeg ogg muxer），
   客户端拆页、取 OpusHead 作 csd-0、OpusTags 跳过、音频页载荷喂 `c2.android.opus.decoder`；
   解码 PCM 进抖动队列（>500ms 丢旧帧）→ AudioTrack 48k/2ch。
-  **当前卡点**：真机上音频页/OpusHead/解码器启动都正常、输入回调 50 包/s，但 `c2.android.opus.decoder`
-  与 `OMX.google.opus.decoder` 都不产 PCM（无 output callback、AudioTrack 未创建），尚未出声。
-  OpusHead 已核对有效：`4f707573486561640102780080bb0000000000`（48k/2ch/preskip632）。
-  已试：MediaCodec 48000Hz 配置、csd-0±csd-1、OMX 软解，均无输出；下一步建议 NDK libopus。
+  **已暂停（2026-12-05）**：PICO 6.3 的 `c2`/`OMX` Opus 解码器都不产 PCM（无 output callback、
+  AudioTrack 未创建；OpusHead 已核对有效 `4f70…0000`，48k/2ch）。客户端**暂不声明 AUDIO_OPUS**，
+  代码保留；后续用 NDK libopus 解码再接回。
 - 增量刷新：按脏块区域 `Bitmap.setPixels`，Compose `drawBehind` 缩放显示（含 letterbox）
 - **窗口模式**：`WINDOW_LIST / SELECT_WINDOW / CAPTURE_RECT / FRAME_RATE` 四条新消息（不提升协议版本）
   - 收到 `CAPTURE_RECT` → 会话线程加锁重建帧空间 → 清脏区 → 补发 `REQUEST_FULL`
@@ -168,7 +167,8 @@ D:\lrc\target\ship\release\lrc-host.exe --password 1234 --audio off --video off 
   - **MediaCodec + ImageReader 的 Surface 输出在 PICO 6.3 上会 JNI abort**（NewDirectByteBuffer
     nullptr）：改用无 Surface 的 ByteBuffer 输出 + `getOutputImage`（COLOR_FormatYUV420Flexible）
   - **MediaCodec.start() 不能持业务锁**：回调线程要拿同一把锁会死锁（App 卡死、日志停在「启动」）
-  - 逐字节 `ByteBuffer.get(i)` 转换 ~283ms/帧；按行 bulk copy + 4 线程 → 20ms/帧
+  - 逐字节 `ByteBuffer.get(i)` 转换 ~283ms/帧；按行 bulk copy + 4 线程 → 20–25ms/帧；
+  三平面与输出 IntArray 已改**复用缓冲**（此前每帧分配 ~11MB）
   - **host 音频是 Ogg 页不是裸 Opus 包**：必须先拆页取 OpusHead 作 csd-0，直接喂 Ogg 页会
     `Opus 解码器错误 Error 0xe`（真机踩坑）
 
@@ -194,7 +194,7 @@ D:\lrc\target\ship\release\lrc-host.exe --password 1234 --audio off --video off 
 | 视频 | V2 真机 H.264 1080p | ✅ 约 30fps、4Mbps、硬解 c2.qti.avc.decoder（2026-12-05） |
 | 视频 | V3 内存/发热 30 分钟 | ⏳ 每帧分配 ~11MB，待复用缓冲后再长跑 |
 | 音频 | A1 单测（AudioFrame 编解码 + caps） | ✅ AudioProtoTest / ConformanceVectorsTest |
-| 音频 | A2 真机 Opus 出声 | ⏳ 包/解码器启动已通；MediaCodec 无 PCM 输出，未出声（待排查） |
+| 音频 | A2 真机 Opus 出声 | ⏸ 暂停（MediaCodec 无 PCM；待 NDK libopus） |
 
 ## 约束
 

@@ -131,7 +131,8 @@
 
 - H.264 硬解 ✅ 2026-12-05 首版：MediaCodec（`c2.qti.avc.decoder`）**无 Surface + CPU YUV 转换**（PICO 6.3 Surface/ImageReader 会崩）；
   1080p 约 30fps、4Mbps；YUV→ARGB 4 线程 20ms/帧。Surface/GLES 渲染与内存复用后续优化。
-- Opus → AudioTrack ✅ 2026-12-05 首版（Ogg 页解析 + OpusHead csd + 抖动队列）；真机出声待补验。
+- Opus → AudioTrack ⏸ 2026-12-05 暂停：Ogg 拆包/OpusHead/解码器启动已通，但 PICO `c2`/`OMX` 均无 PCM 输出；
+  代码保留，待 NDK libopus 再接回（客户端暂不声明 AUDIO_OPUS）。
 - 块模式/视频模式互切；窗口模式先保持块模式。
 - 自适应码率、关键帧请求、30 分钟稳定性。
 - 验收：真实 Rust host，1080p，音画同步，CPU/发热可接受。
