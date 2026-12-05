@@ -88,6 +88,16 @@ Start-Sleep -Seconds 1
 & adb -s $Serial shell am start -n $activity 2>&1 | Select-Object -Last 1 | Write-Host
 Start-Sleep -Seconds 6
 $shotDevices = Shot '1-devices.png'
+# 应用冷启动/系统繁忙时设备列表可能晚几秒才出来：最多等 30s
+$ui = $null
+for ($boot = 0; $boot -lt 12; $boot++) {
+  try {
+    $ui = Query-Ui (Join-Path $outDir 'ui-devices.json')
+    if (@($ui.controls).Count -gt 0 -or @($ui.content).Count -gt 0) { break }
+  } catch { }
+  Start-Sleep -Seconds 2
+}
+if (-not $ui) { throw '应用启动 30s 后仍拿不到 UI（头显可能休眠/应用崩溃）' }
 $ui = Query-Ui (Join-Path $outDir 'ui-devices.json')
 
 # 上一轮异常退出可能留下占用：等目标从「使用中」回到「可连接」（最多 60s）

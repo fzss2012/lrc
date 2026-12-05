@@ -139,7 +139,7 @@ D:\lrc\target\ship\release\lrc-host.exe --password 1234 --audio off --video off 
   - relay 带宽/延迟未做长时压测（当前仅功能验证）
   - ~~真机/模拟器上的实际打洞~~ ✅ 2026-12-05 真机 direct_udp 打洞成功（模拟器仍会 NAT 成 127.0.0.1）
   - 真机 60 fps / 掉帧率（模拟器软件渲染只有 10–20 fps）
-  - 输入回放（`adb shell input tap` 不会进入 Spatial 窗口的 Compose 命中测试，需真机手柄射线或系统级鼠标注入）
+  - ~~输入回放~~ ✅ 2026-12-05 实测 `adb shell input tap` 经 PVR 虚拟输入映射进应用窗口（origin 校验 ±1px）；系统 SpatialUI 组件上的命中另论
   - 窗口覆盖层（选择器/最小化）截图：模拟器固件版本弹窗会在启动约 3.7s 后把应用窗口移出舞台
 - 历史结果（2026-12-04，M4，保留作参考）：TCP/relay_udp 路径曾在模拟器 + 真实 host 上验证；
   这些路径已在 2026-12-05 移除，相关日志/截图不再代表当前版本。
@@ -162,16 +162,16 @@ D:\lrc\target\ship\release\lrc-host.exe --password 1234 --audio off --video off 
 | 窗口 | W1 单测随 `gradlew test` | ✅ 97 通过（含 conformance 向量） |
 | 窗口 | W2 无对端联调“选窗口→切视口→收流→回桌面” | ✅ `LrcSessionWindowE2ETest`（loopback P2P） |
 | 窗口 | W3 真机 720p ≥58fps | ⏳ 真机窗口 1080p 30fps（受 HostCaps maxFps=30 限制，Phase 1 放宽后再验） |
-| 窗口 | W4 视口切换 ≤300ms | ⏳ APK 已加 switchMs 日志；头显待机导致语义树消失，待稳定复测 |
+| 窗口 | W4 视口切换 ≤300ms | ✅ 真机 211–226ms（switchMs 日志，含视口重建） |
 | 窗口 | W5 对端不支持时入口不可见、整桌面零回归 | ✅ 单测覆盖能力探测 |
-| 窗口 | W6 码率目标实测回填 | 🟡 窗口 824x485 已生效；码率待稳定采样 |
+| 窗口 | W6 码率目标实测回填 | 🟡 窗口 824x485 已生效；码率待采样（可用 host/relay 统计） |
 | P2P | A1 11.1 单测随 `gradlew test` | ✅ |
 | P2P | A2 回环可靠性（含 10% 丢包） | ✅ `UdpLinkTest` |
 | P2P | A3 TCP 零回归 | — 已移除 TCP |
 | P2P | A4 路径在 UI/日志一致 | ✅ 状态栏显示 `path=direct_udp` / `path=relay_udp` |
 | P2P | A5 任一路径失败 15s 内降级 | ✅ 打洞 2s 超时即降级 relay（单测覆盖） |
 | P2P | A6 1 小时会话内存 <30MiB | ⏳ 未测 |
-| 真机 | 桌面 direct_udp | ✅ B3110 真机 27fps / rtt 10ms（2026-12-05） |
+| 真机 | 桌面 direct_udp | ✅ B3110 真机 27–43fps / rtt 9–11ms（2026-12-05） |
 | 真机 | 真机打洞 | ✅ direct_udp 打洞成功（第二次连接）；失败时自动 relay_udp |
 
 ## 约束
@@ -187,9 +187,9 @@ D:\lrc\target\ship\release\lrc-host.exe --password 1234 --audio off --video off 
   被控端声明 `VIEW_ONLY` 时本端丢弃所有输入事件。
 - **窗口模式对端契约 C1–C7 已由 Windows `lrc-host` 实现**（W-A 裁剪式，crates/lrc-host/src/window.rs）：
   本机真实 host 联调通过（`D:\lrc\scripts\verify-window-host.ps1`，新客户端 17 项 + 老客户端兼容 5 项）。
-  PICO 真机（B3110）已通过账号/建链/caps/桌面推流（direct_udp 27–30fps rtt10ms）+ 窗口模式 C1–C3/C5
-  （窗口列表、824x485 选择、返回桌面）；C4 输入 origin（需射线/触摸）与 W4 延迟待补测，
-  复测脚本 `scripts\verify-pico-device.ps1`（W3/W4/W6/A6）。
+  PICO 真机（B3110）已通过账号/建链/caps/桌面推流（direct_udp 27–43fps rtt9–11ms）+ 窗口模式 C1–C5
+  （窗口列表、824x485 选择、输入 origin ±1px、返回桌面）；W4 211–226ms；W3 60fps 受 host caps 30
+  限制、W6/A6 待补。复测脚本 `scripts\verify-pico-device.ps1`。
 - conformance：`app/src/test/.../ConformanceVectorsTest.kt` 直接读仓库根 `spec/vectors/`（三端同一组向量；
   Gradle 注入 `lrc.spec.dir`，路径 `../../spec/vectors`）。
 

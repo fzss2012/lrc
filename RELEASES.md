@@ -43,8 +43,8 @@
   新增 4 个 caps 单测（Harmony 单测 44/44）。
 - Harmony 本地单测：40/40 通过（含新增 conformance caps/window/HMAC 向量测试）；本机 DevEco/hvigor 可直接跑。
 - PICO 真机（B3110 / PICO OS 6.3.1）：APK 安装、账号列表、连 Windows host（relay→direct_udp）、caps 协商、1920x1080 桌面 27–30fps/rtt10ms 通过；
-  窗口列表（7 窗口、标题/尺寸/最小化/跨屏不可选）、选择 824x485 窗口（viewport 824x485 changed=true）、返回桌面 都已在真机通过（C1–C3/C5）；
-  修复真机崩溃（Kotlin 接口默认方法在匿名对象上抛 AbstractMethodError）。C4 输入 origin 需真机射线、W4 延迟待头显稳定时补测（APK 已加 switchMs 日志）。
+  窗口列表（7–8 窗口、标题/尺寸/最小化/跨屏不可选）、选择 824x485 窗口（viewport 824x485 changed=true）、输入 origin（tap→光标反推 origin 与实际窗口一致）、返回桌面 都已在真机通过（C1–C5）；W4 视口切换实测 211–226ms（≤300ms）；
+  修复真机崩溃（Kotlin 接口默认方法在匿名对象上抛 AbstractMethodError）。APK 已加 switchMs 日志用于 W4。
   注意：HostCaps maxFps=30 会限制窗口模式 60fps 目标，Phase 1 需放宽。
 - 单元测试：cargo test --workspace 全绿（含 host 92 / client 53 / proto 25）；PICO testDebugUnitTest 97 项全通过。
 - CI：.github/workflows/ci.yml（Rust Windows 全量 + Ubuntu 共享核心、PICO JDK17、向量同步、self-hosted 窗口实机）；
@@ -52,7 +52,7 @@
 
 ### 未完成 / 下一阶段
 
-- PICO 与真实 lrc-host 的窗口真机联调：C1–C3/C5 已真机通过；C4 输入 origin（需射线/触摸，adb 注入不命中 Compose）与 W4 切换延迟待补测（头显待机时 semantic 树会消失）。
+- PICO 与真实 lrc-host 的窗口真机联调：C1–C5 + W4 已真机通过；W3（窗口 60fps）受 HostCaps maxFps=30 限制、W6 码率与 A6 长跑待补。
 - Harmony 被控只做投屏/协助（VIEW_ONLY，不做输入注入）；采集仍为 screenshot 单帧 10fps，未做长跑/弱网；自适应码率临时关闭（桌面客户端块模式不发 VIDEO_ACK）。
 - **Harmony 被控画质**：连续 screenshot() 会触发系统隐私白罩；已改 **AVScreenCapture 原始 RGBA 流**（原生 lrc_capture.cpp），
   真机验证不再泛白、Windows 主控端画面正常；screenshot 仅作回退。状态栏录屏指示（红点+lrc）为系统强制显示。

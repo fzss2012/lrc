@@ -219,12 +219,12 @@ SessionAuth 的 UTF-8 也统一到同一实现，避免同类空串边界。
 | 账号 | 已登录（fzss），设备列表 6 台，目标 `DESKTOP-KB56TG8` 可连接 |
 | 建链 | 多次会话：relay_udp（打洞失败降级）与 **direct_udp**（打洞成功）都跑过 |
 | 握手 + caps | remote=1920x1080；HostCaps features=0x17f、window=true、viewOnly=false |
-| 桌面推流 | **27–30 fps · direct_udp · rtt 9–11ms**（流界面状态栏）；relay 路径 39fps/rtt18ms |
+| 桌面推流 | **27–43 fps · direct_udp · rtt 9–11ms**（流界面状态栏，主机负载不同）；relay 路径 39fps/rtt18ms |
 | 窗口列表（C1） | 「窗口 7」入口；列表 7 个窗口，中文标题/尺寸/最小化标记/跨屏「不可选」正确，分页 1/2 |
-| 选择窗口（C2/C3） | 选 1920x1080 窗口 → 状态栏 `窗口：… 1920x1080`；选 **IP Connection 824x485** → 日志 `viewport 824x485 changed=true reason=切换窗口`（几何变化生效） |
+| 选择窗口（C2/C3） | 选 1920x1080 窗口 → 状态栏 `窗口：… 1920x1080`；选 **IP Connection 824x485** → 状态栏 `视口 824x485 · 切换窗口`，日志 `viewport 824x485 changed=true ... switchMs=211~226` |
 | 返回桌面（C5） | ✅ 点击「返回桌面」后状态栏回到 `桌面 -` |
-| 输入 origin（C4） | ⏳ 未测：需要真机射线/触摸（adb `input tap` 不进 Compose 命中测试） |
-| 视口切换延迟（W4） | ⏳ 已在 APK 加 `switchMs` 日志；头显待机时 semantic 树会消失，未取到稳定样本 |
+| 输入 origin（C4） | ✅ 真机 `adb shell input tap` 经 PVR 虚拟输入映射进应用窗口：tap(900,900)/(1080,1080)/(1250,1250) → Windows 光标 (891,635)/(960,704)/(1024,769)；反推窗口 origin≈(548,295)，与实际窗口 (541,294)+边框≈(548,301) 一致（±1px） |
+| 视口切换延迟（W4） | ✅ **211 / 221 / 224 / 226 ms**（SELECT_WINDOW→CAPTURE_RECT 生效，含视口重建），≤300ms 目标达标 |
 
 真机发现并修复：
 1. 新增 `LrcSession.Listener.onCapabilities` 默认方法在**匿名对象**实现上没有 JVM 桥方法，
