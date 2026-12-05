@@ -32,6 +32,7 @@ export class AccountPrefs {
   private static readonly KEY_NAME: string = 'name';
   private static readonly KEY_DEVICE_ID: string = 'device_id';
   private static readonly KEY_PASSWORD: string = 'password';
+  private static readonly KEY_HOST_ALLOW: string = 'host_allow';
 
   private store: preferences.Preferences | null = null;
   private context: common.UIAbilityContext;
@@ -110,6 +111,23 @@ export class AccountPrefs {
       return;
     }
     await this.store.put(AccountPrefs.KEY_PASSWORD, password);
+    await this.store.flush();
+  }
+
+  /** 「允许被控」开关持久化：关掉 App/切后台再回来不再需要手动重开。 */
+  async savedHostAllow(): Promise<boolean> {
+    if (this.store === null) {
+      return false;
+    }
+    const v = await this.store.get(AccountPrefs.KEY_HOST_ALLOW, false);
+    return typeof v === 'boolean' ? (v as boolean) : false;
+  }
+
+  async saveHostAllow(allow: boolean): Promise<void> {
+    if (this.store === null) {
+      return;
+    }
+    await this.store.put(AccountPrefs.KEY_HOST_ALLOW, allow);
     await this.store.flush();
   }
 

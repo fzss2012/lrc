@@ -6,7 +6,9 @@
  *   - 首页：本机卡片 + 「我的其他电脑」列表（10 秒心跳刷新），状态文案与 Windows 面板一致
  *   - 串流页：Canvas 绘制远端画面（letterbox 缩放），顶部状态条，触摸回传输入
  */
-import { common } from '@kit.AbilityKit';
+import { common, wantAgent, WantAgent } from '@kit.AbilityKit';
+import { window } from '@kit.ArkUI';
+import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { image } from '@kit.ImageKit';
 import { AccountPrefs, SavedAccount } from '../net/AccountPrefs';
@@ -27,6 +29,8 @@ import { AccessibilityBridge } from '../net/AccessibilityBridge';
 import nativeEntry from 'libentry.so';
 
 const HEARTBEAT_MS: number = 10000;
+/** 领取被控授权后，主控端最多多久内要完成握手；超时视为客户端已放弃，释放会话。 */
+const HOST_GRANT_TIMEOUT_MS: number = 20000;
 
 /** 信令地址必须是 host:port。 */
 function EntryPoint_isBad(signal: string): boolean {
@@ -186,6 +190,14 @@ struct Index {
   @State hostGrantText: string = '';
   /** 直连（调试）参数折叠开关。 */
   @State hostDebugOpen: boolean = false;
+  /** 主控端是否已完成握手（用于识别「领取了授权但客户端已放弃」的僵尸会话）。 */
+  private hostConnected: boolean = false;
+  /** 领取授权的时间；0 = 当前没有待建立的被控会话。 */
+  private hostGrantAt: number = 0;
+  /** 被控期间保持屏幕常亮，避免手机息屏后投屏黑屏。 */
+  private screenKeptOn: boolean = false;
+  /** 被控期间的长时后台任务（0 = 未申请），避免切后台被冻结后主控端连不上。 */
+  private backgroundTaskId: number = 0;
 
   private host: LrcHost | null = null;
   private hostSink: AccessibilityInputSink = new AccessibilityInputSink();
@@ -230,6 +242,36 @@ struct Index {
   aboutToAppear(): void {
     this.boot();
     this.applyDebugExtras();
+  }
+
+  /** 页面从后台回到前台：立刻补一次心跳，避免被系统挂起期间错过主控端连接。 */
+  onPageShow(): void {
+    if (this.token.length > 0) {
+      if (this.heartbeatTimer < 0) {
+        this.startHeartbeat();
+      } else {
+        this.tickHeartbeat();
+      }
+    }
+  }
+
+  /** 启动/登录后自动恢复「允许被控」（上次退出时是开启状态才恢复）。 */
+  private async maybeResumeHost(): Promise<void> {
+    if (this.token.length === 0 || this.saved === null || this.hostRunning || this.hostAllow) {
+      return;
+    }
+    if (this.prefs === null) {
+      return;
+    }
+    try {
+      const auto = await this.prefs.savedHostAllow();
+      if (auto && !this.hostRunning) {
+        LrcLog.i('host: 自动恢复「允许被控」');
+        await this.startHost();
+      }
+    } catch (e) {
+      LrcLog.w('host: 读取被控开关失败 ' + (e as Error).message);
+    }
   }
 
   /** 启动参数里带了 lrc.signal 就自动直连（联调便捷入口，见 EntryAbility 注释）。 */
@@ -303,6 +345,7 @@ struct Index {
 
   aboutToDisappear(): void {
     this.stopHeartbeat();
+    this.stopContinuousTask();
     this.closeSession('页面关闭');
   }
 
@@ -332,6 +375,9 @@ struct Index {
           this.currentScreen = 'devices';
         }
         this.startHeartbeat();
+        if (!this.debugScreenLocked) {
+          this.maybeResumeHost();
+        }
       } else if (!this.debugScreenLocked && this.account.length > 0 && this.password.length > 0) {
         // 无可用 token（首登后 token 过期/被清）：用记住的账号密码静默登录
         LrcLog.i('boot: 使用记住的账号密码自动登录');
@@ -373,6 +419,7 @@ struct Index {
       await prefs.savePassword(this.password);
       this.currentScreen = 'devices';
       this.startHeartbeat();
+      this.maybeResumeHost();
     } catch (e) {
       const err = e as Error;
       LrcLog.e('login: 失败 name=' + err.name + ' msg=' + err.message + ' stack=' + (err.stack ?? ''));
@@ -450,6 +497,8 @@ struct Index {
       this.lastDevicesAt = Date.now();
       this.errorText = '';
       if (this.hostAllow) {
+        // 先清理「领取了授权但主控端已放弃/超时」的僵尸会话，否则会一直占着 target，新连接永远领不到
+        this.reapStaleHostSession(snap);
         this.acceptIncoming(snap);
       }
     } catch (e) {
@@ -614,6 +663,8 @@ struct Index {
     this.hostAllow = true;
     this.hostReady = true;
     this.hostRunning = true;
+    this.hostConnected = false;
+    this.hostGrantAt = 0;
     this.hostPeerText = '';
     this.hostStatsText = '';
     this.hostGrantText = '';
@@ -621,6 +672,13 @@ struct Index {
     this.hostSessionPath = '';
     this.hostStatus = '已上线账号被控，等待主控端…';
     LrcLog.i('host: 账号模式被控上线（allow/ready=1）');
+    if (this.prefs !== null) {
+      this.prefs.saveHostAllow(true).catch((e: BusinessError) => {
+        LrcLog.w('host: 保存被控开关失败 ' + e.message);
+      });
+    }
+    this.setKeepScreenOn(true);
+    this.startContinuousTask();
     // 立即心跳一次，让目录尽快把本机标成「可连接」
     this.tickHeartbeat();
   }
@@ -653,6 +711,8 @@ struct Index {
     this.host = host;
     this.hostRunning = true;
     this.hostStatus = '正在启动被控（直连调试）…';
+    this.setKeepScreenOn(true);
+    this.startContinuousTask();
     host.start();
   }
 
@@ -666,10 +726,19 @@ struct Index {
     this.hostGrantText = '';
     this.stopHostSession('用户停止被控');
     this.hostRunning = false;
+    this.hostConnected = false;
+    this.hostGrantAt = 0;
     this.hostPeerText = '';
     this.hostStatsText = '';
     this.hostAdaptiveText = '';
     this.hostStatus = '已停止被控';
+    this.setKeepScreenOn(false);
+    this.stopContinuousTask();
+    if (this.prefs !== null) {
+      this.prefs.saveHostAllow(false).catch((e: BusinessError) => {
+        LrcLog.w('host: 保存被控开关失败 ' + e.message);
+      });
+    }
     if (wasAccount) {
       // 立刻心跳一次：allow=0 会让目录删除 target=本机的会话（释放占用）
       this.tickHeartbeat();
@@ -692,6 +761,96 @@ struct Index {
       LrcLog.i('host: 停止会话（' + reason + '）');
       host.stop();
     }
+  }
+
+  /** 被控期间申请长时任务（dataTransfer）：切到后台/锁屏后 JS 心跳和 UDP 不会被系统冻结。 */
+  private async startContinuousTask(): Promise<void> {
+    if (this.backgroundTaskId !== 0) {
+      return;
+    }
+    try {
+      const ctx = getContext(this) as common.UIAbilityContext;
+      const info: wantAgent.WantAgentInfo = {
+        wants: [{
+          bundleName: 'art.twinasset.dsh',
+          abilityName: 'EntryAbility'
+        }],
+        actionType: wantAgent.OperationType.START_ABILITY,
+        requestCode: 0,
+        actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
+      };
+      const agent: WantAgent = await wantAgent.getWantAgent(info);
+      await backgroundTaskManager.startBackgroundRunning(ctx,
+        backgroundTaskManager.BackgroundMode.DATA_TRANSFER, agent);
+      this.backgroundTaskId = 1;
+      LrcLog.i('host: 已申请后台保活（长时任务 dataTransfer）');
+    } catch (e) {
+      const err = e as BusinessError;
+      LrcLog.w('host: 后台保活申请失败 code=' + err.code + ' msg=' + err.message);
+    }
+  }
+
+  private stopContinuousTask(): void {
+    if (this.backgroundTaskId === 0) {
+      return;
+    }
+    this.backgroundTaskId = 0;
+    const ctx = getContext(this) as common.UIAbilityContext;
+    backgroundTaskManager.stopBackgroundRunning(ctx).then(() => {
+      LrcLog.i('host: 已停止后台保活');
+    }).catch((e: BusinessError) => {
+      LrcLog.w('host: 停止后台保活失败 ' + e.message);
+    });
+  }
+
+  /**
+   * 清理僵尸被控会话：主控端 allocate 之后如果一直没完成握手（超时/客户端已取消/链路失败），
+   * 本机会一直占着 hostSessionId，导致 acceptIncoming 永远跳过新的连接请求
+   * （表现：Windows 一直"正在连接"，手机一直"等待主控端…"）。
+   */
+  private reapStaleHostSession(snap: DirectorySnapshot): void {
+    const sid = this.hostSessionId;
+    if (sid.length === 0) {
+      return;
+    }
+    if (this.hostConnected) {
+      return;
+    }
+    const still = snap.sessions.some((s: DirectorySession) => s.id === sid);
+    const timedOut = this.hostGrantAt > 0 && Date.now() - this.hostGrantAt > HOST_GRANT_TIMEOUT_MS;
+    if (still && !timedOut) {
+      return;
+    }
+    LrcLog.w('host: 清理未建立的会话 session=' + sid.substring(0, 8) +
+      ' still=' + still + ' timedOut=' + timedOut);
+    this.hostSessionId = '';
+    this.hostSessionPath = '';
+    this.hostGrantText = '';
+    this.hostGrantAt = 0;
+    this.hostConnected = false;
+    this.stopHostSession('会话未建立（超时或客户端已取消）');
+    this.hostStatus = this.hostAllow ? '等待下一次连接…' : '未启动';
+    if (still && this.token.length > 0) {
+      this.client.end(this.token, sid).catch((e: BusinessError) => {
+        LrcLog.w('host: 释放僵尸会话失败 ' + e.message);
+      });
+    }
+  }
+
+  /** 被控期间保持屏幕常亮（息屏后投屏会黑屏）；失败只记日志，不影响会话。 */
+  private setKeepScreenOn(on: boolean): void {
+    if (this.screenKeptOn === on) {
+      return;
+    }
+    this.screenKeptOn = on;
+    const ctx = getContext(this) as common.UIAbilityContext;
+    window.getLastWindow(ctx).then((win: window.Window) => {
+      win.setWindowKeepScreenOn(on).catch((e: BusinessError) => {
+        LrcLog.w('host: 设置屏幕常亮失败 ' + e.message);
+      });
+    }).catch((e: BusinessError) => {
+      LrcLog.w('host: 获取窗口失败 ' + e.message);
+    });
   }
 
   /** 心跳快照里看到 target=自己的 pending 会话 → /v1/incoming 领授权 → 启动被控。 */
@@ -741,6 +900,8 @@ struct Index {
     }
     this.hostSessionId = grant.id;
     this.hostSessionPath = '';
+    this.hostConnected = false;
+    this.hostGrantAt = Date.now();
     this.hostGrantText = '授权已领取（session=' + grant.id.substring(0, 8) + '…），建立链路…';
     this.hostError = '';
     const fps = Number.parseInt(this.hostFps, 10);
@@ -769,6 +930,8 @@ struct Index {
   }
 
   onHostPeer(peer: string, connected: boolean, path: string): void {
+    this.hostConnected = connected;
+    this.hostGrantAt = 0;
     if (connected) {
       this.hostPeerText = peer;
       this.hostSessionPath = path;
