@@ -19,6 +19,7 @@ mod path;
 mod session;
 mod stats;
 mod video;
+mod window;
 
 use std::net::TcpListener;
 use std::process::ExitCode;

@@ -66,6 +66,13 @@ class LrcSession(
         /** 握手完成；[path] 是本次实际使用的传输路径。 */
         fun onConnected(hello: ServerHello, path: Path)
 
+    /**
+     * 能力协商结果（HOST_CAPS，CAPABILITIES.md §3）。
+     *
+     * 默认空实现：老调用方不关心也能编译；UI 想显示"仅观看/协助"时覆盖它。
+     */
+    fun onCapabilities(caps: Caps) {}
+
         fun onDisplays(list: List<DisplayInfo>)
 
         /** 窗口列表下发（窗口模式规范 §5.2）。 */
@@ -106,6 +113,15 @@ class LrcSession(
     @Volatile
     private var windowModeSeen = false
 
+    /** 被控端能力（老被控端不发 HostCaps 时保持 null = legacy）。 */
+    @Volatile
+    var hostCaps: Caps? = null
+        private set
+
+    /** 被控端声明 VIEW_ONLY：只观看/协助，本端不发任何输入事件。 */
+    @Volatile
+    private var hostViewOnly = false
+
     /** 等待 CAPTURE_RECT 的窗口 id；null = 没有待确认的切换请求。 */
     @Volatile
     private var pendingWindowSelect: Long? = null
@@ -130,7 +146,14 @@ class LrcSession(
         closeQuietly()
     }
 
-    fun sendInput(event: InputEvent) = send(Proto.input(event))
+    fun sendInput(event: InputEvent) {
+        // VIEW_ONLY（Harmony 投屏/协助等）：隐藏键鼠入口等价于本地丢弃，不上传输入
+        if (hostViewOnly) {
+            Log.i("lrc", "对端声明 VIEW_ONLY，丢弃输入事件")
+            return
+        }
+        send(Proto.input(event))
+    }
 
     fun selectDisplay(index: Int) = send(Proto.selectDisplay(index))
 
@@ -171,6 +194,9 @@ class LrcSession(
             Log.i("lrc", "handshake ok, remote=" + hello.width + "x" + hello.height + ", path=" + l.path.wireName)
             status("已连接 " + hello.width + "x" + hello.height + " · " + l.path.wireName)
             main.post(Runnable { listener.onConnected(hello, l.path) })
+            // 能力协商（CAPABILITIES.md §3）：鉴权成功后先声明本端能力；
+            // 不声明视频/音频，被控端据此不启动编码器（不再需要 --video off）。
+            l.sendMessage(Proto.clientCaps(Proto.mobileControllerCaps()))
             l.sendMessage(Proto.requestFull())
             // 首帧率提示：桌面模式 60 会由对端 --fps 钳制，窗口模式下这是目标 60 fps
             l.sendMessage(Proto.frameRate(initialFrameRate))
@@ -269,12 +295,26 @@ class LrcSession(
                         if (first) listener.onWindowModeAvailable(true)
                     })
                 }
+                is Incoming.HostCaps -> onHostCaps(msg.caps)
                 is Incoming.CaptureRect -> onCaptureRect(link, msg.rect)
                 is Incoming.Displays -> main.post(Runnable { listener.onDisplays(msg.list) })
                 is Incoming.Ping -> send(Proto.pong(msg.tsMs))
                 is Incoming.SessionEnded -> throw EOFException("被控端结束了会话")
                 else -> Unit
             }
+        }
+    }
+
+    /** 处理 HOST_CAPS：记录能力 + VIEW_ONLY + 窗口入口可用性。 */
+    private fun onHostCaps(caps: Caps) {
+        hostCaps = caps
+        hostViewOnly = caps.viewOnly
+        Log.i("lrc", "能力协商：host=" + caps)
+        main.post(Runnable { listener.onCapabilities(caps) })
+        if (!caps.windowMode) {
+            // 被控端明确说不支持窗口模式：不必再等 WINDOW_LIST 的 1 秒探测
+            main.remove(windowCapabilityCheck)
+            main.post(Runnable { listener.onWindowModeAvailable(false) })
         }
     }
 

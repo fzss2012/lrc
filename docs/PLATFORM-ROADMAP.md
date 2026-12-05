@@ -38,14 +38,16 @@
 5. **自用也要安全**：目录 TLS、HMAC、token 不落日志；媒体加密按“是否外部分享”决策。
 6. **单人可持续**：每个阶段只开 2–3 条主线，避免同时铺开三端大功能。
 
-## 1. 当前基线（2026-12-05）
+## 1. 当前基线（2026-12-05，Phase 0 收口后）
 
 - 单仓已完成：crates/ + apps/pico + apps/harmony + spec/ + docs/。
 - 协议：v1；0x08/0x09 caps 与 0x33–0x36 窗口消息已进 lrc-proto，单测通过。
-- Rust：Windows 被控/主控/面板/relay/目录/视频/音频最完整；窗口 host 未实现。
-- PICO：主控端，账号+relay 真实验证；窗口客户端已有；视频/音频未做。
-- HarmonyOS：主控 + 投屏/协助；窗口客户端已有；账号未真实验证；视频/音频未做。
-- 工程：单仓已推送；CI、conformance、发布矩阵尚未落地。
+- Rust：Windows 被控/主控/面板/relay/目录/视频/音频最完整；**Windows 窗口 host C1–C7（W-A）已实现**；
+  host/client 已接能力协商（老客户端 legacy 兼容）。
+- PICO：主控端，账号+relay 真实验证；窗口客户端 + caps 已接；视频/音频未做；真机窗口联调待做。
+- HarmonyOS：主控 + 投屏/协助；窗口客户端 + caps 已接；账号未真实验证；视频/音频未做。
+- 工程：**CI（Rust Win/Ubuntu、PICO、向量同步、Harmony self-hosted）与 conformance 已落地**；
+  **0.2.0-rc 打包脚本与发布说明已落地**（PICO/Harmony 产物依赖本机工具链）。
 
 ## 2. 平台角色矩阵
 
@@ -91,6 +93,31 @@
 - 主分支无未提交 WIP。
 
 风险：窗口枚举/裁剪的 Windows 细节（DPI、最小化、跨屏、UWP）可能超 2 周；先做 W-A，不碰 W-B。
+
+#### Phase 0 实施状态（2026-12-05）
+
+| 交付 | 状态 | 证据 |
+|---|---|---|
+| 1. Rust host/client 接 caps | ✅ Windows | lrc-proto caps 语义（legacy/交集/VIEW_ONLY）、lrc-host 300ms 收 ClientCaps + HostCaps 回包 + 媒体/窗口门控、lrc-client 发 caps/收 HostCaps/VIEW_ONLY 丢弃输入 |
+| 2. Rust host 窗口 C1–C7（W-A） | ✅ Windows | crates/lrc-host/src/window.rs（枚举/稳定 id/节流/视口状态机）+ session 集成；GDI 补 FULL 保证 C2；窗口模式仅块模式 |
+| 3. PICO/Harmony 真实 host 窗口联调 | ⏳ 待真机 | 客户端侧窗口 UI + caps 已接；缺真机验收数据（本机无 PICO/Harmony 设备） |
+| 4. CI Rust Win/Ubuntu + PICO + Harmony | ✅ 配置完成 | .github/workflows/ci.yml + harmony-nightly.yml；Harmony 走 self-hosted（本机无工具链） |
+| 5. conformance（caps + 窗口 + HMAC） | ✅ | spec/vectors 33 条 + crates/lrc-conformance + PICO 单测读文件 + Harmony 生成常量；三端同源 |
+| 6. 0.2.0-rc 发布（三端） | 🟡 部分 | scripts/release.ps1 + RELEASES.md；desktop 产物本机可出，PICO/Harmony 依赖本机工具链（缺失则 SKIP） |
+
+验收对照：
+
+- 老客户端连新 host：只块模式、不崩 → ✅（window-probe --legacy 5 项 + Rust 单测）。
+- 新 PICO/Harmony 连新 host：窗口列表→选择→全帧→输入 origin → 🟡 协议侧全链路已用 Rust 探针验证 17 项；
+  真机联调待做（C1–C7 客户端实现已在 PICO/Harmony 仓库侧）。
+- 三端 conformance 全绿 → ✅ Rust + PICO 本机执行；Harmony 依赖 self-hosted CI。
+- 主分支无未提交 WIP → 发布前保持干净（0.2.0-rc.1 提交）。
+
+已知偏差与后续：
+
+- Linux 被控端（lrc-host-linux）尚未接 caps/窗口：Phase 0 只要求 Windows 被控端（风险表也指出 Windows 细节优先），Linux 排 Phase 1 主线 C。
+- 桌面主控端未实现窗口选择 UI，因此不声明 WINDOW_MODE（契约允许）；PICO/Harmony 是窗口模式的主客户端。
+- Windows 窗口细节（UWP/跨屏/DPI）按 W-A 语义交付：被遮挡时看到遮挡内容、跨屏窗口标记不可选。
 
 ### Phase 1：可用（2027-01–03，10–12 周）
 

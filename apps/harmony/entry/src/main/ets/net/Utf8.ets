@@ -5,10 +5,12 @@
  *   1. 协议层可以在 PC 本地单测（@kit.ArkTS 在本地测试环境不可用）
  *   2. 热路径少一次 kit 调用
  *
- * 只实现 UTF-8 与 UTF-16 的互相转换，非法序列用 U+FFFD 替换（与常见实现一致）。
+ * decode 是**严格**的：非法序列抛错（与 lrc-proto 的 Rust 实现、PICO 的 Kotlin 实现一致），
+ * 不允许静默替换成 U+FFFD，否则三端对同一个窗口列表的行为会漂移
+ * （conformance 向量 invalid-window-list-title-utf8 覆盖这一点）。
  */
 export class Utf8 {
-  /** UTF-8 字节 → JS 字符串。 */
+  /** UTF-8 字节 → JS 字符串；非法序列抛 Error。 */
   static decode(bytes: Uint8Array): string {
     let out = '';
     let i = 0;
@@ -20,26 +22,67 @@ export class Utf8 {
         i += 1;
         continue;
       }
-      let cp = 0xFFFD;
-      let len = 1;
-      if ((b0 & 0xe0) === 0xc0 && i + 1 < n) {
-        cp = ((b0 & 0x1f) << 6) | (bytes[i + 1] & 0x3f);
+      let cp = -1;
+      let len = 0;
+      if (b0 >= 0xc2 && b0 <= 0xdf) {
+        if (i + 1 >= n) {
+          throw new Error('UTF-8 不完整（2 字节序列被截断）');
+        }
+        const b1 = bytes[i + 1];
+        if ((b1 & 0xc0) !== 0x80) {
+          throw new Error('UTF-8 非法续字节');
+        }
+        cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f);
         len = 2;
-      } else if ((b0 & 0xf0) === 0xe0 && i + 2 < n) {
-        cp = ((b0 & 0x0f) << 12) | ((bytes[i + 1] & 0x3f) << 6) | (bytes[i + 2] & 0x3f);
+      } else if (b0 >= 0xe0 && b0 <= 0xef) {
+        if (i + 2 >= n) {
+          throw new Error('UTF-8 不完整（3 字节序列被截断）');
+        }
+        const b1 = bytes[i + 1];
+        const b2 = bytes[i + 2];
+        if ((b2 & 0xc0) !== 0x80) {
+          throw new Error('UTF-8 非法续字节');
+        }
+        let lo = 0x80;
+        let hi = 0xbf;
+        if (b0 === 0xe0) {
+          lo = 0xa0; // 拒绝 overlong
+        } else if (b0 === 0xed) {
+          hi = 0x9f; // 拒绝 UTF-16 代理区
+        }
+        if (b1 < lo || b1 > hi) {
+          throw new Error('UTF-8 非法 3 字节序列');
+        }
+        cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f);
         len = 3;
-      } else if ((b0 & 0xf8) === 0xf0 && i + 3 < n) {
-        cp = ((b0 & 0x07) << 18) | ((bytes[i + 1] & 0x3f) << 12) |
-             ((bytes[i + 2] & 0x3f) << 6) | (bytes[i + 3] & 0x3f);
+      } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+        if (i + 3 >= n) {
+          throw new Error('UTF-8 不完整（4 字节序列被截断）');
+        }
+        const b1 = bytes[i + 1];
+        const b2 = bytes[i + 2];
+        const b3 = bytes[i + 3];
+        if ((b2 & 0xc0) !== 0x80 || (b3 & 0xc0) !== 0x80) {
+          throw new Error('UTF-8 非法续字节');
+        }
+        let lo = 0x80;
+        let hi = 0xbf;
+        if (b0 === 0xf0) {
+          lo = 0x90; // 拒绝 overlong
+        } else if (b0 === 0xf4) {
+          hi = 0x8f; // 拒绝 > U+10FFFF
+        }
+        if (b1 < lo || b1 > hi) {
+          throw new Error('UTF-8 非法 4 字节序列');
+        }
+        cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f);
         len = 4;
-      }
-      if (cp > 0x10ffff) {
-        cp = 0xFFFD;
+      } else {
+        throw new Error('UTF-8 非法起始字节: 0x' + b0.toString(16));
       }
       if (cp <= 0xffff) {
         out += String.fromCharCode(cp);
       } else {
-        // 补充平面：转代理对
         const v = cp - 0x10000;
         out += String.fromCharCode(0xd800 + (v >> 10), 0xdc00 + (v & 0x3ff));
       }
@@ -50,7 +93,6 @@ export class Utf8 {
 
   /** JS 字符串 → UTF-8 字节。 */
   static encode(text: string): Uint8Array {
-    // 先估长度，避免多次扩容
     const out: number[] = [];
     for (let i = 0; i < text.length; i++) {
       let cp = text.charCodeAt(i);

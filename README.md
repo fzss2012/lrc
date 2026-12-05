@@ -75,3 +75,24 @@ scripts\measure-phase.ps1 -Mode typing -HostDisplay 1           # 办公场景�
 target\release\capture-probe.exe --display 1 --seconds 3 --timeout 0
 cargo run --release -p lrc-bench -- --frames 120
 ```
+## Phase 0（地基收口）状态
+
+> 完整交付/验收/未完成项见 [RELEASES.md](RELEASES.md)（0.2.0-rc.1）与 [docs/PLATFORM-ROADMAP.md](docs/PLATFORM-ROADMAP.md) §4。
+
+已完成（2026-12-05）：
+
+- **能力协商**：Rust host/client、PICO、Harmony 全部接入 ClientCaps/HostCaps；老客户端按 legacy 走块模式，移动端不再需要被控端加 `--video off`。
+- **窗口模式被控端 C1–C7（W-A 裁剪式）**：Windows lrc-host 支持 WindowList/SelectWindow/CaptureRect/FrameRate + 输入 origin；PICO/Harmony 客户端侧已有窗口 UI（真机联调待做）。
+- **conformance**：spec/vectors/ 是唯一事实来源，三端读取同一组向量（Rust 校验器 + PICO JVM 测试 + Harmony 生成常量）。
+- **CI**：.github/workflows/ci.yml（Rust Windows 全量 / Ubuntu 共享核心、PICO JDK17、向量同步、self-hosted 窗口实机）。
+- **发布**：scripts/release.ps1 生成 desktop/pico/harmony 三个 0.2.0-rc 产物 + SHA256SUMS + 发布说明。
+
+验证命令：
+
+```powershell
+cargo test --workspace
+cargo run -p lrc-conformance -- verify --dir spec/vectors
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-window-host.ps1      # 真实桌面：C1–C7 + 老客户端兼容
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1 -Version 0.2.0-rc.1
+```
+

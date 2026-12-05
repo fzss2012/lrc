@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,8 +11,9 @@ use lrc_capture::cursor::CursorWatcher;
 use lrc_capture::{CaptureError, Capturer, Frame, FrameView, MoveRect, ScreenInfo};
 use lrc_codec::{self, Options};
 use lrc_proto::{
-    auth_reason, frame_flags, AuthResult, BlockEntry, ClientHello, CursorPos, CursorShape,
-    DisplayInfo, Grid, Message, Pong, Rect, ServerHello, VideoFrame, PROTO_VERSION,
+    audio_bits, auth_reason, codec_bits, feature_bits, frame_flags, legacy_peer_caps, AuthResult,
+    BlockEntry, Caps, ClientHello, CursorPos, CursorShape, DisplayInfo, Grid, Message,
+    NegotiatedCaps, Pong, Rect, ServerHello, VideoFrame, PROTO_VERSION,
 };
 use lrc_transport::link::{LinkReader, LinkWriter};
 use lrc_transport::account::{self, Role};
@@ -24,6 +25,7 @@ use crate::cli::Args;
 use crate::input;
 use crate::stats::{self, Stats};
 use crate::video::{Mode, ModeEvent, ModeSwitch, VideoCounters, VideoPipeline};
+use crate::window::{crop_bgra, map_dirty_rects, RectI, WindowHost, WindowTick};
 
 /// 块边长（DESIGN §0：64×64 块）。
 const BLOCK_SIZE: u16 = 64;
@@ -110,6 +112,14 @@ pub(crate) struct Shared {
     origin_y: AtomicI32,
     /// 客户端请求切换显示输出（-1 = 无请求）
     select_display: AtomicI32,
+    /// 客户端请求选择窗口（i64::from(id)；-1 = 无请求；窗口模式关闭时不会置位）
+    select_window: AtomicI64,
+    /// 客户端请求刷新窗口列表（SELECT_WINDOW 0xFFFFFFFF）
+    window_refresh: AtomicBool,
+    /// 客户端 FRAME_RATE(0x36) 提示（0 = 未收到；会话内取最后一次）
+    frame_rate_hint: AtomicU32,
+    /// 本次协商是否开了窗口模式（决定 reader 线程是否接受 SelectWindow）
+    window_mode: AtomicBool,
     /// 最近一次收到对端任何消息的时刻（会话内毫秒）。
     ///
     /// TCP 路径没有 UDP 那样的 keepalive + DEAD_AFTER：对端机器休眠、NAT/防火墙
@@ -156,6 +166,10 @@ impl Shared {
             origin_x: AtomicI32::new(origin.0),
             origin_y: AtomicI32::new(origin.1),
             select_display: AtomicI32::new(-1),
+            select_window: AtomicI64::new(-1),
+            window_refresh: AtomicBool::new(false),
+            frame_rate_hint: AtomicU32::new(0),
+            window_mode: AtomicBool::new(false),
             last_peer_ms: AtomicU64::new(0),
             peer_seen: AtomicBool::new(false),
             integrity,
@@ -353,6 +367,48 @@ impl Shared {
             u8::try_from(v).ok()
         }
     }
+
+    /// 接收线程登记「客户端要选/切窗口」。
+    fn request_window(&self, id: u32) {
+        self.select_window.store(i64::from(id), Ordering::Relaxed);
+    }
+
+    /// 采集线程取走窗口选择请求（None = 无）。
+    fn take_window_request(&self) -> Option<u32> {
+        let v = self.select_window.swap(-1, Ordering::Relaxed);
+        if v < 0 {
+            None
+        } else {
+            u32::try_from(v).ok()
+        }
+    }
+
+    /// 接收线程登记「客户端要刷新窗口列表」。
+    fn request_window_refresh(&self) {
+        self.window_refresh.store(true, Ordering::Relaxed);
+    }
+
+    fn take_window_refresh(&self) -> bool {
+        self.window_refresh.swap(false, Ordering::Relaxed)
+    }
+
+    /// 接收线程记下客户端的 FRAME_RATE 提示（0 忽略）。
+    fn note_frame_rate(&self, fps: u16) {
+        self.frame_rate_hint.store(u32::from(fps), Ordering::Relaxed);
+    }
+
+    /// 客户端帧率提示（0 = 没收到）。按 --fps 钳制在使用处做。
+    fn frame_rate_hint(&self) -> u32 {
+        self.frame_rate_hint.load(Ordering::Relaxed)
+    }
+
+    fn set_window_mode(&self, on: bool) {
+        self.window_mode.store(on, Ordering::Relaxed);
+    }
+
+    fn window_mode(&self) -> bool {
+        self.window_mode.load(Ordering::Relaxed)
+    }
 }
 
 /// 握手期的拒绝原因。
@@ -544,11 +600,31 @@ pub fn run(
     if shared.stop() || shared.send(&accepted.encode()).is_err() {
         return Ok(());
     }
+
+    // ---- 能力协商（CAPABILITIES.md §3）：先收 ClientCaps，再回 HostCaps ----
+    // 客户端在收到 AuthResult 后才发 ClientCaps；300ms 内没收到按 legacy 处理。
+    // 协商期间到达的其他消息（老客户端的 RequestFull 等）原样留给接收线程。
+    let (client_caps, pending) = await_client_caps(&mut reader, CAPS_WAIT);
+    let caps = negotiate(args, client_caps);
+    if client_caps.is_some() {
+        let host_caps = local_caps(args);
+        let payload = Message::HostCaps(host_caps).encode();
+        if shared.stop() || shared.send(&payload).is_err() {
+            return Ok(());
+        }
+        log::info!("{}", caps_summary(host_caps, client_caps, caps));
+    } else {
+        log::info!(
+            "未收到 ClientCaps（legacy 客户端）：块模式 + 多屏，窗口/视频/音频关闭（CAPABILITIES.md §4）"
+        );
+    }
+    shared.set_window_mode(caps.window_mode());
     log::info!(
-        "客户端已鉴权，开始推流（视频通道 --video={}，{}kbps，{}fps 上限）",
+        "客户端已鉴权，开始推流（视频通道 --video={}，{}kbps，{}fps 上限；窗口模式={}）",
         args.video.label(),
         args.video_bitrate / 1000,
-        args.video_max_fps
+        args.video_max_fps,
+        if caps.window_mode() { "开" } else { "关" }
     );
 
     // 显示输出列表：客户端据此做"切换显示器"菜单（之后会回 SelectDisplay）
@@ -576,15 +652,52 @@ pub fn run(
         Err(e) => log::warn!("枚举显示输出失败，跳过 DisplayList：{e}"),
     }
 
+    // 窗口模式（C1：鉴权后 1 秒内先下发一次 WindowList，客户端据此判定支持）
+    let mut window_host = if caps.window_mode() {
+        let mut host = WindowHost::new(display_rect(&info));
+        let tick = host.tick(Instant::now());
+        if let Some(list) = tick.list {
+            let n = list.len();
+            match shared.send(&Message::WindowList(list).encode()) {
+                Ok(()) => log::info!("已下发 WindowList（{n} 个可投送窗口）"),
+                Err(e) => log::warn!("发送 WindowList 失败：{e}"),
+            }
+        }
+        Some(host)
+    } else {
+        None
+    };
+
     // 会话期间：写端保留超时（对端不读时不能永久阻塞）；
     // 读端用 200ms 轮询式 recv_timeout（TCP/UDP 同一套语义，见 reader_loop）
-    // 视频通道：会话建立时创建编码器 + 预热探测（失败就一直用块模式，不重试）
-    let pipeline = crate::video::start(args, info.width, info.height, Arc::clone(&shared));
-    // 音频通道（M3）：独立线程；设备/编码器不可用就告警一次并永久关闭
-    let mut audio_pipe = if args.audio {
+    // 视频通道：会话建立时创建编码器 + 预热探测（失败就一直用块模式，不重试）。
+    // 按协商结果门控：客户端没声明视频能力（移动端当前就是这样）就不启动编码器，
+    // 这样移动端不再需要给被控端加 --video off（CAPABILITIES.md §3）。
+    let pipeline = if video_allowed(args, &caps) {
+        crate::video::start(
+            args,
+            info.width,
+            info.height,
+            Arc::clone(&shared),
+            caps.supports_codec(codec_bits::H264),
+            caps.supports_codec(codec_bits::HEVC),
+        )
+    } else {
+        log::info!(
+            "视频通道按能力协商关闭（客户端未声明 H.264/HEVC 或 --video off），块模式兜底"
+        );
+        None
+    };
+    // 音频通道（M3）：独立线程；设备/编码器不可用就告警一次并永久关闭。
+    // 只有双向都声明 AUDIO_OPUS 才启动（legacy 客户端按 CAPABILITIES.md §4 不支持音频）。
+    let mut audio_pipe = if args.audio && caps.audio_opus() {
         crate::audio::start(Arc::clone(&shared))
     } else {
-        log::info!("音频通道被 --audio off 关闭");
+        if args.audio {
+            log::info!("音频通道按能力协商关闭（客户端未声明 AUDIO_OPUS）");
+        } else {
+            log::info!("音频通道被 --audio off 关闭");
+        }
         None
     };
 
@@ -593,7 +706,7 @@ pub fn run(
         let sh = Arc::clone(&shared);
         std::thread::Builder::new()
             .name("lrc-host-recv".to_string())
-            .spawn(move || reader_loop(reader, sh, managed_session))
+            .spawn(move || reader_loop(reader, sh, managed_session, pending))
     };
     let handle = match spawned {
         Ok(h) => h,
@@ -613,6 +726,7 @@ pub fn run(
         pipeline,
         path,
         integrity,
+        window_host.take(),
     );
 
     // 音频通道收尾 + 统计
@@ -643,6 +757,129 @@ pub fn run(
         log::info!("会话结束：服务端主动关闭");
     }
     result
+}
+
+/// 能力协商等待上限：客户端 300ms 内没等到 HostCaps 会回退 legacy
+/// （CAPABILITIES.md §3），被控端这边对称地等 300ms 收 ClientCaps。
+const CAPS_WAIT: Duration = Duration::from_millis(300);
+
+/// 等客户端的 ClientCaps；协商期间到达的其他消息原样留下给接收线程。
+///
+/// 典型老客户端鉴权成功后立刻发 RequestFull：这里必须把它带走而不是丢掉，
+/// 否则首帧同步会晚一拍。
+fn await_client_caps(reader: &mut LinkReader, timeout: Duration) -> (Option<Caps>, Vec<Vec<u8>>) {
+    let deadline = Instant::now() + timeout;
+    let mut pending: Vec<Vec<u8>> = Vec::new();
+    let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return (None, pending);
+        }
+        match reader.recv_timeout(&mut buf, left) {
+            Ok(Some(n)) => match Message::decode(&buf[..n]) {
+                Ok(Message::ClientCaps(caps)) => {
+                    return (Some(caps), pending);
+                }
+                Ok(other) => {
+                    log::debug!(
+                        "能力协商窗口内收到 type=0x{:02x}，暂存给接收线程",
+                        other.msg_type()
+                    );
+                    pending.push(buf[..n].to_vec());
+                }
+                Err(e) => log::warn!("能力协商窗口内消息解码失败（丢弃）：{e}"),
+            },
+            // LinkReader 的语义：真超时才会返回 Ok(None)
+            Ok(None) => return (None, pending),
+            Err(e) => {
+                log::warn!("能力协商窗口内读失败：{e}");
+                return (None, pending);
+            }
+        }
+    }
+}
+
+/// 被控端本端能力（CAPABILITIES.md §2）。
+fn local_caps(args: &Args) -> Caps {
+    let mut features = feature_bits::WINDOW_MODE
+        | feature_bits::MULTI_DISPLAY
+        | feature_bits::KEYBOARD
+        | feature_bits::IME
+        | feature_bits::FRAME_RATE_HINT;
+    let mut codec_mask = codec_bits::BLOCKS;
+    match args.video {
+        crate::cli::VideoChoice::Off => {}
+        crate::cli::VideoChoice::H264 => {
+            features |= feature_bits::VIDEO_H264;
+            codec_mask |= codec_bits::H264;
+        }
+        crate::cli::VideoChoice::Hevc => {
+            features |= feature_bits::VIDEO_HEVC;
+            codec_mask |= codec_bits::HEVC;
+        }
+        crate::cli::VideoChoice::Auto => {
+            features |= feature_bits::VIDEO_H264 | feature_bits::VIDEO_HEVC;
+            codec_mask |= codec_bits::H264 | codec_bits::HEVC;
+        }
+    }
+    let mut audio_mask = 0;
+    if args.audio {
+        features |= feature_bits::AUDIO_OPUS;
+        audio_mask = audio_bits::OPUS;
+    }
+    Caps {
+        features,
+        max_fps: u16::try_from(args.fps).unwrap_or(u16::MAX),
+        max_block_size: BLOCK_SIZE,
+        codec_mask,
+        audio_mask,
+    }
+}
+
+/// 本端能力与对端能力的交集；对端没发 caps 时按 legacy 默认值（CAPABILITIES.md §4）。
+fn negotiate(args: &Args, peer: Option<Caps>) -> NegotiatedCaps {
+    NegotiatedCaps::intersect(local_caps(args), peer.unwrap_or_else(legacy_peer_caps))
+}
+
+/// 视频通道是否可用：配置允许 且 客户端声明了对应编码能力。
+fn video_allowed(args: &Args, caps: &NegotiatedCaps) -> bool {
+    match args.video {
+        crate::cli::VideoChoice::Off => false,
+        crate::cli::VideoChoice::H264 => {
+            caps.supports(feature_bits::VIDEO_H264) && caps.supports_codec(codec_bits::H264)
+        }
+        crate::cli::VideoChoice::Hevc => {
+            caps.supports(feature_bits::VIDEO_HEVC) && caps.supports_codec(codec_bits::HEVC)
+        }
+        crate::cli::VideoChoice::Auto => caps.preferred_video_codec() != 0,
+    }
+}
+
+/// 协商结果摘要（一行，进日志方便排障）。
+fn caps_summary(local: Caps, peer: Option<Caps>, n: NegotiatedCaps) -> String {
+    let peer = peer.unwrap_or_else(legacy_peer_caps);
+    format!(
+        "能力协商：features=0x{:x}/0x{:x}→0x{:x}（窗口={} 多屏={} 视频={} 音频={} VIEW_ONLY={}）\
+         fps上限={} 块边长={} codec=0x{:x} audio=0x{:x}",
+        local.features,
+        peer.features,
+        n.features,
+        n.window_mode(),
+        n.supports(feature_bits::MULTI_DISPLAY),
+        n.preferred_video_codec(),
+        n.audio_opus(),
+        n.view_only(),
+        n.max_fps,
+        n.max_block_size,
+        n.codec_mask,
+        n.audio_mask
+    )
+}
+
+/// 采集输出在虚拟桌面里的矩形（窗口视口的桌面模式边界）。
+fn display_rect(info: &ScreenInfo) -> RectI {
+    RectI::new(info.origin_x, info.origin_y, info.width, info.height)
 }
 
 struct ActiveReport<'a> {
@@ -676,6 +913,32 @@ fn open_capturer(display: usize) -> Result<(Capturer, ScreenInfo), CaptureError>
     let capturer = Capturer::new(display, 0)?;
     let info = capturer.info();
     Ok((capturer, info))
+}
+
+/// 同步抓一帧视口像素（GDI BitBlt），构造拥有数据的 Frame。
+///
+/// 用途：C2 要求 CaptureRect 之后紧跟一帧 FULL，但 DXGI 在静止桌面上可能很长时间
+/// 没有新帧；这里直接截屏补一帧（坐标是虚拟桌面物理像素）。
+fn grab_viewport_frame(vp: &RectI) -> Option<Frame> {
+    match lrc_capture::grab_region(vp.x, vp.y, vp.w, vp.h) {
+        Ok(bgra) => {
+            let ts_ms = unsafe { GetTickCount64() };
+            Some(Frame {
+                width: vp.w,
+                height: vp.h,
+                stride: vp.w as usize * 4,
+                bgra,
+                dirty: Vec::new(),
+                moves: Vec::new(),
+                full: true,
+                ts_ms,
+            })
+        }
+        Err(e) => {
+            log::warn!("视口切换后同步抓帧失败：{e}（等下一帧 DXGI 兜底）");
+            None
+        }
+    }
 }
 
 /// 等 ClientHello 并检查协议版本。
@@ -756,9 +1019,19 @@ fn await_auth(
 }
 
 /// 接收线程：阻塞读，直到对端关闭或主线程 shutdown。
-fn reader_loop(mut reader: LinkReader, shared: Arc<Shared>, managed: bool) {
+fn reader_loop(
+    mut reader: LinkReader,
+    shared: Arc<Shared>,
+    managed: bool,
+    pending: Vec<Vec<u8>>,
+) {
     let is_tcp = matches!(&reader, LinkReader::Tcp(_));
     let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024);
+    // 能力协商窗口里攒下的消息（老客户端的 RequestFull 等）按原顺序先处理，
+    // 否则首帧同步会晚一拍。
+    for payload in pending {
+        handle_incoming(&payload, &shared);
+    }
     loop {
         if shared.stop() {
             break;
@@ -858,6 +1131,29 @@ fn handle_incoming(payload: &[u8], shared: &Shared) {
         Message::SelectDisplay(sel) => {
             log::info!("客户端请求切换显示输出 → #{}", sel.index);
             shared.request_display(sel.index);
+        }
+        Message::SelectWindow(sel) => {
+            if shared.window_mode() {
+                log::info!(
+                    "客户端请求选择窗口 id={}（0=整桌面，0xFFFFFFFF=刷新列表）",
+                    sel.id
+                );
+                if sel.id == lrc_proto::WINDOW_REFRESH {
+                    shared.request_window_refresh();
+                } else {
+                    shared.request_window(sel.id);
+                }
+            } else {
+                log::debug!("忽略 SelectWindow（本次会话未协商窗口模式）");
+            }
+        }
+        Message::FrameRate(fr) => {
+            log::info!("客户端帧率提示 {}fps（按本机 --fps 钳制）", fr.fps);
+            shared.note_frame_rate(fr.fps);
+        }
+        Message::ClientCaps(caps) => {
+            // 正常情况下 run() 已完成协商；迟到/重复的声明只记一条调试日志。
+            log::debug!("忽略迟到的 ClientCaps features=0x{:08x}", caps.features);
         }
         Message::Ping(ping) => {
             // 收到客户端任何一条消息都算「对端还活着」（B4：TCP 没有 RST 的那种静默失联）
@@ -1277,6 +1573,49 @@ fn refresh_cache_from_view(cached: &mut Option<Arc<Frame>>, view: &FrameView<'_>
     }));
 }
 
+/// 窗口模式：把裁剪后的视口像素刷进整帧缓存（RequestFull 静止兜底用）。
+///
+/// 与 refresh_cache_from_view 的区别：尺寸/行距按视口而不是整屏，避免裁后缓存
+/// 与客户端帧空间不一致（会导致补帧尺寸错误）。
+fn refresh_cache_from_crop(
+    cached: &mut Option<Arc<Frame>>,
+    vp: RectI,
+    bgra: &[u8],
+    ts_ms: u64,
+    full: bool,
+) {
+    let stride = vp.w as usize * 4;
+    let need = stride.saturating_mul(vp.h as usize);
+    if need == 0 || bgra.len() < need {
+        return;
+    }
+    if let Some(arc) = cached.as_mut() {
+        if let Some(f) = Arc::get_mut(arc) {
+            if f.bgra.len() == need {
+                f.bgra.copy_from_slice(&bgra[..need]);
+                f.width = vp.w;
+                f.height = vp.h;
+                f.stride = stride;
+                f.full = full;
+                f.ts_ms = ts_ms;
+                f.dirty.clear();
+                f.moves.clear();
+                return;
+            }
+        }
+    }
+    *cached = Some(Arc::new(Frame {
+        width: vp.w,
+        height: vp.h,
+        stride,
+        bgra: bgra[..need].to_vec(),
+        dirty: Vec::new(),
+        moves: Vec::new(),
+        full,
+        ts_ms,
+    }));
+}
+
 /// 把缩放结果放进一个可复用的 Frame（避免每帧重新分配几 MB）。
 fn prepare_scaled_frame(scaled: &mut Option<Frame>, src: &Pixels<'_>, scale: f32) -> Option<(u32, u32)> {
     let (sw, sh) = scaled_dims(src.width, src.height, scale);
@@ -1365,6 +1704,7 @@ fn capture_loop(
     pipeline: Option<VideoPipeline>,
     path: &'static str,
     integrity: crate::integrity::Integrity,
+    window: Option<WindowHost>,
 ) -> Result<(), String> {
     let mut track = Track::new(info.width, info.height)
         .ok_or_else(|| format!("采集尺寸非法 {}x{}", info.width, info.height))?;
@@ -1375,7 +1715,7 @@ fn capture_loop(
     // 块模式节拍（--budget-bps 时会被控制器往下调，--fps 仍是硬上限）
     let mut frame_interval = Duration::from_secs_f64(1.0 / f64::from(args.fps.max(1)));
     // 视频模式不跟随 --fps，单独按 --video-max-fps 采集
-    let video_interval = Duration::from_secs_f64(1.0 / f64::from(args.video_max_fps.max(1)));
+    let mut video_interval = Duration::from_secs_f64(1.0 / f64::from(args.video_max_fps.max(1)));
     let session_start = Instant::now();
 
     let mut seq: u32 = 0;
@@ -1432,6 +1772,14 @@ fn capture_loop(
     let mut pending_reopen: Option<CaptureError> = None;
     // 整帧缓存上次刷新的时刻（RequestFull 静止兜底用，别每帧都拷）
     let mut last_cache_copy = Instant::now() - CACHE_REFRESH;
+    // ---- 窗口模式（W-A 裁剪式）----
+    // None = 本次会话没协商窗口模式；Some = 已协商（C1 已在 run() 里发过首次列表）。
+    let mut window = window;
+    // 复用缓冲：裁剪后的视口像素 + 映射到视口空间的脏矩形
+    let mut crop_buf: Vec<u8> = Vec::new();
+    let mut crop_dirty: Vec<Rect> = Vec::new();
+    // 当前生效的窗口视口（桌面坐标）；None = 桌面模式
+    let mut window_viewport: Option<RectI> = None;
 
 
     log::info!(
@@ -1468,6 +1816,12 @@ fn capture_loop(
                         let mapping = DisplayMapping::from_screen(cur_display, &fresh_info);
                         cursor.set_mapping(mapping, 1.0);
                         shared.set_origin(mapping.origin);
+                        if let Some(host) = window.as_mut() {
+                            let mut fresh = WindowHost::new(display_rect(&fresh_info));
+                            fresh.announce_desktop();
+                            *host = fresh;
+                            window_viewport = None;
+                        }
                         reopen_failures = 0;
                         force_full = true;
                         track.scan_all = true;
@@ -1503,6 +1857,12 @@ fn capture_loop(
                     let mapping = DisplayMapping::from_screen(cur_display, &fresh_info);
                     cursor.set_mapping(mapping, 1.0);
                     shared.set_origin(mapping.origin);
+                    if let Some(host) = window.as_mut() {
+                        let mut fresh = WindowHost::new(display_rect(&fresh_info));
+                        fresh.announce_desktop();
+                        *host = fresh;
+                        window_viewport = None;
+                    }
                     reopen_failures = 0;
                     log::info!(
                         "采集器已重建 {}x{} origin=({}, {})",
@@ -1556,6 +1916,13 @@ fn capture_loop(
                             }
                         }
                         force_full = true;
+                        // 窗口枚举是按显示输出做的：切屏后重建窗口运行时，并显式回桌面视口
+                        if let Some(host) = window.as_mut() {
+                            let mut fresh = WindowHost::new(display_rect(&fresh_info));
+                            fresh.announce_desktop();
+                            *host = fresh;
+                            window_viewport = None;
+                        }
                         log::info!(
                             "已切换到显示输出 #{}：{}x{} origin=({}, {})，下一帧发整帧重同步",
                             mapping.index,
@@ -1570,6 +1937,85 @@ fn capture_loop(
             }
             next_grab_at = Instant::now();
             continue;
+        }
+
+        // ---------- 窗口模式：列表/视口推进（C1/C2/C5/C6/C7）----------
+        let mut window_active = false;
+        if let Some(host) = window.as_mut() {
+            if let Some(id) = shared.take_window_request() {
+                host.request(id);
+            }
+            if shared.take_window_refresh() {
+                host.request(lrc_proto::WINDOW_REFRESH);
+            }
+            let tick: WindowTick = host.tick(Instant::now());
+            if let Some(list) = tick.list {
+                let n = list.len();
+                let payload = Message::WindowList(list).encode();
+                if let Err(e) = shared.send(&payload) {
+                    log_send_failure(&shared, "发送 WindowList", &e);
+                    break;
+                }
+                sec.bytes += payload.len() as u64 + 4;
+                log::info!("已下发 WindowList（{n} 个窗口）");
+            }
+            if let Some(rect) = tick.rect {
+                // C2：先把 CaptureRect 发出去，紧接着必须发一帧 FULL（下面用 GDI 立刻抓一帧）
+                let payload = Message::CaptureRect(rect).encode();
+                if let Err(e) = shared.send(&payload) {
+                    log_send_failure(&shared, "发送 CaptureRect", &e);
+                    break;
+                }
+                sec.bytes += payload.len() as u64 + 4;
+                let vp = host.capture_rect();
+                track = Track::new(vp.w, vp.h)
+                    .ok_or_else(|| format!("窗口视口尺寸非法 {}x{}", vp.w, vp.h))?;
+                scaled = None;
+                force_full = true;
+                // C3/C4：帧空间原点 = 视口原点；输入注入的 origin 与之一致
+                shared.set_origin((vp.x, vp.y));
+                let mapping = DisplayMapping {
+                    index: cur_display,
+                    origin: (vp.x, vp.y),
+                    size: (vp.w, vp.h),
+                };
+                cursor.set_mapping(mapping, adapt.scale);
+                // 窗口模式 v1 只用块模式（CAPABILITIES.md §5）
+                mode_switch.force_blocks();
+                // C2 的"紧跟 FULL"：DXGI 在静止桌面上可能长时间没有新帧，直接同步抓一帧
+                match grab_viewport_frame(&vp) {
+                    Some(frame) => {
+                        cached = Some(Arc::new(frame));
+                        force_cache_resend = true;
+                    }
+                    None => cached = None,
+                }
+                last_cache_copy = Instant::now();
+                window_viewport = if host.is_window() { Some(vp) } else { None };
+                log::info!(
+                    "视口变更 → {}x{} origin=({}, {}) reason={}；CaptureRect 已发，紧跟 FULL",
+                    vp.w,
+                    vp.h,
+                    vp.x,
+                    vp.y,
+                    rect.reason
+                );
+            }
+            window_active = host.is_window() && !tick.paused;
+            if !host.is_window() {
+                window_viewport = None;
+            }
+            if tick.paused {
+                // C5：选中窗口最小化 → 暂停发帧，但继续按节拍轮询窗口状态（恢复后自动续播）
+                std::thread::sleep(IDLE_POLL);
+                next_grab_at = Instant::now();
+                continue;
+            }
+        }
+        if window_active && mode_switch.mode() == Mode::Video {
+            // 窗口模式 v1 不支持视频通道（VideoAu 是整帧语义，没有 viewport）
+            mode_switch.force_blocks();
+            force_full = true;
         }
 
         let video_now = pipeline
@@ -1657,7 +2103,12 @@ fn capture_loop(
                 }
                 // 分辨率缩放变化：立刻重建网格并要求下一帧整帧重发
                 if (adapt.scale - prev_scale).abs() > 0.01 {
-                    let (sw, sh) = scaled_dims(info.width, info.height, adapt.scale);
+                    // 窗口模式下按视口尺寸缩放，桌面模式按采集输出尺寸
+                    let (base_w, base_h) = match window_viewport {
+                        Some(vp) => (vp.w, vp.h),
+                        None => (info.width, info.height),
+                    };
+                    let (sw, sh) = scaled_dims(base_w, base_h, adapt.scale);
                     if adapt.scale_active() {
                         log::info!(
                             "自适应：降分辨率 → {}x{}（scale={:.2}）",
@@ -1670,10 +2121,15 @@ fn capture_loop(
                     }
                     track = Track::new(sw, sh)
                         .ok_or_else(|| format!("缩放尺寸非法 {sw}x{sh}"))?;
-                    cursor.set_mapping(
-                        DisplayMapping::from_screen(cur_display, info),
-                        adapt.scale,
-                    );
+                    let mapping = match window_viewport {
+                        Some(vp) => DisplayMapping {
+                            index: cur_display,
+                            origin: (vp.x, vp.y),
+                            size: (vp.w, vp.h),
+                        },
+                        None => DisplayMapping::from_screen(cur_display, info),
+                    };
+                    cursor.set_mapping(mapping, adapt.scale);
                     force_full = true;
                     scaled = None;
                 }
@@ -1682,7 +2138,11 @@ fn capture_loop(
             // ---- 并联判据②：块模式实际码率连续超阈值 → 也切视频 ----
             // 与 changed_ratio 判据并联（任一满足就切）。典型场景：窗口化播放视频，
             // 只有 20%-30% 屏幕在变，但逐块 JPEG 会打到 20-40 Mbps。
-            if mode_switch.video_available() && mode_switch.mode() == Mode::Blocks {
+            // 窗口模式 v1 不切视频（视频 AU 是整帧语义，没有 viewport）。
+            if window_viewport.is_none()
+                && mode_switch.video_available()
+                && mode_switch.mode() == Mode::Blocks
+            {
                 let block_bytes = sample.bytes.saturating_sub(sample.video_bytes);
                 let block_kbps =
                     (block_bytes as f64 * 8.0 / 1000.0) / sample.interval_secs.max(0.001);
@@ -1714,6 +2174,15 @@ fn capture_loop(
             ratio_n = 0;
         }
 
+        // 客户端 FRAME_RATE(0x36) 提示只作为上限：仍受本机 --fps / --video-max-fps 钳制。
+        // 每轮按最新提示重算（消息很少，代价可忽略），控制器降档后的下限仍然有效。
+        if let Some(hint) = Some(shared.frame_rate_hint()).filter(|h| *h > 0) {
+            let block_fps = args.fps.min(hint).min(adapt.fps_limit).max(1);
+            frame_interval = Duration::from_secs_f64(1.0 / f64::from(block_fps));
+            let video_fps = args.video_max_fps.min(hint).max(1);
+            video_interval = Duration::from_secs_f64(1.0 / f64::from(video_fps));
+        }
+
         // 帧率节流：采集前等待。丢帧不能只丢"发送"，因为 dirty rect 一旦被
         // AcquireNextFrame 消费掉就补不回来了，所以宁可少采。
         let now = Instant::now();
@@ -1730,7 +2199,8 @@ fn capture_loop(
         let t_cap = Instant::now();
         // 视频模式要把整帧交给编码线程（跨线程）→ 必须拥有数据，走 grab()（复制 8MB）；
         // 块模式只在本轮借用期内做差分+编码 → 走 grab_view()（零拷贝，省 ~2.7ms/帧）。
-        let want_owned = mode_switch.mode() == Mode::Video;
+        // 窗口模式 v1 只用块模式（视频 AU 没有 viewport 语义）
+        let want_owned = mode_switch.mode() == Mode::Video && window_viewport.is_none();
         let grabbed: Result<Grabbed<'_>, CaptureError> = if want_owned {
             capturer.grab().map(|o| match o {
                 Some(f) => Grabbed::Owned(f),
@@ -1777,12 +2247,46 @@ fn capture_loop(
         if let Some(f) = owned_frame.take() {
             cached = Some(Arc::new(f));
         }
-        // 块模式：维护"整帧缓存"（RequestFull 静止时兜底），每 500ms 拷一份，不每帧拷
-        if let Some(v) = view_frame.as_ref() {
-            if cached.is_none() || last_cache_copy.elapsed() >= CACHE_REFRESH {
-                refresh_cache_from_view(&mut cached, v);
-                last_cache_copy = Instant::now();
+
+        // ---------- 窗口模式：把整屏帧裁到当前视口（W-A 裁剪式）----------
+        // crop_buf 里是本帧的视口像素；block 路径优先用它，省掉全屏哈希。
+        let mut crop_ready = false;
+        match (window_viewport, view_frame.as_ref()) {
+            (Some(vp), Some(v)) => {
+                let origin = (info.origin_x, info.origin_y);
+                let local = RectI::new(
+                    vp.x.saturating_sub(origin.0),
+                    vp.y.saturating_sub(origin.1),
+                    vp.w,
+                    vp.h,
+                );
+                if crop_bgra(v.bgra, v.stride, v.width, v.height, local, &mut crop_buf) {
+                    map_dirty_rects(v.dirty, local, &mut crop_dirty);
+                    crop_ready = true;
+                    if cached.is_none() || last_cache_copy.elapsed() >= CACHE_REFRESH {
+                        refresh_cache_from_crop(&mut cached, vp, &crop_buf, v.ts_ms, v.full);
+                        last_cache_copy = Instant::now();
+                    }
+                } else {
+                    log::warn!(
+                        "裁剪视口失败（本地矩形 {}x{}+{}+{} / 帧 {}x{}），本帧跳过",
+                        vp.w,
+                        vp.h,
+                        local.x,
+                        local.y,
+                        v.width,
+                        v.height
+                    );
+                }
             }
+            (None, Some(v)) => {
+                // 块模式：维护"整帧缓存"（RequestFull 静止时兜底），每 500ms 拷一份
+                if cached.is_none() || last_cache_copy.elapsed() >= CACHE_REFRESH {
+                    refresh_cache_from_view(&mut cached, v);
+                    last_cache_copy = Instant::now();
+                }
+            }
+            _ => {}
         }
 
         let request_full_now = shared.request_full.swap(false, Ordering::Relaxed);
@@ -1904,11 +2408,24 @@ fn capture_loop(
             continue;
         }
 
-        // 像素来源：有新帧 → 零拷贝视图（块模式）或拥有帧（视频模式回退时进 cached）；
-        // 没有新帧的补帧 → 整帧缓存。
-        let mut px = match view_frame.as_ref() {
-            Some(v) => Some(Pixels::from_view(v)),
-            None => cached.as_deref().map(Pixels::from_frame),
+        // 像素来源（优先级）：窗口裁剪结果 → 零拷贝整屏视图 → 整帧缓存（补帧）。
+        let mut px = if crop_ready {
+            let vp = window_viewport.expect("crop_ready 只在窗口视口下置位");
+            Some(Pixels {
+                width: vp.w,
+                height: vp.h,
+                stride: vp.w as usize * 4,
+                bgra: &crop_buf,
+                dirty: &crop_dirty,
+                moves: &[],
+                full: view_frame.as_ref().map(|v| v.full).unwrap_or(true),
+                ts_ms: view_frame.as_ref().map(|v| v.ts_ms).unwrap_or(0),
+            })
+        } else {
+            match view_frame.as_ref() {
+                Some(v) => Some(Pixels::from_view(v)),
+                None => cached.as_deref().map(Pixels::from_frame),
+            }
         };
 
         let Some(mut px) = px.take() else {
@@ -1971,10 +2488,16 @@ fn capture_loop(
             );
             track = Track::new(px.width, px.height)
                 .ok_or_else(|| format!("帧尺寸非法 {}x{}", px.width, px.height))?;
-            cursor.set_mapping(
-                DisplayMapping::from_screen(cur_display, info),
-                adapt.scale,
-            );
+            // 窗口模式下光标映射必须跟着视口走，否则降分辨率时坐标会按整屏换算（错位）
+            let mapping = match window_viewport {
+                Some(vp) => DisplayMapping {
+                    index: cur_display,
+                    origin: (vp.x, vp.y),
+                    size: (vp.w, vp.h),
+                },
+                None => DisplayMapping::from_screen(cur_display, info),
+            };
+            cursor.set_mapping(mapping, adapt.scale);
         }
 
         // 首帧 / 客户端请求整帧 / 刚重建过 → 整帧发，flags 带 FULL|KEY
@@ -2028,7 +2551,9 @@ fn capture_loop(
         // 块模式下也观察变化比例：连续 3 帧 > 45% 就切视频通道。
         // 控制器/缩放有否决权（取更保守的）：不允许时**根本不喂 observe**，
         // 否则状态机会先切到 Video 再被打回来，导致每帧来回抖。
-        let can_enter_video = !adapt.enabled || adapt.allow_video || video_forced_by_bitrate;
+        let can_enter_video =
+            (!adapt.enabled || adapt.allow_video || video_forced_by_bitrate)
+                && window_viewport.is_none();
         let mode_event = if can_enter_video {
             mode_switch.observe(changed.len(), total_blocks)
         } else {
@@ -2586,7 +3111,7 @@ mod tests {
         let reader_shared = Arc::clone(&shared);
         let (done_tx, done_rx) = mpsc::channel();
         let thread = std::thread::spawn(move || {
-            reader_loop(reader, reader_shared, false);
+            reader_loop(reader, reader_shared, false, Vec::new());
             let _ = done_tx.send(());
         });
         let result = done_rx.recv_timeout(Duration::from_secs(2));

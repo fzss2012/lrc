@@ -52,7 +52,10 @@ audio_mask：bit0 Opus。
 - 被控端只在客户端声明 WINDOW_MODE 时发 WindowList。
 - 被控端只在客户端声明 AUDIO_OPUS 时启动音频；视频同理。
 - 双方能力取交集；任一方未声明即视为不支持。
-- HostCaps 声明 VIEW_ONLY 时，客户端隐藏/禁用键鼠入口，显示“仅观看/协助”。
+- **VIEW_ONLY 例外**：它只有被控端有意义（客户端不需要、也不应该声明它），所以按
+  “被控端声明即生效”（OR）处理，不参与交集裁剪。
+- HostCaps 声明 VIEW_ONLY 时，客户端隐藏/禁用键鼠入口，显示“仅观看/协助”；
+  客户端实现上等价于本地丢弃输入事件（不发 InputEvent）。
 - 未知 feature bit 保留，不得因为不认识而断开。
 
 ## 4. Legacy 行为
@@ -78,15 +81,17 @@ audio_mask：bit0 Opus。
 - 音频默认 Opus 48k/2ch/20ms；客户端声明 AUDIO_OPUS 才启动。
 - 窗口模式 v1 先保持块模式；窗口 + 视频的组合后续版本再开。
 
-## 6. 兼容矩阵（2026-12-05）
+## 6. 兼容矩阵（2026-12-05，Phase 0 收口后）
 
 | 端 | ClientCaps | HostCaps | 窗口模式 | 视频 | 音频 |
 |---|---|---|---|---|---|
-| Rust desktop | 待接 | 待接 | host 待实现 | 已有 | 已有 |
-| PICO | 待接 | 不适用 | 客户端已有 | 待做 | 待做 |
-| HarmonyOS | 待接 | 待接 | 客户端已有 | 待做 | 待做 |
+| Rust desktop（Windows） | 已接 | 已接 | **host C1–C7 已实现（W-A）；客户端选择 UI 未做（不声明 WINDOW_MODE）** | 已有（按 caps 门控） | 已有（按 caps 门控） |
+| Rust Linux（lrc-host-linux / lrc-client-linux） | 待接（Phase 1 主线 C） | 待接 | 未做 | 已有 | 已有 |
+| PICO | 已接 | 不适用 | 客户端已有 + 真机联调待做 | 待做 | 待做 |
+| HarmonyOS | 已接 | 已接（投屏/协助时声明 VIEW_ONLY） | 客户端已有 + 真机联调待做 | 待做 | 待做 |
 
 > 本表是实施状态，不是协议能力。协议层 0x08/0x09/0x33–0x36 已进 lrc-proto。
+> 移动端不声明视频/音频能力，被控端因此不会启动编码器/音频回环——**不再需要给被控端加 --video off**。
 
 ## 7. 测试用例
 
@@ -96,3 +101,16 @@ audio_mask：bit0 Opus。
 4. HostCaps 带 VIEW_ONLY：客户端禁用输入，状态栏显示“仅观看”。
 5. 双方 codec 交集为空：回退块模式，不报错。
 6. 未知 feature bit：忽略，不影响会话。
+
+以上 1/2/3/4/6 由 conformance 向量 + Rust 单测覆盖；真实链路由
+scripts/verify-window-host.ps1（新客户端 17 项 + 老客户端 5 项）覆盖。
+
+## 8. conformance（三端同一组向量）
+
+- 唯一事实来源：spec/vectors/{caps,window,hmac,invalid}.json。
+- Rust：cargo run -p lrc-conformance -- verify --dir spec/vectors
+  （decode → re-encode 逐字节、字段抽查、HMAC、非法输入必须拒绝）。
+- PICO：apps/pico/.../ConformanceVectorsTest.kt 直接读 spec/vectors（Gradle 注入 lrc.spec.dir）。
+- Harmony：scripts/gen-vectors-ets.mjs 从 spec/vectors 生成 entry/src/test/ConformanceVectors.ets，
+  由 Conformance.test.ets 断言；CI 校验生成物无漂移。
+- 改线格式的顺序：改 spec + vectors → Rust 参考实现 → conformance 全绿 → 两个客户端同步。

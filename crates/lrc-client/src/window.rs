@@ -1165,6 +1165,12 @@ path={path} udp_rtt={udp_rtt:.1} udp_loss={udp_loss}",
     }
 
     fn send_input(&self, event: InputEvent) {
+        // VIEW_ONLY（被控端只投屏/协助）：隐藏键鼠入口等价于本地丢弃输入事件，
+        // 不让"看不见的点击"落到对端（CAPABILITIES.md §2/§3）。
+        if self.shared.view_only() {
+            log::debug!("对端声明 VIEW_ONLY，丢弃本地输入: {event:?}");
+            return;
+        }
         if !self.shared.is_connected() {
             log::debug!("未连接，输入事件仅本地记录: {event:?}");
             return;

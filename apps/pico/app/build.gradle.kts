@@ -12,8 +12,8 @@ android {
         applicationId = "com.example.lrcdesktop.p3c9f2a17"
         minSdk = 35
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "0.2.0-rc.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
@@ -47,6 +47,13 @@ android {
             isReturnDefaultValues = true
         }
     }
+}
+
+// conformance 测试读仓库根下的 spec/vectors（三端共用同一组向量）。
+// rootProject = apps/pico，再上两级是仓库根。
+tasks.withType<Test>().configureEach {
+    val specDir = rootProject.projectDir.parentFile.parentFile.resolve("spec/vectors")
+    systemProperty("lrc.spec.dir", specDir.absolutePath)
 }
 
 dependencies {

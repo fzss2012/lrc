@@ -9,7 +9,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use lrc_proto::{DisplayInfo, Grid, Message, SelectDisplay};
+use lrc_proto::{Caps, DisplayInfo, Grid, Message, NegotiatedCaps, SelectDisplay};
 use lrc_udp::UdpStats;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 
@@ -177,6 +177,12 @@ pub struct Shared {
     link_path: Mutex<&'static str>,
     /// UDP 链路质量（TCP 路径为 None）
     udp: Mutex<Option<UdpStats>>,
+    /// 被控端能力（CAPABILITIES.md，HostCaps 0x09；老被控端按 legacy 默认值）
+    host_caps: Mutex<Option<Caps>>,
+    /// 协商后的有效能力（双方交集，按 legacy 回退）
+    negotiated: Mutex<Option<NegotiatedCaps>>,
+    /// 对端声明 VIEW_ONLY：只观看/协助，键鼠入口禁用
+    view_only: AtomicBool,
 }
 
 impl Shared {
@@ -218,7 +224,31 @@ impl Shared {
             managed: AtomicBool::new(false),
             link_path: Mutex::new("tcp"),
             udp: Mutex::new(None),
+            host_caps: Mutex::new(None),
+            negotiated: Mutex::new(None),
+            view_only: AtomicBool::new(false),
         }
+    }
+
+    /// 记录能力协商结果（HostCaps + 双方交集）。每次新会话覆盖。
+    pub fn set_caps(&self, host: Caps, negotiated: NegotiatedCaps) {
+        *lock_or_recover(&self.host_caps) = Some(host);
+        *lock_or_recover(&self.negotiated) = Some(negotiated);
+        self.view_only.store(negotiated.view_only(), Ordering::Relaxed);
+    }
+
+    #[allow(dead_code)] // 供诊断/后续窗口模式 UI 使用
+    pub fn host_caps(&self) -> Option<Caps> {
+        *lock_or_recover(&self.host_caps)
+    }
+
+    pub fn negotiated(&self) -> Option<NegotiatedCaps> {
+        *lock_or_recover(&self.negotiated)
+    }
+
+    /// 对端只投屏/协助：本地键鼠事件不应发给被控端。
+    pub fn view_only(&self) -> bool {
+        self.view_only.load(Ordering::Relaxed)
     }
 
     // ---- 连接状态 / 发送端 ----
@@ -282,6 +312,10 @@ impl Shared {
         self.first_full_frame.store(false, Ordering::SeqCst);
         // 旧会话的"整屏重建"标记不该带到新会话（新会话会重新发 RequestFull）
         self.block_full_reset.store(false, Ordering::Relaxed);
+        // 能力协商结果随会话走：断线后下一次握手会重新协商
+        *lock_or_recover(&self.host_caps) = None;
+        *lock_or_recover(&self.negotiated) = None;
+        self.view_only.store(false, Ordering::Relaxed);
     }
 
     /// 记录被控端尺寸；返回是否变化。

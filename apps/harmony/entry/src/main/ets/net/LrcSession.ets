@@ -13,7 +13,7 @@
 import { PathSelector, Endpoint } from './PathSelector';
 import { LinkDeadException, LinkStats, Path, UdpLink } from './UdpLink';
 import {
-  AuthReason, CaptureRectInfo, DisplayInfo, Incoming, IncomingKind, InputEvent, Proto, ServerHello,
+  AuthReason, Caps, CaptureRectInfo, DisplayInfo, Incoming, IncomingKind, InputEvent, Proto, ServerHello,
   SessionRoute, WindowInfo, WindowTopic
 } from './Proto';
 import { SessionAuth } from './SessionAuth';
@@ -119,6 +119,10 @@ export class LrcSession {
 
   private windowModeSeen: boolean = false;
   private windowCapabilityTimer: number = -1;
+  /** 被控端能力（HOST_CAPS；老被控端不发时保持 null = legacy）。 */
+  private hostCaps: Caps | null = null;
+  /** 被控端声明 VIEW_ONLY：只观看/协助，本端不发任何输入。 */
+  private hostViewOnly: boolean = false;
   private pendingWindowSelect: number = -1;
   private pendingWindowSince: number = 0;
   private lastFlushAt: number = 0;
@@ -154,7 +158,29 @@ export class LrcSession {
   }
 
   sendInput(event: InputEvent): void {
+    // VIEW_ONLY（被控端只投屏/协助）：本地丢弃，不上传输入
+    if (this.hostViewOnly) {
+      return;
+    }
     this.send(Proto.input(event));
+  }
+
+  /** 能力协商结果（诊断用；null = 老被控端/还没收到）。 */
+  capabilityInfo(): Caps | null {
+    return this.hostCaps;
+  }
+
+  /** 处理 HOST_CAPS：记录能力 + VIEW_ONLY + 窗口入口可用性。 */
+  private onHostCaps(caps: Caps): void {
+    this.hostCaps = caps;
+    this.hostViewOnly = caps.viewOnly();
+    LrcLog.i('能力协商：host features=0x' + caps.features.toString(16) +
+      ' window=' + caps.windowMode() + ' viewOnly=' + caps.viewOnly());
+    if (!caps.windowMode()) {
+      // 被控端明确说不支持窗口模式：不必再等 WINDOW_LIST 的 1 秒探测
+      this.clearWindowTimers();
+      this.listener.onWindowModeAvailable(false);
+    }
   }
 
   selectDisplay(index: number): void {
@@ -249,6 +275,9 @@ export class LrcSession {
       this.status('已连接 ' + hello.width + 'x' + hello.height + ' · ' + link.path);
       LrcLog.i('session 连接成功 ' + hello.width + 'x' + hello.height + ' path=' + link.path);
       this.listener.onConnected(hello, link.path);
+      // 能力协商（CAPABILITIES.md §3）：鉴权成功后先声明本端能力。
+      // 不声明视频/音频 → 被控端不启动编码器（不再需要 --video off）。
+      link.sendMessage(Proto.clientCaps(Proto.mobileControllerCaps()));
       link.sendMessage(Proto.requestFull());
       link.sendMessage(Proto.frameRate(this.initialFrameRate));
 
@@ -390,6 +419,8 @@ export class LrcSession {
           await this.flushFrame();
         }
         this.send(Proto.videoAck(lastSeq, this.receivedBytes));
+      } else if (msg.kind === IncomingKind.HOST_CAPS && msg.caps !== null) {
+        this.onHostCaps(msg.caps);
       } else if (msg.kind === IncomingKind.WINDOWS) {
         const first = !this.windowModeSeen;
         this.windowModeSeen = true;

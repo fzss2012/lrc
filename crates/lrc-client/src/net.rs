@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use hmac::{Hmac, Mac};
 use lrc_codec as codec;
 use lrc_proto::{
-    auth_reason, codec_tag, ClientHello, DisplayInfo, Message, Pong, VideoAu, VideoFrame,
-    PROTO_VERSION,
+    audio_bits, auth_reason, codec_bits, codec_tag, feature_bits, legacy_peer_caps, Caps,
+    ClientHello, DisplayInfo, Message, NegotiatedCaps, Pong, VideoAu, VideoFrame, PROTO_VERSION,
 };
 use lrc_transport::link::{self, LinkReader, LinkWriter};
 use lrc_transport::Conn;
@@ -45,6 +45,7 @@ enum SessionEnd {
 }
 
 /// 握手失败：认证/版本问题不重试，IO/时序问题可以重连。
+#[derive(Debug)]
 enum HandshakeError {
     /// 认证失败、协议版本不匹配等：再试也没用
     Terminal(String),
@@ -66,6 +67,8 @@ struct ConnParams {
     p2p: P2pMode,
     /// 认证密码
     password: String,
+    /// 音频通道开关；决定 ClientCaps 是否声明 AUDIO_OPUS（CAPABILITIES.md §2）
+    audio: bool,
 }
 
 /// 连接路径类型（决定尝试顺序）。
@@ -107,6 +110,7 @@ pub fn spawn(cfg: &Config, shared: Arc<Shared>) -> io::Result<()> {
         room: cfg.room,
         p2p: cfg.p2p,
         password: cfg.password.clone(),
+        audio: cfg.audio,
     };
     let audio_on = cfg.audio;
     let audio_dump = cfg.audio_dump.clone();
@@ -210,7 +214,12 @@ fn supervise(params: ConnParams, audio_on: bool, audio_dump: Option<String>, sha
                 order.push(P2pPath::Tunnel);
             }
         }
-        let mut authenticated = None;
+        let mut authenticated: Option<(
+            lrc_transport::link::LinkWriter,
+            lrc_transport::link::LinkReader,
+            Vec<Vec<u8>>,
+            &'static str,
+        )> = None;
         for kind in order {
             if shared.is_quit() || deadline.is_some_and(|end| Instant::now() >= end) {
                 break;
@@ -248,9 +257,11 @@ fn supervise(params: ConnParams, audio_on: bool, audio_dump: Option<String>, sha
             let attempt_deadline =
                 deadline.map(|end| end.min(Instant::now() + Duration::from_secs(8)));
             match handshake(writer, reader, &params, shared, attempt_deadline, path) {
-                Ok((writer, reader)) if !deadline.is_some_and(|end| Instant::now() >= end) => {
+                Ok((writer, reader, pending))
+                    if !deadline.is_some_and(|end| Instant::now() >= end) =>
+                {
                     preferred = kind;
-                    authenticated = Some((writer, reader, path));
+                    authenticated = Some((writer, reader, pending, path));
                     break;
                 }
                 Err(HandshakeError::Terminal(message)) if !managed => {
@@ -269,7 +280,7 @@ fn supervise(params: ConnParams, audio_on: bool, audio_dump: Option<String>, sha
             return;
         }
         match authenticated {
-            Some((writer, mut reader, path)) => {
+            Some((writer, mut reader, pending, path)) => {
                 shared.set_link_path(path);
                 if ever_connected {
                     shared.bump_reconnects();
@@ -287,13 +298,21 @@ fn supervise(params: ConnParams, audio_on: bool, audio_dump: Option<String>, sha
                     println!("connected {path}");
                 }
                 log::info!("已连接（{path}），开始接收");
+                // 目标帧率提示（CAPABILITIES.md §5 / 窗口模式规范 §5.5，对端可忽略）
+                if shared
+                    .negotiated()
+                    .map(|c| c.supports(feature_bits::FRAME_RATE_HINT))
+                    .unwrap_or(false)
+                {
+                    send(&tx, Message::FrameRate(lrc_proto::FrameRate { fps: 60 }).encode());
+                }
                 // 首帧要整屏；被控端收到会回一整帧
                 send(&tx, Message::RequestFull.encode());
 
                 if let Some(sink) = audio.as_mut() {
                     sink.reset();
                 }
-                let end = session_loop(&mut reader, shared, &tx, &mut audio, managed);
+                let end = session_loop(&mut reader, shared, &tx, &mut audio, managed, pending);
                 shared.set_out_tx(None);
                 shared.set_connected(false);
                 shared.clear_session_state();
@@ -436,7 +455,7 @@ fn handshake(
     shared: &Shared,
     deadline: Option<Instant>,
     path: &str,
-) -> Result<(LinkWriter, LinkReader), HandshakeError> {
+) -> Result<(LinkWriter, LinkReader, Vec<Vec<u8>>), HandshakeError> {
     let client_id = match params.grant.as_ref() {
         Some(grant) => grant.id,
         None => random_id().map_err(|e| HandshakeError::Transient(format!("{e:#}")))?,
@@ -531,7 +550,112 @@ fn handshake(
     shared.set_remote_size(server.width, server.height);
     log::info!("认证通过");
 
-    Ok((writer, reader))
+    // ---- 能力协商（CAPABILITIES.md §3）----
+    // 客户端在鉴权成功后发 ClientCaps；300ms 内没等到 HostCaps 就按 legacy 处理，
+    // 期间到达的其他消息原样留到 session_loop 处理（不能丢，否则首帧同步会晚一拍）。
+    let our_caps = local_caps(params.audio);
+    // 能力声明发不出去不影响已建立的鉴权：最坏情况是对端按 legacy 处理（下面 300ms 会超时）
+    if let Err(e) = send_link(&mut writer, &Message::ClientCaps(our_caps).encode()) {
+        log::warn!("发送 ClientCaps 失败（按 legacy 继续）：{e:?}");
+        return Ok((writer, reader, Vec::new()));
+    }
+    let mut pending: Vec<Vec<u8>> = Vec::new();
+    let host_caps = await_host_caps(&mut reader, &mut buf, deadline, &mut pending)?;
+    match host_caps {
+        Some(host) => {
+            let caps = NegotiatedCaps::intersect(our_caps, host);
+            shared.set_caps(host, caps);
+            log::info!(
+                "能力协商：本端 features=0x{:x} 对端 features=0x{:x} → 窗口={} 视频={} 音频={} 仅观看={}",
+                our_caps.features,
+                host.features,
+                caps.window_mode(),
+                caps.preferred_video_codec(),
+                caps.audio_opus(),
+                caps.view_only()
+            );
+            if caps.view_only() {
+                log::warn!("被控端声明 VIEW_ONLY：只观看/协助，本端不发键鼠事件");
+            }
+        }
+        None => {
+            // 老被控端不认 0x08/0x09：按 CAPABILITIES.md §4 的默认值（块模式/无音视频/无窗口）
+            let legacy = legacy_peer_caps();
+            let caps = NegotiatedCaps::intersect(our_caps, legacy);
+            shared.set_caps(legacy, caps);
+            log::info!("未收到 HostCaps（老被控端）：按 legacy 能力处理（块模式，无窗口/音视频）");
+        }
+    }
+
+    Ok((writer, reader, pending))
+}
+
+/// 本端（桌面主控端）能力声明（CAPABILITIES.md §2）。
+///
+/// 路径说明：
+/// - 块模式永远声明（LOSSLESS + JPEG + RAW 是兜底）；
+/// - 视频：桌面端有 ffmpeg 解码器，声明 H.264/HEVC；移动端不解码就不声明，被控端因此
+///   不会启动编码器（移动端不再需要让被控端加 --video off）；
+/// - 窗口：桌面端的窗口选择 UI 尚未实现（Phase 0 只要求被控端 C1–C7 + PICO/Harmony
+///   客户端联调），所以先不声明 WINDOW_MODE，避免被控端做无用的窗口下发；
+/// - AUDIO_OPUS 只有 --audio on 时才声明。
+fn local_caps(audio: bool) -> Caps {
+    let mut features = feature_bits::MULTI_DISPLAY
+        | feature_bits::KEYBOARD
+        | feature_bits::IME
+        | feature_bits::FRAME_RATE_HINT
+        | feature_bits::VIDEO_H264
+        | feature_bits::VIDEO_HEVC;
+    let codec_mask = codec_bits::BLOCKS | codec_bits::H264 | codec_bits::HEVC;
+    let mut audio_mask = 0;
+    if audio {
+        features |= feature_bits::AUDIO_OPUS;
+        audio_mask = audio_bits::OPUS;
+    }
+    Caps {
+        features,
+        max_fps: 120,
+        max_block_size: 128,
+        codec_mask,
+        audio_mask,
+    }
+}
+
+/// 能力协商窗口上限（CAPABILITIES.md §3：300ms 内没等到 HostCaps 就回退 legacy）。
+const HOST_CAPS_WAIT: Duration = Duration::from_millis(300);
+
+/// 等 HostCaps；窗口内到达的其他消息按原顺序塞进 pending。
+fn await_host_caps(
+    reader: &mut LinkReader,
+    buf: &mut Vec<u8>,
+    deadline: Option<Instant>,
+    pending: &mut Vec<Vec<u8>>,
+) -> Result<Option<Caps>, HandshakeError> {
+    let wait_until = Instant::now() + HOST_CAPS_WAIT;
+    let until = deadline.map(|d| d.min(wait_until)).unwrap_or(wait_until);
+    loop {
+        if Instant::now() >= until {
+            return Ok(None);
+        }
+        match recv_link_msg(reader, buf, Some(until)) {
+            Ok(Some(Message::HostCaps(caps))) => return Ok(Some(caps)),
+            Ok(Some(other)) => {
+                log::debug!(
+                    "能力协商窗口内收到 type=0x{:02x}，暂存给会话线程",
+                    other.msg_type()
+                );
+                pending.push(buf.clone());
+            }
+            // 300ms 内没等到（老被控端）：回退 legacy
+            Ok(None) => return Ok(None),
+            // 读失败（对端已关/连接异常）同样按 legacy 处理：真正的断开由 session_loop 判定，
+            // 不能因为"能力协商没结果"就把握手打成失败。
+            Err(e) => {
+                log::debug!("能力协商窗口内读失败（按 legacy 继续）：{e:?}");
+                return Ok(None);
+            }
+        }
+    }
 }
 
 /// 会话循环：收消息 → 解码。连接断了返回 Disconnected（由上层重连），窗口关了返回 Quit。
@@ -541,38 +665,46 @@ fn session_loop(
     tx: &Sender<Vec<u8>>,
     audio: &mut Option<AudioSink>,
     managed: bool,
+    pending: Vec<Vec<u8>>,
 ) -> SessionEnd {
     let mut buf: Vec<u8> = Vec::with_capacity(128 * 1024);
     // 解码器跟着会话走：断线时随 VideoRx drop 掉，重连后重新建（不串台）
     let mut video = VideoRx::new();
     let mut last_packet = Instant::now();
+    let mut pending = pending.into_iter();
     loop {
         if shared.is_quit() {
             return SessionEnd::Quit;
         }
-        let read = if managed {
-            reader.recv_timeout(&mut buf, Duration::from_secs(1))
+        // 能力协商窗口里攒下的消息先按原顺序处理（首帧同步/窗口列表不能丢）
+        let n = if let Some(payload) = pending.next() {
+            buf = payload;
+            buf.len()
         } else {
-            reader.recv(&mut buf)
-        };
-        let n = match read {
-            Ok(Some(n)) => {
-                last_packet = Instant::now();
-                n
-            }
-            Ok(None) if managed && last_packet.elapsed() < Duration::from_secs(7) => continue,
-            Ok(None) => {
-                if shared.is_quit() {
-                    return SessionEnd::Quit;
+            let read = if managed {
+                reader.recv_timeout(&mut buf, Duration::from_secs(1))
+            } else {
+                reader.recv(&mut buf)
+            };
+            match read {
+                Ok(Some(n)) => {
+                    last_packet = Instant::now();
+                    n
                 }
-                return SessionEnd::Disconnected(String::from("对端关闭了连接"));
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                if shared.is_quit() {
-                    return SessionEnd::Quit;
+                Ok(None) if managed && last_packet.elapsed() < Duration::from_secs(7) => continue,
+                Ok(None) => {
+                    if shared.is_quit() {
+                        return SessionEnd::Quit;
+                    }
+                    return SessionEnd::Disconnected(String::from("对端关闭了连接"));
                 }
-                return SessionEnd::Disconnected(disconnect_reason(&e));
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    if shared.is_quit() {
+                        return SessionEnd::Quit;
+                    }
+                    return SessionEnd::Disconnected(disconnect_reason(&e));
+                }
             }
         };
         shared.add_recv_bytes(n as u64);
@@ -667,6 +799,15 @@ fn session_loop(
             }
             Ok(Message::AuthResult(result)) => {
                 log::debug!("重复 AuthResult ok={} reason={}", result.ok, result.reason);
+            }
+            Ok(Message::HostCaps(caps)) => {
+                // 正常情况下握手阶段已经协商完；重复/迟到的声明只记录
+                log::debug!("收到重复 HostCaps features=0x{:08x}", caps.features);
+            }
+            Ok(Message::WindowList(_)) | Ok(Message::CaptureRect(_)) => {
+                // 桌面客户端当前没实现窗口选择 UI（Phase 0 只要求被控端 C1–C7 +
+                // PICO/Harmony 客户端联调），收到窗口模式消息只记一条日志。
+                log::debug!("忽略窗口模式消息（桌面客户端未声明 WINDOW_MODE）");
             }
             Ok(other) => log::debug!("忽略消息类型 {:#x}", other.msg_type()),
             Err(e) => log::warn!("消息解码失败，丢弃: {e}"),
@@ -1063,6 +1204,7 @@ mod tests {
                 room: 2,
                 p2p: P2pMode::Off,
                 password: key,
+                audio: true,
             };
             let shared = Arc::new(Shared::new());
             let (writer, reader) =
@@ -1076,12 +1218,12 @@ mod tests {
                 "ssh_tunnel",
             );
             if correct_target {
-                let Ok((_w, mut reader)) = result else {
+                let Ok((_w, mut reader, pending)) = result else {
                     panic!("authorized target rejected")
                 };
                 let (tx, _rx) = channel();
                 assert!(matches!(
-                    session_loop(&mut reader, &shared, &tx, &mut None, true),
+                    session_loop(&mut reader, &shared, &tx, &mut None, true, pending),
                     SessionEnd::Ended
                 ));
             } else {
@@ -1089,6 +1231,99 @@ mod tests {
             }
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn handshake_sends_client_caps_and_applies_host_caps() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut conn = Conn::accept(&listener).unwrap();
+            let mut buf = Vec::new();
+            conn.recv(&mut buf).unwrap();
+            let Message::ClientHello(_hello) = Message::decode(&buf).unwrap() else {
+                panic!("expected client hello")
+            };
+            let server_hello = lrc_proto::ServerHello {
+                version: PROTO_VERSION,
+                width: 800,
+                height: 600,
+                rotation: 0,
+                nonce_s: [4; 16],
+            };
+            conn.send(&Message::ServerHello(server_hello).encode())
+                .unwrap();
+            conn.recv(&mut buf).unwrap();
+            assert!(matches!(Message::decode(&buf).unwrap(), Message::AuthRequest(_)));
+            conn.send(
+                &Message::AuthResult(lrc_proto::AuthResult {
+                    ok: true,
+                    reason: auth_reason::OK,
+                })
+                .encode(),
+            )
+            .unwrap();
+            // 客户端必须在 AuthResult 之后发 ClientCaps
+            conn.recv(&mut buf).unwrap();
+            let Message::ClientCaps(client) = Message::decode(&buf).unwrap() else {
+                panic!("expected client caps")
+            };
+            assert!(client.supports(feature_bits::VIDEO_H264));
+            assert!(client.supports(feature_bits::AUDIO_OPUS));
+            assert!(!client.supports(feature_bits::WINDOW_MODE), "桌面端暂不声明窗口模式");
+            // 被控端回 HostCaps：VIEW_ONLY + 多屏，但没有视频/音频 → 交集应为空
+            conn.send(
+                &Message::HostCaps(Caps {
+                    features: feature_bits::VIEW_ONLY | feature_bits::MULTI_DISPLAY,
+                    max_fps: 30,
+                    max_block_size: 64,
+                    codec_mask: codec_bits::BLOCKS,
+                    audio_mask: 0,
+                })
+                .encode(),
+            )
+            .unwrap();
+            conn.send(&Message::SessionEnded.encode()).unwrap();
+        });
+
+        let params = ConnParams {
+            target_name: "h".into(),
+            grant: None,
+            tcp_addr: None,
+            signal: None,
+            room: 1,
+            p2p: P2pMode::Off,
+            password: "1234".into(),
+            audio: true,
+        };
+        let shared = Arc::new(Shared::new());
+        let (writer, reader) = link::from_tcp(Conn::connect(&addr.to_string()).unwrap()).unwrap();
+        let (writer, mut reader, pending) = handshake(
+            writer,
+            reader,
+            &params,
+            &shared,
+            Some(Instant::now() + Duration::from_secs(3)),
+            "tcp",
+        )
+        .expect("handshake");
+        drop(writer);
+        let host = shared.host_caps().expect("host caps recorded");
+        assert!(host.supports(feature_bits::VIEW_ONLY));
+        let negotiated = shared.negotiated().expect("negotiated");
+        assert!(negotiated.view_only());
+        assert!(shared.view_only(), "VIEW_ONLY 要传到窗口线程（禁用键鼠）");
+        assert_eq!(negotiated.preferred_video_codec(), 0, "HostCaps 未声明视频");
+        assert!(!negotiated.audio_opus(), "HostCaps 未声明音频");
+        let (tx, _rx) = channel();
+        // 对端发了 SessionEnded：managed 语义下视为"对方结束会话"
+        assert!(matches!(
+            session_loop(&mut reader, &shared, &tx, &mut None, true, pending),
+            SessionEnd::Ended
+        ));
+        server.join().unwrap();
     }
 
     #[test]

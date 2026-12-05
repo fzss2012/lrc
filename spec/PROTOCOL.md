@@ -195,7 +195,13 @@ count=0 表示无可用窗口。标题按 UTF-8 字符边界截断。id=0 保留
 | C6 | CaptureRect 节流 ≤10 次/秒 |
 | C7 | 列表 id 在会话内稳定 |
 
-> 2026-12-05：PICO/Harmony 客户端已实现；Rust host 尚未实现 C1–C7。引入 FEATURE_WINDOW_MODE 后，C1 的 1 秒探测只保留给老端兼容。
+> 2026-12-05（Phase 0）：Windows lrc-host 已实现 C1–C7（W-A 裁剪式，见 crates/lrc-host/src/window.rs），
+> 并用真实桌面联调验证（scripts/verify-window-host.ps1：新客户端 17 项 + 老客户端兼容 5 项）。
+> PICO/Harmony 客户端侧窗口 UI 已实现，真机联调待做。
+> 引入 FEATURE_WINDOW_MODE 后，C1 的 1 秒探测只保留给老端兼容；新端以 HostCaps 的 WINDOW_MODE 为准。
+>
+> 实现要点：视口切换先发 CAPTURE_RECT，然后用 GDI 同步抓一帧新视口补 FULL（不依赖 DXGI
+> 在静止桌面是否有新帧）；窗口模式 v1 只用块模式（VideoAu 是整帧语义，没有 viewport）。
 
 ## 6. 控制
 
@@ -233,4 +239,8 @@ allocate 返回 10 字段 Grant：id、secret、controllerId、targetId、target
 
 ## 11. 测试向量
 
-见 spec/vectors/README.md。至少覆盖：每条消息最小/最大/非法长度、账号 HMAC、窗口标题中文/emoji/超长/非法 UTF-8、UDP 分片/ACK/NACK/relay 信封、目录请求响应。
+见 spec/vectors/README.md。Phase 0 已落地 caps + 窗口 + HMAC + 非法输入四组向量，
+并由 crates/lrc-conformance 校验 decode→re-encode 逐字节一致、字段语义、HMAC 与非法输入拒绝；
+PICO（Kotlin 测试直接读文件）与 Harmony（生成常量 + 单测）读同一批 JSON。
+
+仍待补：每条消息最小/最大/非法长度、UDP 分片/ACK/NACK/relay 信封、目录请求响应。

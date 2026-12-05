@@ -107,7 +107,32 @@
 
 - 打洞失败会自动降级 relay_udp；看到 path=relay_udp 不等于 bug。
 - 同 NAT/对称 NAT 下打洞物理上可能失败，必须保留 relay 兜底。
-- 移动端当前不支持视频/音频时，host 必须加 --video off --audio off；caps 接入后由能力协商决定。
+- 移动端（PICO/Harmony）不声明视频/音频能力，被控端按 caps 自动不启动编码器/音频回环——
+  **不再需要给 host 加 --video off**；--video/--audio 仍可作为本机强制开关。
+- 窗口模式真实桌面验收（C1–C7 + 老客户端兼容）：
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-window-host.ps1
+
+### 4.5 conformance（三端同一组向量）
+
+    cargo run -p lrc-conformance -- verify --dir spec/vectors   # Rust 参考实现
+    node scripts/gen-vectors-ets.mjs                            # 重新生成 Harmony 常量（改向量后）
+    cd apps/pico && ./gradlew.bat testDebugUnitTest             # PICO 单测内含 conformance
+
+- 向量在 spec/vectors/，是线格式的唯一事实来源；改协议先改向量（见 §6）。
+- 本机没有 Harmony 工具链时，只能保证生成物可复现（CI 的 vectors-sync 任务校验）。
+
+### 4.6 CI 与发布
+
+- .github/workflows/ci.yml：Rust Windows 全量、Rust Ubuntu 共享核心、PICO JDK17、向量同步、
+  self-hosted Windows 桌面窗口验收（变量 WINDOWS_DESKTOP_RUNNER=true 才跑）。
+- .github/workflows/harmony-nightly.yml：Harmony 单测走 self-hosted（变量 HARMONY_RUNNER=true）。
+- 发布：
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1 -Version 0.2.0-rc.1
+
+  产出 dist/lrc-<ver>-win64(.zip)、pico/harmony 产物（工具链缺失则 SKIP）、SHA256SUMS、
+  RELEASE-<ver>.md；把条目补进 RELEASES.md。
 
 ## 5. 架构边界
 
@@ -138,8 +163,9 @@
 4. 改 crates/lrc-proto：类型/编解码/单测。
 5. 改 Rust host/client 参考实现。
 6. 改至少一个客户端（Kotlin 或 ArkTS），跑通互操作。
-7. 另一个客户端同步，跑 conformance。
-8. 更新 release notes。
+7. 另一个客户端同步，跑 conformance（cargo run -p lrc-conformance -- verify；
+   PICO 直接读 spec/vectors；Harmony 先 node scripts/gen-vectors-ets.mjs 再跑单测）。
+8. 更新 release notes（RELEASES.md）并在 CI 全绿后打 tag。
 
 DoD 缺一不可。禁止“先合客户端，Rust 以后补”。
 

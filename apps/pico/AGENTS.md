@@ -158,7 +158,7 @@ D:\lrc\target\ship\release\lrc-host.exe --password 1234 --audio off --video off 
 | 窗口 | W3 真机 720p ≥58fps | ⏳ 待真机 |
 | 窗口 | W4 视口切换 ≤300ms | ⏳ direct-only 后未复测（历史 TCP 口径 292ms） |
 | 窗口 | W5 对端不支持时入口不可见、整桌面零回归 | ✅ 单测覆盖能力探测 |
-| 窗口 | W6 码率目标实测回填 | ⏳ 待真机（真实 host 无窗口模式） |
+| 窗口 | W6 码率目标实测回填 | ⏳ 待真机（host 窗口模式已实现，PICO 真机联调待做） |
 | P2P | A1 11.1 单测随 `gradlew test` | ✅ |
 | P2P | A2 回环可靠性（含 10% 丢包） | ✅ `UdpLinkTest` |
 | P2P | A3 TCP 零回归 | — 已移除 TCP |
@@ -174,13 +174,20 @@ D:\lrc\target\ship\release\lrc-host.exe --password 1234 --audio off --video off 
 - 协议以 `D:\lrc\crates\lrc-proto` 为准；改协议先改 Rust 再同步 Kotlin
 - 可靠 UDP / 信令线格式以 `D:\lrc\crates\lrc-udp`、`lrc-relay` 为准；
   relay 媒体信封（`0x10`/`0x90`）按 `lrc-relay` 实现，`dst_tag` 恒为 0（由 relay 按房间路由）
-- 视频通道到来前，被控端需 `--video off`（否则客户端只认块模式）
-- 窗口模式协议只在客户端实现：真实 `lrc-host` 尚无 `WINDOW_LIST/CAPTURE_RECT`，对端契约 C1–C7 待 Rust 侧补齐
+- **能力协商已接入**（2026-12-05，Phase 0）：鉴权后发 `ClientCaps`（窗口+多屏+帧率提示，不声明视频/音频），
+  收 `HostCaps` 后按协商结果工作；移动端**不再需要被控端加 `--video off`**（被控端按 caps 自动不启动编码器）。
+  被控端声明 `VIEW_ONLY` 时本端丢弃所有输入事件。
+- **窗口模式对端契约 C1–C7 已由 Windows `lrc-host` 实现**（W-A 裁剪式，crates/lrc-host/src/window.rs）：
+  本机真实 host 联调通过（`D:\lrc\scripts\verify-window-host.ps1`，新客户端 17 项 + 老客户端兼容 5 项）。
+  真机（PICO 设备 + 真实 host）窗口模式验收仍未做（W3/W4/W6/A6）。
+- conformance：`app/src/test/.../ConformanceVectorsTest.kt` 直接读仓库根 `spec/vectors/`（三端同一组向量；
+  Gradle 注入 `lrc.spec.dir`，路径 `../../spec/vectors`）。
 
 ## 下一步（建议顺序）
 
 1. 真机验证 direct_udp 打洞与输入（手柄射线/扳机/键盘）；回填 W3/W4/W6/A6 实测数据
-2. 被控端（D:\lrc）实现窗口模式对端契约 C1–C7，联调真实窗口裁剪与输入 origin 偏移
+2. ~~被控端实现窗口模式 C1–C7~~（已完成，2026-12-05）：下一步用 PICO 真机连 Windows host，
+   联调窗口选择/拖动跟随/输入 origin，回填窗口模式规范 §3 的实测表
 3. MediaCodec 硬解 `VideoAu`（HEVC/H.264）→ 替换块模式作为主路径
 4. 多显示器切换（DisplayList + SelectDisplay）、滚轮/右键/中键、断线自动重连
 5. relay 兜底已恢复（2026-12-05）；后续可评估 relay 带宽成本，或在 VPS 侧加多路复用

@@ -9,6 +9,12 @@ object MsgType {
     const val SESSION_HELLO = 0x05
     const val HOST_PROOF = 0x06
     const val SESSION_ENDED = 0x07
+
+    /** 客户端能力声明（鉴权成功后发一次，CAPABILITIES.md §1）。 */
+    const val CLIENT_CAPS = 0x08
+
+    /** 被控端能力回应（只在收到 CLIENT_CAPS 后回）。 */
+    const val HOST_CAPS = 0x09
     const val VIDEO_FRAME = 0x10
     const val CURSOR_SHAPE = 0x11
     const val CURSOR_POS = 0x12
@@ -33,6 +39,96 @@ object CodecTag {
     const val RAW = 2
     const val H264 = 3
     const val HEVC = 4
+}
+
+/** CLIENT_CAPS / HOST_CAPS 的 feature bits（对应 lrc-proto 的 feature_bits）。 */
+object FeatureBits {
+    const val WINDOW_MODE = 1
+    const val MULTI_DISPLAY = 1 shl 1
+    const val AUDIO_OPUS = 1 shl 2
+    const val VIDEO_H264 = 1 shl 3
+    const val VIDEO_HEVC = 1 shl 4
+    const val KEYBOARD = 1 shl 5
+    const val IME = 1 shl 6
+    const val CLIPBOARD = 1 shl 7
+    const val FRAME_RATE_HINT = 1 shl 8
+
+    /** 被控端只投屏/协助（只有 HostCaps 有意义）。 */
+    const val VIEW_ONLY = 1 shl 9
+}
+
+/** CAPS.codec_mask 的位定义（注意不是 CodecTag 的编号，是能力位）。 */
+object CodecBits {
+    const val LOSSLESS = 1
+    const val JPEG = 1 shl 1
+    const val RAW = 1 shl 2
+    const val H264 = 1 shl 3
+    const val HEVC = 1 shl 4
+
+    /** 块模式三项全开（永远可用的兜底）。 */
+    const val BLOCKS = LOSSLESS or JPEG or RAW
+}
+
+/** CAPS.audio_mask 的位定义。 */
+object AudioBits {
+    const val OPUS = 1
+}
+
+/** 能力声明（CLIENT_CAPS 0x08 / HOST_CAPS 0x09，固定 10 字节）。 */
+class Caps(
+    val features: Int,
+    val maxFps: Int,
+    val maxBlockSize: Int,
+    val codecMask: Int,
+    val audioMask: Int,
+) {
+    fun supports(feature: Int): Boolean = features and feature != 0
+
+    val windowMode: Boolean get() = supports(FeatureBits.WINDOW_MODE)
+    val viewOnly: Boolean get() = supports(FeatureBits.VIEW_ONLY)
+
+    val audioOpus: Boolean
+        get() = supports(FeatureBits.AUDIO_OPUS) && (audioMask and AudioBits.OPUS) != 0
+
+    /** 视频编码能力位：H.264 优先（CAPABILITIES.md §5）。0 = 不支持。 */
+    val preferredVideoCodec: Int
+        get() = when {
+            supports(FeatureBits.VIDEO_H264) && (codecMask and CodecBits.H264) != 0 -> CodecBits.H264
+            supports(FeatureBits.VIDEO_HEVC) && (codecMask and CodecBits.HEVC) != 0 -> CodecBits.HEVC
+            else -> 0
+        }
+
+    override fun toString(): String =
+        "Caps(features=0x" + Integer.toHexString(features) + ", maxFps=" + maxFps +
+            ", maxBlockSize=" + maxBlockSize + ", codecMask=0x" + Integer.toHexString(codecMask) +
+            ", audioMask=0x" + Integer.toHexString(audioMask) + ")"
+
+    companion object {
+        /**
+         * PICO 主控端能力：窗口 + 多屏 + 帧率提示；块模式兜底。
+         *
+         * 明确**不**声明视频/音频（MediaCodec 通道未实现）——被控端据此不启动编码器，
+         * 这正是"移动端不再需要给被控端加 --video off"的来源（CAPABILITIES.md §6）。
+         */
+        fun mobileController(maxFps: Int = 60, maxBlockSize: Int = 64): Caps = Caps(
+            features = FeatureBits.WINDOW_MODE or
+                FeatureBits.MULTI_DISPLAY or
+                FeatureBits.FRAME_RATE_HINT,
+            maxFps = maxFps,
+            maxBlockSize = maxBlockSize,
+            codecMask = CodecBits.BLOCKS,
+            audioMask = 0,
+        )
+
+        /** 老端（不发 caps）的默认值，仅用于测试/日志说明。 */
+        fun legacyPeer(): Caps = Caps(
+            features = FeatureBits.MULTI_DISPLAY or FeatureBits.KEYBOARD or FeatureBits.IME,
+            maxFps = 0,
+            maxBlockSize = 0,
+            codecMask = CodecBits.BLOCKS,
+            audioMask = 0,
+        )
+    }
 }
 
 object FrameFlags {
@@ -204,6 +300,9 @@ sealed class Incoming {
     class Auth(val ok: Boolean, val reason: Int) : Incoming()
     class Displays(val list: List<DisplayInfo>) : Incoming()
 
+    /** 被控端能力回应（HOST_CAPS）：只有发过 ClientCaps 才会收到。 */
+    class HostCaps(val caps: Caps) : Incoming()
+
     /** 窗口列表（WINDOW_LIST）：收到即证明对端支持窗口模式。 */
     class Windows(val list: List<WindowInfo>) : Incoming()
 
@@ -235,6 +334,7 @@ object Proto {
             )
             MsgType.HOST_PROOF -> Incoming.Proof(r.bytes(32))
             MsgType.AUTH_RESULT -> Incoming.Auth(r.bool(), r.u8())
+            MsgType.HOST_CAPS -> Incoming.HostCaps(readCaps(r))
             MsgType.DISPLAY_LIST -> {
                 val n = r.u8()
                 val list = ArrayList<DisplayInfo>(n)
@@ -285,7 +385,7 @@ object Proto {
                     if (titleLen > WindowTopic.MAX_TITLE_BYTES) {
                         throw ProtocolException("窗口标题过长: " + titleLen)
                     }
-                    val title = String(r.bytes(titleLen), Charsets.UTF_8)
+                    val title = decodeStrictUtf8(r.bytes(titleLen))
                     list.add(WindowInfo(id, x, y, w, h, flags, title))
                 }
                 Incoming.Windows(list)
@@ -322,6 +422,58 @@ object Proto {
             MsgType.SESSION_ENDED -> Incoming.SessionEnded
             else -> Incoming.Unknown(type)
         }
+    }
+
+    /**
+     * 严格 UTF-8 解码：非法字节序列抛 ProtocolException（与 Rust 侧一致）。
+     *
+     * 不能用 String(bytes, UTF_8)：Java 会用替换字符静默吃掉非法序列，三端行为就漂移了。
+     */
+    private fun decodeStrictUtf8(bytes: ByteArray): String {
+        val decoder = Charsets.UTF_8.newDecoder()
+            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+        return try {
+            decoder.decode(java.nio.ByteBuffer.wrap(bytes)).toString()
+        } catch (e: java.nio.charset.CharacterCodingException) {
+            throw ProtocolException("窗口标题不是合法 UTF-8: " + e.message)
+        }
+    }
+
+    /** 读 10 字节固定 caps 载荷（CAPABILITIES.md §1）。 */
+    private fun readCaps(r: ByteReader): Caps = Caps(
+        features = r.u32(),
+        maxFps = r.u16(),
+        maxBlockSize = r.u16(),
+        codecMask = r.u8(),
+        audioMask = r.u8(),
+    )
+
+    private fun writeCaps(w: ByteWriter, caps: Caps) {
+        w.u32(caps.features)
+        w.u16(caps.maxFps)
+        w.u16(caps.maxBlockSize)
+        w.u8(caps.codecMask)
+        w.u8(caps.audioMask)
+    }
+
+    /** 移动端主控端能力（PICO/Harmony 共用口径）：窗口 + 多屏 + 帧率提示。 */
+    fun mobileControllerCaps(maxFps: Int = 60): Caps = Caps.mobileController(maxFps)
+
+    /** CLIENT_CAPS(0x08)：客户端能力声明（鉴权成功后发一次）。 */
+    fun clientCaps(caps: Caps): ByteArray {
+        val w = ByteWriter()
+        w.u8(MsgType.CLIENT_CAPS)
+        writeCaps(w, caps)
+        return w.toByteArray()
+    }
+
+    /** HOST_CAPS(0x09) 的编码形式（测试伪造对端用）。 */
+    fun hostCaps(caps: Caps): ByteArray {
+        val w = ByteWriter()
+        w.u8(MsgType.HOST_CAPS)
+        writeCaps(w, caps)
+        return w.toByteArray()
     }
 
     fun clientHello(clientId: ByteArray, nonceC: ByteArray): ByteArray {

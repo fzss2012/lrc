@@ -3,6 +3,7 @@
 //! 全部手写小端二进制，零第三方依赖，方便被控端与主控端共用同一份实现。
 //! 设计见 `docs/DESIGN.md`。
 
+pub mod caps;
 pub mod grid;
 pub mod input;
 pub mod message;
@@ -21,6 +22,7 @@ pub use message::{
     MSG_WINDOW_LIST, MAX_VIEWPORT, MAX_WINDOWS, MAX_WINDOW_TITLE, WINDOW_DESKTOP,
     WINDOW_REFRESH,
 };
+pub use caps::{legacy_peer_caps, NegotiatedCaps};
 pub use wire::{ProtoError, Reader, Writer};
 pub use message::SessionRoute;
 
@@ -42,6 +44,22 @@ pub mod codec_tag {
     pub const H264: u8 = 3;
     /// 视频码流：HEVC / H.265
     pub const HEVC: u8 = 4;
+}
+
+/// CAPS.codec_mask 的位定义（与 `codec_tag` 的编号是两套东西：这里是能力位，不是编码标签）。
+pub mod codec_bits {
+    pub const LOSSLESS: u8 = 1 << 0;
+    pub const JPEG: u8 = 1 << 1;
+    pub const RAW: u8 = 1 << 2;
+    pub const H264: u8 = 1 << 3;
+    pub const HEVC: u8 = 1 << 4;
+    /// 块模式三项全开（永远可用的兜底）。
+    pub const BLOCKS: u8 = LOSSLESS | JPEG | RAW;
+}
+
+/// CAPS.audio_mask 的位定义。
+pub mod audio_bits {
+    pub const OPUS: u8 = 1 << 0;
 }
 
 /// CLIENT_CAPS / HOST_CAPS 的 feature bits。

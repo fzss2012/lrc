@@ -337,14 +337,14 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lrc-adapt"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "log",
 ]
 
 [[package]]
 name = "lrc-audio"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "anyhow",
  "log",
@@ -354,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "lrc-bench"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -366,7 +366,7 @@ dependencies = [
 
 [[package]]
 name = "lrc-capture"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "log",
  "lrc-proto",
@@ -377,7 +377,7 @@ dependencies = [
 
 [[package]]
 name = "lrc-client"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -397,7 +397,7 @@ dependencies = [
 
 [[package]]
 name = "lrc-codec"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "jpeg-decoder",
  "jpeg-encoder",
@@ -408,15 +408,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "lrc-conformance"
+version = "0.2.0-rc.1"
+dependencies = [
+ "hmac",
+ "lrc-proto",
+ "lrc-transport",
+ "sha2",
+]
+
+[[package]]
 name = "lrc-directory"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "lrc-host"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -437,7 +447,7 @@ dependencies = [
 
 [[package]]
 name = "lrc-linux"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -457,7 +467,7 @@ dependencies = [
 
 [[package]]
 name = "lrc-panel"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "env_logger",
  "log",
@@ -468,11 +478,11 @@ dependencies = [
 
 [[package]]
 name = "lrc-proto"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 
 [[package]]
 name = "lrc-relay"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -484,7 +494,7 @@ dependencies = [
 
 [[package]]
 name = "lrc-render"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "log",
  "lrc-proto",
@@ -494,7 +504,7 @@ dependencies = [
 
 [[package]]
 name = "lrc-supervisor"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "env_logger",
  "log",
@@ -504,7 +514,7 @@ dependencies = [
 
 [[package]]
 name = "lrc-transport"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "hmac",
  "log",
@@ -516,7 +526,7 @@ dependencies = [
 
 [[package]]
 name = "lrc-udp"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "log",
  "thiserror",
@@ -525,7 +535,7 @@ dependencies = [
 
 [[package]]
 name = "lrc-video"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "anyhow",
  "env_logger",

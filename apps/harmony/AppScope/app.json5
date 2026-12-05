@@ -4,8 +4,8 @@
     // 换成正式证书时，这里应改回自有 bundleName（如 com.lrc.harmony）。
     "bundleName": "art.twinasset.dsh",
     "vendor": "example",
-    "versionCode": 1000000,
-    "versionName": "1.0.0",
+    "versionCode": 1000001,
+    "versionName": "0.2.0-rc.1",
     "buildVersion": "1",
     "icon": "$media:layered_image",
     "label": "$string:app_name"

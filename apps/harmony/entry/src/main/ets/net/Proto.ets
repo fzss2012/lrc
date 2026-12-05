@@ -15,6 +15,10 @@ export class MsgType {
   static readonly SESSION_HELLO: number = 0x05;
   static readonly HOST_PROOF: number = 0x06;
   static readonly SESSION_ENDED: number = 0x07;
+  /** 客户端能力声明（鉴权成功后发一次，CAPABILITIES.md §1）。 */
+  static readonly CLIENT_CAPS: number = 0x08;
+  /** 被控端能力回应（只在收到 CLIENT_CAPS 后回）。 */
+  static readonly HOST_CAPS: number = 0x09;
   static readonly VIDEO_FRAME: number = 0x10;
   static readonly CURSOR_SHAPE: number = 0x11;
   static readonly CURSOR_POS: number = 0x12;
@@ -44,6 +48,96 @@ export class CodecTag {
 export class FrameFlags {
   static readonly FULL: number = 1;
   static readonly KEY: number = 2;
+}
+
+/** CLIENT_CAPS / HOST_CAPS 的 feature bits（对应 lrc-proto 的 feature_bits）。 */
+export class FeatureBits {
+  static readonly WINDOW_MODE: number = 1;
+  static readonly MULTI_DISPLAY: number = 1 << 1;
+  static readonly AUDIO_OPUS: number = 1 << 2;
+  static readonly VIDEO_H264: number = 1 << 3;
+  static readonly VIDEO_HEVC: number = 1 << 4;
+  static readonly KEYBOARD: number = 1 << 5;
+  static readonly IME: number = 1 << 6;
+  static readonly CLIPBOARD: number = 1 << 7;
+  static readonly FRAME_RATE_HINT: number = 1 << 8;
+  /** 被控端只投屏/协助（只有 HostCaps 有意义）。 */
+  static readonly VIEW_ONLY: number = 1 << 9;
+}
+
+/** CAPS.codec_mask 的位定义（不是 CodecTag 的编号，是能力位）。 */
+export class CodecBits {
+  static readonly LOSSLESS: number = 1;
+  static readonly JPEG: number = 2;
+  static readonly RAW: number = 4;
+  static readonly H264: number = 8;
+  static readonly HEVC: number = 16;
+  static readonly BLOCKS: number = CodecBits.LOSSLESS | CodecBits.JPEG | CodecBits.RAW;
+}
+
+/** CAPS.audio_mask 的位定义。 */
+export class AudioBits {
+  static readonly OPUS: number = 1;
+}
+
+/** 能力声明（CLIENT_CAPS 0x08 / HOST_CAPS 0x09，固定 10 字节）。 */
+export class Caps {
+  features: number;
+  maxFps: number;
+  maxBlockSize: number;
+  codecMask: number;
+  audioMask: number;
+
+  constructor(features: number, maxFps: number, maxBlockSize: number, codecMask: number, audioMask: number) {
+    this.features = features;
+    this.maxFps = maxFps;
+    this.maxBlockSize = maxBlockSize;
+    this.codecMask = codecMask;
+    this.audioMask = audioMask;
+  }
+
+  supports(feature: number): boolean {
+    return (this.features & feature) !== 0;
+  }
+
+  windowMode(): boolean {
+    return this.supports(FeatureBits.WINDOW_MODE);
+  }
+
+  viewOnly(): boolean {
+    return this.supports(FeatureBits.VIEW_ONLY);
+  }
+
+  audioOpus(): boolean {
+    return this.supports(FeatureBits.AUDIO_OPUS) && (this.audioMask & AudioBits.OPUS) !== 0;
+  }
+
+  /** 视频编码能力位：H.264 优先；0 = 不支持（CAPABILITIES.md §5）。 */
+  preferredVideoCodec(): number {
+    if (this.supports(FeatureBits.VIDEO_H264) && (this.codecMask & CodecBits.H264) !== 0) {
+      return CodecBits.H264;
+    }
+    if (this.supports(FeatureBits.VIDEO_HEVC) && (this.codecMask & CodecBits.HEVC) !== 0) {
+      return CodecBits.HEVC;
+    }
+    return 0;
+  }
+
+  /**
+   * HarmonyOS 主控端能力：窗口 + 多屏 + 帧率提示；块模式兜底。
+   *
+   * 不声明视频/音频（Harmony 视频/音频通道未实现）——被控端据此不启动编码器，
+   * 这就是"移动端不再需要给被控端加 --video off"的来源（CAPABILITIES.md §6）。
+   */
+  static mobileController(maxFps: number = 60, maxBlockSize: number = 64): Caps {
+    return new Caps(
+      FeatureBits.WINDOW_MODE | FeatureBits.MULTI_DISPLAY | FeatureBits.FRAME_RATE_HINT,
+      maxFps,
+      maxBlockSize,
+      CodecBits.BLOCKS,
+      0,
+    );
+  }
 }
 
 export class AuthReason {
@@ -292,6 +386,8 @@ export class IncomingKind {
   static readonly HELLO: string = 'hello';
   static readonly PROOF: string = 'proof';
   static readonly AUTH: string = 'auth';
+  /** 被控端能力回应（HOST_CAPS）：只有发过 ClientCaps 才会收到。 */
+  static readonly HOST_CAPS: string = 'host_caps';
   static readonly DISPLAYS: string = 'displays';
   static readonly WINDOWS: string = 'windows';
   static readonly CAPTURE_RECT: string = 'capture_rect';
@@ -313,6 +409,7 @@ export class Incoming {
   proof: Uint8Array | null = null;
   authOk: boolean = false;
   authReason: number = 0;
+  caps: Caps | null = null;
   displays: DisplayInfo[] = [];
   windows: WindowInfo[] = [];
   captureRect: CaptureRectInfo | null = null;
@@ -414,6 +511,11 @@ export class Proto {
       const msg = new Incoming(IncomingKind.AUTH, type);
       msg.authOk = r.bool();
       msg.authReason = r.u8();
+      return msg;
+    }
+    if (type === MsgType.HOST_CAPS) {
+      const msg = new Incoming(IncomingKind.HOST_CAPS, type);
+      msg.caps = new Caps(r.u32(), r.u16(), r.u16(), r.u8(), r.u8());
       return msg;
     }
     if (type === MsgType.DISPLAY_LIST) {
@@ -610,6 +712,35 @@ export class Proto {
     const w = new ByteWriter(32);
     w.u8(MsgType.INPUT_EVENT);
     event.encode(w);
+    return w.toUint8Array();
+  }
+
+  /** 移动端主控端能力（PICO/Harmony 共用口径）。 */
+  static mobileControllerCaps(maxFps: number = 60): Caps {
+    return Caps.mobileController(maxFps);
+  }
+
+  static writeCaps(w: ByteWriter, caps: Caps): void {
+    w.u32(caps.features);
+    w.u16(caps.maxFps);
+    w.u16(caps.maxBlockSize);
+    w.u8(caps.codecMask);
+    w.u8(caps.audioMask);
+  }
+
+  /** CLIENT_CAPS(0x08)：客户端能力声明（鉴权成功后发一次）。 */
+  static clientCaps(caps: Caps): Uint8Array {
+    const w = new ByteWriter(16);
+    w.u8(MsgType.CLIENT_CAPS);
+    Proto.writeCaps(w, caps);
+    return w.toUint8Array();
+  }
+
+  /** HOST_CAPS(0x09)：测试伪造被控端用。 */
+  static hostCaps(caps: Caps): Uint8Array {
+    const w = new ByteWriter(16);
+    w.u8(MsgType.HOST_CAPS);
+    Proto.writeCaps(w, caps);
     return w.toUint8Array();
   }
 

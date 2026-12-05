@@ -284,15 +284,36 @@ impl Drop for VideoPipeline {
 
 /// 会话建立时调用：创建编码器 + 预热探测 + 启动编码线程。
 ///
+/// h264/hevc 是能力协商后客户端声明可解码的编码（CAPABILITIES.md §2/§5）：
+/// auto 模式下只有客户端支持的编码才会被选中；显式 --video hevc 但客户端不支持时
+/// 直接返回 None（块模式兜底），不偷偷降成 h264。
+///
 /// 返回 None 表示视频通道不可用（调用方应当永久留在块模式，不要重试）。
-pub fn start(args: &Args, width: u32, height: u32, shared: Arc<Shared>) -> Option<VideoPipeline> {
+pub fn start(
+    args: &Args,
+    width: u32,
+    height: u32,
+    shared: Arc<Shared>,
+    h264_allowed: bool,
+    hevc_allowed: bool,
+) -> Option<VideoPipeline> {
     if args.video.is_off() {
         return None;
     }
     let ffmpeg_codec = match args.video {
-        VideoChoice::H264 => "h264_nvenc",
-        // auto / hevc 都先用 hevc_nvenc；探测失败就整条通道不可用（不会退回 h264）
-        _ => "hevc_nvenc",
+        VideoChoice::H264 if h264_allowed => "h264_nvenc",
+        VideoChoice::Hevc if hevc_allowed => "hevc_nvenc",
+        VideoChoice::Auto if hevc_allowed => "hevc_nvenc",
+        VideoChoice::Auto if h264_allowed => "h264_nvenc",
+        _ => {
+            log::info!(
+                "视频通道按能力协商关闭（--video {}，客户端可解码 h264={} hevc={}）",
+                args.video.label(),
+                h264_allowed,
+                hevc_allowed
+            );
+            return None;
+        }
     };
     let Some(tag) = lrc_video::codec_tag_of(ffmpeg_codec) else {
         log::warn!("视频通道不可用（未知编码器 {ffmpeg_codec}），永久使用块模式");
