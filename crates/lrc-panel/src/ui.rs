@@ -436,7 +436,7 @@ fn create_controls(hwnd: HWND) {
     create(hwnd, "CHECK", "允许本机被控", 20, 106, 168, 28, ALLOW);
     create(hwnd, "BUTTON", "结束当前会话", 192, 104, 133, 31, END);
 
-    create(hwnd, "STATIC", "我的其他电脑", 20, 159, 155, 24, OTHERS);
+    create(hwnd, "STATIC", "我的其他电脑（App 内被控，仅观看）", 20, 159, 330, 24, OTHERS);
     create(hwnd, "STATIC", "", 175, 158, 425, 34, FRESHNESS);
     create(hwnd, "LISTBOX", "", 20, 197, 580, 105, LIST);
     create(hwnd, "BUTTON", "连接", 20, 311, 139, 33, CONNECT);
@@ -453,7 +453,7 @@ fn create_controls(hwnd: HWND) {
     create(
         hwnd,
         "STATIC",
-        "HDC 远控（需要开发者模式，内置华为组件仅限个人研究）",
+        "HDC 真远控（需要开发者模式，内置华为组件仅限个人研究）",
         20,
         604,
         580,
@@ -467,7 +467,7 @@ fn create_controls(hwnd: HWND) {
     create(
         hwnd,
         "STATIC",
-        "首次打开会显示使用提示；画面与输入走 HDC，与账号会话互不影响。",
+        "真远控：HDC 直连手机（不依赖手机 App）；App 内被控=上方账号列表，仅观看。",
         20,
         796,
         580,

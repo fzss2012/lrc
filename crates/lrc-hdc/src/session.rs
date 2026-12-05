@@ -435,7 +435,7 @@ impl Partial {
         for port in self.ports.drain(..) {
             let _ = self.hdc.fport_remove(&self.sn, port);
         }
-        self.hdc.kill_screen_casting_daemon(&self.sn);
+        kill_all_screen_casting(&self.hdc, &self.sn);
         if self.started_agent_daemon {
             stop_agent_daemon(&self.hdc, &self.sn);
         }
@@ -535,6 +535,10 @@ fn prepare_inner(
     screen_info: &Arc<Mutex<Option<ScreenInfo>>>,
     partial: &mut Partial,
 ) -> HdcResult<Prepared> {
+    // 上一次会话被强杀/崩溃可能留下投屏 server 进程和 fport 规则：
+    // 先清理干净，否则新旧 server 会抢 @scrcpy_grpc_socket，表现为 gRPC 建流超时（§3.3/§11）。
+    kill_all_screen_casting(&hdc, &sn);
+    let _ = hdc.cleanup_stale_fports(&sn);
     // 控制通道：agent 推送 + daemon
     partial.started_agent_daemon = ensure_agent_daemon(&hdc, &sn, &agent_asset, agent_variant, stop)?;
     if cancelled(stop) {
@@ -685,6 +689,29 @@ fn screen_casting_pids(hdc: &Hdc, sn: &str, extension: &str) -> Vec<u32> {
         })
         .filter_map(|line| parse_pid(&line))
         .collect()
+}
+
+/// 本通道拉起过的所有视频 server 进程（不限 extension 名称，用于清理遗留实例）。
+fn all_screen_casting_pids(hdc: &Hdc, sn: &str) -> Vec<u32> {
+    ps_lines(hdc, sn)
+        .into_iter()
+        .filter(|line| {
+            line.contains("extension-name")
+                && line.contains("singleness")
+                && !line.contains("grep")
+                && !line.contains("sh -c")
+        })
+        .filter_map(|line| parse_pid(&line))
+        .collect()
+}
+
+fn kill_all_screen_casting(hdc: &Hdc, sn: &str) {
+    let pids = all_screen_casting_pids(hdc, sn);
+    if !pids.is_empty() {
+        log::info!("hdc: 清理遗留投屏 server {} 个", pids.len());
+        kill_pids(hdc, sn, &pids);
+        thread::sleep(Duration::from_millis(400));
+    }
 }
 
 /// uitest agent daemon 进程（不带 extension-name 的 singleness 进程）。
@@ -860,7 +887,7 @@ fn start_screen_server(
         ));
     }
     // 停掉旧实例（规范 §3.3：同一设备同一时刻只允许一个 HDC 会话）
-    hdc.kill_screen_casting_daemon(sn);
+    kill_all_screen_casting(hdc, sn);
     thread::sleep(Duration::from_millis(300));
     let device_md5 = hdc.md5_device(sn, assets::DEVICE_SERVER_PATH);
     let mut errors: Vec<String> = Vec::new();
@@ -937,7 +964,7 @@ fn start_screen_server(
                         format!("（{reason}）")
                     }
                 ));
-                hdc.kill_screen_casting_daemon(sn);
+                kill_all_screen_casting(hdc, sn);
             }
             Err(e) => errors.push(format!("{}: {e}", candidate.name)),
         }
@@ -1116,7 +1143,7 @@ fn stream_loop(
 
 fn restart_video_server(prepared: &Prepared) -> HdcResult<()> {
     log::info!("hdc: 重建投屏 server");
-    prepared.hdc.kill_screen_casting_daemon(&prepared.sn);
+    kill_all_screen_casting(&prepared.hdc, &prepared.sn);
     thread::sleep(Duration::from_millis(600));
     let _ = prepared.hdc.fport_remove(&prepared.sn, prepared.video_port);
     let dummy_stop = Arc::new(AtomicBool::new(false));
@@ -1603,7 +1630,7 @@ fn cleanup_prepared(prepared: &Prepared) {
     log::info!("hdc: 清理会话（fport/daemon）");
     let _ = prepared.hdc.fport_remove(&prepared.sn, prepared.video_port);
     let _ = prepared.hdc.fport_remove(&prepared.sn, prepared.control_port);
-    prepared.hdc.kill_screen_casting_daemon(&prepared.sn);
+    kill_all_screen_casting(&prepared.hdc, &prepared.sn);
     if prepared.started_agent_daemon {
         stop_agent_daemon(&prepared.hdc, &prepared.sn);
     }

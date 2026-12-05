@@ -16,6 +16,40 @@
 
 本通道独立于 lrc-proto：没有新增消息、没有改 PROTO_VERSION，不影响现有账号/App 通道。
 
+## 1.1 路线 A 决策：HDC = 「真远控」模式，账号/P2P = 「App 内被控」模式
+
+Windows 控制器里同时保留两条到 HarmonyOS 的通道，面板上明确分开（规范 §1.3）：
+
+| 模式 | 面板入口 | 依赖 | 能力 | 适用 |
+| --- | --- | --- | --- | --- |
+| **HDC 真远控**（本轮实现） | 面板底部「HDC 真远控（需要开发者模式）」 | hdc + 设备开发者模式 + hosScrcpy 组件 | 视频 + 触摸/鼠标 + Home/Back/电源/音量 + 文本；不依赖手机 App 前端 | 零售机真远控 |
+| **App 内被控**（账号 / P2P） | 面板上方「我的其他电脑（App 内被控，仅观看）」 | 账号目录 + 手机 App 登录并「允许被控」 | VIEW_ONLY 投屏/协助，不注入输入 | 协助/观看、无开发者模式时 |
+
+HDC 通道的数据流（与路线 A 完全对应）：
+
+```text
+面板「打开远控窗口」
+  → lrc-hdc-viewer（Win32 + D3D11，复用 lrc-render / lrc-video 解码）
+      → HdcBridge：hdc list/shell/file send/fport，uitest 版本门禁，server 变体 md5 推送与回退
+      → VideoClient：h2 手写 gRPC ScrcpyService/onStart → ReplyMessage → Annex-B H.264
+                    → FFmpeg 解码 BGRA → Presenter 上屏
+      → InputClient：uitest agent JSON-RPC（touch/mouse/wheel）+ hdc shell uinput（Home/Back/电源/音量）
+```
+
+真实链路已验证（Windows 面板 → 手机，PLA-AL10 / HarmonyOS 7.0.0.111 / uitest 7.0.0.1）：
+面板 HDC 列表发现设备 → 打开远控窗口（标题「投屏中」，D3D11 呈现手机实时画面）→ 在窗口内点击手机图标，手机立即响应（触摸注入生效）。
+
+### 1.2 健壮性：残留 fport / 投屏 daemon 清理（本轮实测问题）
+
+反复起停（尤其控制端被强杀）会在设备端留下大量：
+- `fport` 规则（一次实测残留 30+ 条指向 `localabstract:uitest_socket/scrcpy_grpc_socket`）；
+- `uitest start-daemon ... --extension-name` 投屏进程（一次实测 10+ 个，抢同一个 abstract socket）。
+
+表现是 `gRPC 建流超时（10s）` + 重连。修复（crates/lrc-hdc）：
+- Preparing 前先按 `ps -ef` 解析 **所有** extension-name 投屏进程并 `kill -9`（不再依赖设备端 grep/awk 管道）；
+- 解析 `hdc fport ls`，移除本机 SN 名下指向 uitest/scrcpy socket 的残留规则；
+- 启动 server 的存活校验排除 `sh -c` 包装行，避免把启动命令本身误判成 daemon 已就绪。
+
 ## 2. 组件（Huawei hosScrcpy）从哪来
 
 华为 hosScrcpy jar 与 hdc 二进制**不在 Apache-2.0 范围**，仓库不提交这些二进制（规范 §10，仅限个人研究）。

@@ -400,6 +400,44 @@ impl Hdc {
             .unwrap_or_default()
     }
 
+    /// 清理本通道遗留的端口转发规则（进程被强杀/崩溃后 fport 会残留）。
+    ///
+    /// 规范 §3.3 要求同一设备同一时刻只允许一个 HDC 会话，因此把本机 SN 名下
+    /// 指向 uitest/scrcpy socket 的规则全部移除是安全的；不误删其它设备的规则。
+    pub fn cleanup_stale_fports(&self, sn: &str) -> usize {
+        let out = match self.run(&["-t", sn, "fport", "ls"], Duration::from_secs(10)) {
+            Ok(out) => out,
+            Err(_) => return 0,
+        };
+        let mut removed = 0;
+        for line in out.stdout.lines() {
+            let line = line.trim();
+            if !line.starts_with(sn) {
+                continue;
+            }
+            let mentions_ours = line.contains("localabstract:uitest_socket")
+                || line.contains("localabstract:scrcpy_grpc_socket")
+                || line.contains("tcp:8012");
+            if !mentions_ours {
+                continue;
+            }
+            let Some(local) = line.split_whitespace().find(|t| t.starts_with("tcp:")) else {
+                continue;
+            };
+            if self
+                .run(&["-t", sn, "fport", "rm", local], Duration::from_secs(10))
+                .map(|o| o.ok())
+                .unwrap_or(false)
+            {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            log::info!("hdc: 清理残留 fport {removed} 条");
+        }
+        removed
+    }
+
     /// hdc file send（规范 §3.2 第 4 条）。
     pub fn file_send(
         &self,
