@@ -42,6 +42,10 @@
   Windows 主控端（受管 lrc-client）打开 viewer 正常观看 Harmony 屏幕，目录状态 available→busy→available。
   新增 4 个 caps 单测（Harmony 单测 44/44）。
 - Harmony 本地单测：40/40 通过（含新增 conformance caps/window/HMAC 向量测试）；本机 DevEco/hvigor 可直接跑。
+- **Phase 1 主线 A 首版（2026-12-05）**：PICO H.264 硬解视频通道跑通——MediaCodec `c2.qti.avc.decoder`、1080p 约 30fps、4Mbps，
+  真机流界面 35fps/rtt22ms（relay）；不依赖 Surface（PICO 6.3 ImageReader 会 JNI abort），CPU YUV 4 线程转换 20ms/帧。
+  音频 Opus 通路已实现（Ogg 页解析 + OpusHead csd + 抖动队列），但真机 `c2.android.opus.decoder` 暂无 PCM 输出（未出声，待排查）；视频内存复用未做。
+  视频模式与块模式可互切，窗口模式仍走块模式（规范 v1）。
 - PICO 真机（B3110 / PICO OS 6.3.1）：APK 安装、账号列表、连 Windows host（relay→direct_udp）、caps 协商、1920x1080 桌面 27–30fps/rtt10ms 通过；
   窗口列表（7–8 窗口、标题/尺寸/最小化/跨屏不可选）、选择 824x485 窗口（viewport 824x485 changed=true）、输入 origin（tap→光标反推 origin 与实际窗口一致）、返回桌面 都已在真机通过（C1–C5）；W4 视口切换实测 211–226ms（≤300ms）；
   修复真机崩溃（Kotlin 接口默认方法在匿名对象上抛 AbstractMethodError）。APK 已加 switchMs 日志用于 W4。

@@ -73,20 +73,20 @@ class ConformanceVectorsTest {
 
     @Test
     fun clientCapsVectorRoundTrips() {
-        // 与本端 mobileController 能力同口径：窗口 + 多屏 + 帧率提示，无视频/音频
+        // 与本端 mobileController 能力同口径：窗口 + 多屏 + 帧率提示 + H.264（Phase 1），无音频
         val caps = Proto.mobileControllerCaps(60)
         val payload = Proto.clientCaps(caps)
         assertEquals(MsgType.CLIENT_CAPS, payload[0].toInt() and 0xff)
         assertEquals(11, payload.size) // 1 字节类型 + 10 字节固定载荷
-        // 手工核对小端布局（features=0x103, fps=60, block=64, codec=0x7, audio=0）
+        // 手工核对小端布局（features=0x10f, fps=60, block=64, codec=0xf, audio=1）
         assertEquals(
-            "08030100003c0040000700",
+            "080f0100003c0040000f01",
             hexOf(payload),
         )
-        // 能力位语义：移动端不声明视频/音频 → 被控端不会启动编码器
+        // 能力位语义：Phase 1 声明 H.264 视频 + Opus 音频
         assertTrue(caps.windowMode)
-        assertFalse(caps.audioOpus)
-        assertEquals(0, caps.preferredVideoCodec)
+        assertTrue(caps.audioOpus)
+        assertEquals(CodecBits.H264, caps.preferredVideoCodec)
     }
 
     @Test

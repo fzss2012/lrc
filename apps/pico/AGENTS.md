@@ -40,6 +40,14 @@ PICO OS 6 / Spatial SDK 6.3.4 的可安装 APK，把 D:\lrc 的自研远控协�
 
 画面：
 - 块模式收流：`LOSSLESS`（zstd + 左预测 / 调色板 8bit·4bit）、`JPEG`、`RAW`
+- **H.264 视频通道（Phase 1 首版，2026-12-05）**：MediaCodec 硬解（`c2.qti.avc.decoder`）；
+  不用 Surface/ImageReader（PICO 6.3 会 JNI abort），无 Surface + `getOutputImage` 读 YUV；
+  bulk copy + 4 线程转换 20–22ms/帧；1080p 约 30fps、4Mbps；块/视频互切。
+- **Opus 音频通道（Phase 1 首版，2026-12-05）**：AudioFrame.data 是 **Ogg 页**（host 用 ffmpeg ogg muxer），
+  客户端拆页、取 OpusHead 作 csd-0、OpusTags 跳过、音频页载荷喂 `c2.android.opus.decoder`；
+  解码 PCM 进抖动队列（>500ms 丢旧帧）→ AudioTrack 48k/2ch。
+  **当前卡点**：真机上音频页/OpusHead/解码器启动都正常、输入回调 50 包/s，但 `c2.android.opus.decoder`
+  不产 PCM（无 output callback、AudioTrack 未创建），尚未出声；待试 csd 变体/裸包/libopus NDK。
 - 增量刷新：按脏块区域 `Bitmap.setPixels`，Compose `drawBehind` 缩放显示（含 letterbox）
 - **窗口模式**：`WINDOW_LIST / SELECT_WINDOW / CAPTURE_RECT / FRAME_RATE` 四条新消息（不提升协议版本）
   - 收到 `CAPTURE_RECT` → 会话线程加锁重建帧空间 → 清脏区 → 补发 `REQUEST_FULL`
@@ -52,8 +60,8 @@ PICO OS 6 / Spatial SDK 6.3.4 的可安装 APK，把 D:\lrc 的自研远控协�
 - 输入：触摸/射线坐标 → viewport 局部坐标（对端负责加 origin），发送 MouseMove / MouseButton 左键
 - 会话结束/断开后回到连接页；显示端尺寸来自 ServerHello
 
-未实现（下一步）：MediaCodec 视频通道（H.264/HEVC）、键盘与输入法、滚轮/右键/中键、
-多屏切换、音频、断线自动重连、窗口级采集（W-B）、多窗口并流。
+未实现（下一步）：音频真机出声验证、HEVC 视频、视频内存复用、键盘与输入法、滚轮/右键/中键、
+多屏切换、断线自动重连、窗口级采集（W-B）、多窗口并流。
 
 ## 关键文件
 
@@ -86,7 +94,7 @@ PICO OS 6 / Spatial SDK 6.3.4 的可安装 APK，把 D:\lrc 的自研远控协�
 $env:JAVA_HOME = 'C:\Program Files\Microsoft\jdk-17.0.18.8-hotspot'   # JDK 25 会挂 AGP
 cd Y:\pico-desktop
 .\gradlew.bat assembleDebug
-.\gradlew.bat testDebugUnitTest        # 97 个 JVM 单测（协议/传输/窗口模式/伪造对端/目录/会话证词/relay 信封）
+.\gradlew.bat testDebugUnitTest        # 102 个 JVM 单测（协议/传输/窗口模式/伪造对端/目录/会话证词/relay 信封）
 .\gradlew.bat test                    # 同上
 
 pico-cli emulator start --avd Pico_Emulator_6_2      # x86_64，API 36
@@ -122,7 +130,7 @@ D:\lrc\target\ship\release\lrc-host.exe --password 1234 --audio off --video off 
 
 ## 验证状态（2026-12-05，direct + relay）
 
-- `assembleDebug` 通过；`testDebugUnitTest` **97 个单测全部通过**（0 失败）
+- `assembleDebug` 通过；`testDebugUnitTest` **102 个单测全部通过**（0 失败）
 - 单测覆盖：
   - `UdpLinkTest`：回环直连、分片/重组、保活、死链、10% 丢包 + 20% 乱序
   - `RelayE2ETest`：REGISTER/CONNECT/PEER_WANTS + 双向打洞 → `direct_udp` 收发
@@ -154,12 +162,18 @@ D:\lrc\target\ship\release\lrc-host.exe --password 1234 --audio off --video off 
     运行期调用该方法会 `AbstractMethodError`。已开 `-Xjvm-default=all`；新增回调仍建议显式 override
   - 真机 adb 掉线（USB 供电/休眠）会让会话以「udp 对端 6s 无响应」断开；联调前先
     `adb shell svc power stayon true`，并保持应用在前台（后台会被系统限流/挂起）
+  - **MediaCodec + ImageReader 的 Surface 输出在 PICO 6.3 上会 JNI abort**（NewDirectByteBuffer
+    nullptr）：改用无 Surface 的 ByteBuffer 输出 + `getOutputImage`（COLOR_FormatYUV420Flexible）
+  - **MediaCodec.start() 不能持业务锁**：回调线程要拿同一把锁会死锁（App 卡死、日志停在「启动」）
+  - 逐字节 `ByteBuffer.get(i)` 转换 ~283ms/帧；按行 bulk copy + 4 线程 → 20ms/帧
+  - **host 音频是 Ogg 页不是裸 Opus 包**：必须先拆页取 OpusHead 作 csd-0，直接喂 Ogg 页会
+    `Opus 解码器错误 Error 0xe`（真机踩坑）
 
 ## 验收对照（规范条目）
 
 | 规范 | 条目 | 状态 |
 | --- | --- | --- |
-| 窗口 | W1 单测随 `gradlew test` | ✅ 97 通过（含 conformance 向量） |
+| 窗口 | W1 单测随 `gradlew test` | ✅ 102 通过（含 conformance/VideoAu/Audio） |
 | 窗口 | W2 无对端联调“选窗口→切视口→收流→回桌面” | ✅ `LrcSessionWindowE2ETest`（loopback P2P） |
 | 窗口 | W3 真机 720p ≥58fps | ⏳ 真机窗口 1080p 30fps（受 HostCaps maxFps=30 限制，Phase 1 放宽后再验） |
 | 窗口 | W4 视口切换 ≤300ms | ✅ 真机 211–226ms（switchMs 日志，含视口重建） |
@@ -173,6 +187,11 @@ D:\lrc\target\ship\release\lrc-host.exe --password 1234 --audio off --video off 
 | P2P | A6 1 小时会话内存 <30MiB | ⏳ 未测 |
 | 真机 | 桌面 direct_udp | ✅ B3110 真机 27–43fps / rtt 9–11ms（2026-12-05） |
 | 真机 | 真机打洞 | ✅ direct_udp 打洞成功（第二次连接）；失败时自动 relay_udp |
+| 视频 | V1 单测（VideoAu 编解码 + caps 声明） | ✅ VideoProtoTest / ConformanceVectorsTest |
+| 视频 | V2 真机 H.264 1080p | ✅ 约 30fps、4Mbps、硬解 c2.qti.avc.decoder（2026-12-05） |
+| 视频 | V3 内存/发热 30 分钟 | ⏳ 每帧分配 ~11MB，待复用缓冲后再长跑 |
+| 音频 | A1 单测（AudioFrame 编解码 + caps） | ✅ AudioProtoTest / ConformanceVectorsTest |
+| 音频 | A2 真机 Opus 出声 | ⏳ 包/解码器启动已通；MediaCodec 无 PCM 输出，未出声（待排查） |
 
 ## 约束
 
@@ -182,8 +201,8 @@ D:\lrc\target\ship\release\lrc-host.exe --password 1234 --audio off --video off 
 - 协议以 `D:\lrc\crates\lrc-proto` 为准；改协议先改 Rust 再同步 Kotlin
 - 可靠 UDP / 信令线格式以 `D:\lrc\crates\lrc-udp`、`lrc-relay` 为准；
   relay 媒体信封（`0x10`/`0x90`）按 `lrc-relay` 实现，`dst_tag` 恒为 0（由 relay 按房间路由）
-- **能力协商已接入**（2026-12-05，Phase 0）：鉴权后发 `ClientCaps`（窗口+多屏+帧率提示，不声明视频/音频），
-  收 `HostCaps` 后按协商结果工作；移动端**不再需要被控端加 `--video off`**（被控端按 caps 自动不启动编码器）。
+- **能力协商已接入**（Phase 0；Phase 1 起声明 H.264 + Opus）：鉴权后发 `ClientCaps`（窗口+多屏+帧率提示+
+  H.264+Opus），收 `HostCaps` 后按协商结果工作；被控端按 caps 自动启停编码器（不再需要 `--video off`）。
   被控端声明 `VIEW_ONLY` 时本端丢弃所有输入事件。
 - **窗口模式对端契约 C1–C7 已由 Windows `lrc-host` 实现**（W-A 裁剪式，crates/lrc-host/src/window.rs）：
   本机真实 host 联调通过（`D:\lrc\scripts\verify-window-host.ps1`，新客户端 17 项 + 老客户端兼容 5 项）。
@@ -195,9 +214,9 @@ D:\lrc\target\ship\release\lrc-host.exe --password 1234 --audio off --video off 
 
 ## 下一步（建议顺序）
 
-1. 真机验证 direct_udp 打洞与输入（手柄射线/扳机/键盘）；回填 W3/W4/W6/A6 实测数据
+1. 音频真机出声验证；视频内存复用/NDK NEON；HEVC；30 分钟稳定性（W3/W6/A6 随长跑回填）
 2. ~~被控端实现窗口模式 C1–C7~~（已完成，2026-12-05）：下一步用 PICO 真机连 Windows host，
    联调窗口选择/拖动跟随/输入 origin，回填窗口模式规范 §3 的实测表
-3. MediaCodec 硬解 `VideoAu`（HEVC/H.264）→ 替换块模式作为主路径
+3. ~~MediaCodec 硬解 `VideoAu`（H.264）~~ ✅ 2026-12-05 首版（HEVC 待做；Surface/GLES 待优化）
 4. 多显示器切换（DisplayList + SelectDisplay）、滚轮/右键/中键、断线自动重连
 5. relay 兜底已恢复（2026-12-05）；后续可评估 relay 带宽成本，或在 VPS 侧加多路复用

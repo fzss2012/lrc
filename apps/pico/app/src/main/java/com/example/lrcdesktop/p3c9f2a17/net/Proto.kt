@@ -105,19 +105,21 @@ class Caps(
 
     companion object {
         /**
-         * PICO 主控端能力：窗口 + 多屏 + 帧率提示；块模式兜底。
+         * PICO 主控端能力：窗口 + 多屏 + 帧率提示 + H.264 视频；块模式兜底。
          *
-         * 明确**不**声明视频/音频（MediaCodec 通道未实现）——被控端据此不启动编码器，
-         * 这正是"移动端不再需要给被控端加 --video off"的来源（CAPABILITIES.md §6）。
+         * 视频通道用于桌面模式（窗口模式 v1 仍是块模式，host 选窗后会强制回块）。
+         * 只声明 H.264，被控端会自动选 h264_nvenc（HEVC 解码留到后续）。
          */
         fun mobileController(maxFps: Int = 60, maxBlockSize: Int = 64): Caps = Caps(
             features = FeatureBits.WINDOW_MODE or
                 FeatureBits.MULTI_DISPLAY or
-                FeatureBits.FRAME_RATE_HINT,
+                FeatureBits.FRAME_RATE_HINT or
+                FeatureBits.VIDEO_H264 or
+                FeatureBits.AUDIO_OPUS,
             maxFps = maxFps,
             maxBlockSize = maxBlockSize,
-            codecMask = CodecBits.BLOCKS,
-            audioMask = 0,
+            codecMask = CodecBits.BLOCKS or CodecBits.H264,
+            audioMask = AudioBits.OPUS,
         )
 
         /** 老端（不发 caps）的默认值，仅用于测试/日志说明。 */
@@ -293,6 +295,19 @@ class VideoAu(
     val data: ByteArray,
 )
 
+/** M3 音频帧（0x15）：默认 Opus 48k/2ch/20ms。 */
+class AudioFrame(
+    val tsMs: Int,
+    val seq: Int,
+    val flags: Int,
+    val sampleRate: Int,
+    val channels: Int,
+    val data: ByteArray,
+) {
+    val isOpus: Boolean get() = (flags and 1) != 0
+    val isPcmS16: Boolean get() = (flags and 2) != 0
+}
+
 sealed class Incoming {
     class Hello(val hello: ServerHello) : Incoming()
     /** 被控端证明（0x06）：账号会话模式下先于 AuthRequest 下发。 */
@@ -310,6 +325,7 @@ sealed class Incoming {
     class CaptureRect(val rect: CaptureRectInfo) : Incoming()
     class Frame(val frame: VideoFrame) : Incoming()
     class Au(val au: VideoAu) : Incoming()
+    class Audio(val frame: AudioFrame) : Incoming()
     class CursorPos(val x: Int, val y: Int, val visible: Boolean) : Incoming()
     class CursorShape(val width: Int, val height: Int) : Incoming()
     class Ping(val tsMs: Long) : Incoming()
@@ -406,6 +422,16 @@ object Proto {
                     seq = r.u32(),
                     codec = r.u8(),
                     flags = r.u8(),
+                    data = r.bytes(r.u32()),
+                ),
+            )
+            MsgType.AUDIO_FRAME -> Incoming.Audio(
+                AudioFrame(
+                    tsMs = r.u32(),
+                    seq = r.u32(),
+                    flags = r.u8(),
+                    sampleRate = r.u16(),
+                    channels = r.u8(),
                     data = r.bytes(r.u32()),
                 ),
             )

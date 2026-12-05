@@ -44,7 +44,7 @@
 - 协议：v1；0x08/0x09 caps 与 0x33–0x36 窗口消息已进 lrc-proto，单测通过。
 - Rust：Windows 被控/主控/面板/relay/目录/视频/音频最完整；**Windows 窗口 host C1–C7（W-A）已实现**；
   host/client 已接能力协商（老客户端 legacy 兼容）。
-- PICO：主控端，账号+relay 真实验证；窗口客户端 + caps 已接；视频/音频未做；真机窗口联调待做。
+- PICO：主控端，账号+relay+窗口 C1–C5 真机验证；**H.264 硬解视频通道已跑通（2026-12-05，1080p ~30fps）**；音频未做。
 - HarmonyOS：主控 + 投屏/协助；窗口客户端 + caps 已接；账号未真实验证；视频/音频未做。
 - 工程：**CI（Rust Win/Ubuntu、PICO、向量同步、Harmony self-hosted）与 conformance 已落地**；
   **0.2.0-rc 打包脚本与发布说明已落地**（PICO/Harmony 产物依赖本机工具链）。
@@ -129,7 +129,9 @@
 
 主线 A：PICO 视频/音频（优先）
 
-- H.264 硬解 → Surface；Opus → AudioTrack。
+- H.264 硬解 ✅ 2026-12-05 首版：MediaCodec（`c2.qti.avc.decoder`）**无 Surface + CPU YUV 转换**（PICO 6.3 Surface/ImageReader 会崩）；
+  1080p 约 30fps、4Mbps；YUV→ARGB 4 线程 20ms/帧。Surface/GLES 渲染与内存复用后续优化。
+- Opus → AudioTrack ✅ 2026-12-05 首版（Ogg 页解析 + OpusHead csd + 抖动队列）；真机出声待补验。
 - 块模式/视频模式互切；窗口模式先保持块模式。
 - 自适应码率、关键帧请求、30 分钟稳定性。
 - 验收：真实 Rust host，1080p，音画同步，CPU/发热可接受。

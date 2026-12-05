@@ -114,4 +114,17 @@ class ScreenBufferViewportTest {
         d.reset()
         assertTrue(d.isEmpty)
     }
+
+    @Test
+    fun applyFullPixelsCopiesAndRejectsWrongSize() {
+        val b = ScreenBuffer()
+        assertFalse(b.applyFullPixels(IntArray(0)))
+        b.setViewport(3, 2)
+        val px = intArrayOf(1, 2, 3, 4, 5, 6)
+        assertTrue(b.applyFullPixels(px))
+        assertEquals(1, b.pixels[0])
+        assertEquals(6, b.pixels[5])
+        assertFalse(b.applyFullPixels(intArrayOf(1, 2, 3)))
+        assertEquals(4, b.pixels[3])
+    }
 }

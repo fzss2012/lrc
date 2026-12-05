@@ -236,6 +236,41 @@ SessionAuth 的 UTF-8 也统一到同一实现，避免同类空串边界。
 > 截图说明：PICO 的「截屏」是空间相机画面（含透视/房间），不是面板内容；功能证据以 semantic
 > 状态 + app 日志为准（captures/pico-verify/*.png 仅作现场参考）。
 
+### 6.2.1 PICO 视频通道（Phase 1 首版，2026-12-05）
+
+| 项 | 实测 |
+|---|---|
+| 解码器 | `c2.qti.avc.decoder`（MediaCodec 硬解，H.264） |
+| 码流 | 16667 B/AU × ~30 AU/s ≈ **4.0 Mbps CBR**（host `--video-bitrate 4M`） |
+| 解码帧率 | **≈30 fps**（与 host 视频帧率一致）；流界面状态 `35 fps · rtt 22ms`（relay 会话） |
+| YUV→ARGB | 单线程 283ms/帧 → 先 bulk copy 三平面 + **4 线程按行切片 = 20–22 ms/帧**（1080p） |
+| 尺寸 | 1920x1080（Image stride=1920、slice-height=1080） |
+| 互切 | 静止/块模式与视频模式互切：客户端同时处理 VideoFrame 与 VideoAu；选窗后 host 强制块模式 |
+
+真机踩坑与修复（都已在代码注释里标注）：
+1. **不要用 Surface + ImageReader.getPlanes()**：PICO OS 6.3 上会 JNI abort（
+   `NewDirectByteBuffer nullptr`，`ImageReader$SurfaceImage.getPlanes`）。改为无 Surface 输出 +
+   `COLOR_FormatYUV420Flexible` + `getOutputImage` 读 YUV 平面。
+2. **MediaCodec.start() 不能持业务锁**：start 期间回调线程要拿同一把锁会死锁（表现为 App 卡死、
+   日志停在「解码器启动」）。改为 start() 在锁外执行，started 标志在 start 返回后置位。
+3. **逐字节 `ByteBuffer.get(i)` 太慢**（~140ns/像素）：按行 bulk copy 到 ByteArray + 多线程转换。
+
+已知待优化：每帧分配 IntArray(8MB)+三个平面 ByteArray（~11MB/帧，30fps 约 330MB/s GC 压力）；
+下一步改成环形复用 + 可选 NDK NEON 转换；音频（Opus→AudioTrack）尚未实现。
+
+### 6.2.2 PICO 音频通道（Phase 1 首版，2026-12-05）
+
+| 项 | 实现 / 实测 |
+|---|---|
+| host 编码 | ffmpeg Ogg Opus，32kbps，每 20ms 一个 **Ogg 页**；前两页 OpusHead/OpusTags |
+| 客户端解码 | 拆 Ogg 页 → OpusHead 作 csd-0 → `c2.android.opus.decoder` → PCM |
+| 播放 | AudioTrack 48k/2ch PCM16，抖动队列 3 帧预缓冲，积压 >500ms 丢旧帧 |
+| 单测 | AudioProtoTest（AudioFrame 线格式）+ caps 断言 ✅ |
+| 真机出声 | ⏳ **未出声**：OpusHead/OpusTags、解码器启动、输入回调 50 包/s 都正常；但 `c2.android.opus.decoder` 无 output callback，AudioTrack 未创建。待试 csd 变体/裸 Opus 包/libopus NDK |
+
+踩坑：AudioFrame.data 不是裸 Opus 包而是 Ogg 页，直接喂解码器会 `Error 0xe`；必须先提取 OpusHead 作
+csd-0 并拆出音频页载荷。解码器 / AudioTrack 的启动也必须避免持业务锁调用 MediaCodec.start()。
+
 ### 6.3 Harmony 被控（投屏/协助）真机数据（2026-12-05）
 
 > 设备：HUAWEI Mate 70 Pro+（采集 1316×2832，编码长边上限 1280 → 帧空间 595×1280）；

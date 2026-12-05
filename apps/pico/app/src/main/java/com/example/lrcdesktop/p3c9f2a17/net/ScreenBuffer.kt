@@ -97,6 +97,23 @@ class ScreenBuffer {
         }
     }
 
+    /**
+     * 视频通道整帧写入（MediaCodec 解码结果）。
+     *
+     * 尺寸必须与当前视口一致（窗口模式切走后 host 不会再发 VideoAu）；不一致直接丢弃，
+     * 避免把桌面尺寸的帧写进窗口视口。
+     */
+    fun applyFullPixels(src: IntArray): Boolean {
+        synchronized(lock) {
+            val w = _width
+            val h = _height
+            if (w <= 0 || h <= 0 || src.size != w * h) return false
+            System.arraycopy(src, 0, _pixels, 0, src.size)
+            _bitmap?.setPixels(_pixels, 0, w, 0, 0, w, h)
+            return true
+        }
+    }
+
     /** 解码一帧增量，返回是否整帧重建。会与视口切换、[flushToBitmap] 互斥。 */
     fun applyFrame(frame: VideoFrame): Boolean {
         val bs = frame.blockSize

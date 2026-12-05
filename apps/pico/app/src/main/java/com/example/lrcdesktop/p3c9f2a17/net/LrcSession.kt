@@ -129,6 +129,17 @@ class LrcSession(
     @Volatile
     private var pendingWindowSinceNs = 0L
 
+    /** 对端桌面尺寸（ServerHello）；VideoAu 只在桌面模式使用。 */
+    private var displayWidth = 0
+    private var displayHeight = 0
+
+    /** H.264 硬解；窗口模式期间为 null（host 在窗口模式强制块模式）。 */
+    private var h264: H264Decoder? = null
+    private var auCount = 0L
+
+    /** Opus 音频（M3/Phase 1）；收到第一个 AudioFrame 时懒启动。 */
+    private var audio: OpusAudioPlayer? = null
+
     private val windowCapabilityCheck = Runnable {
         if (running && !windowModeSeen) {
             Log.i("lrc", "1 秒内未收到 WINDOW_LIST，对端不支持窗口模式")
@@ -143,6 +154,10 @@ class LrcSession(
     fun stop() {
         running = false
         main.remove(windowCapabilityCheck)
+        h264?.close()
+        h264 = null
+        audio?.close()
+        audio = null
         closeQuietly()
     }
 
@@ -191,11 +206,13 @@ class LrcSession(
             Log.i("lrc", "link established path=" + l.path.wireName)
             status("握手…")
             val hello = handshake(l)
+            displayWidth = hello.width
+            displayHeight = hello.height
             Log.i("lrc", "handshake ok, remote=" + hello.width + "x" + hello.height + ", path=" + l.path.wireName)
             status("已连接 " + hello.width + "x" + hello.height + " · " + l.path.wireName)
             main.post(Runnable { listener.onConnected(hello, l.path) })
-            // 能力协商（CAPABILITIES.md §3）：鉴权成功后先声明本端能力；
-            // 不声明视频/音频，被控端据此不启动编码器（不再需要 --video off）。
+            // 能力协商（CAPABILITIES.md §3）：鉴权成功后先声明本端能力。
+            // Phase 1 起声明 H.264 视频（桌面模式硬解）；音频仍不声明。
             l.sendMessage(Proto.clientCaps(Proto.mobileControllerCaps()))
             l.sendMessage(Proto.requestFull())
             // 首帧率提示：桌面模式 60 会由对端 --fps 钳制，窗口模式下这是目标 60 fps
@@ -295,6 +312,37 @@ class LrcSession(
                         if (first) listener.onWindowModeAvailable(true)
                     })
                 }
+                is Incoming.Au -> {
+                    // 视频通道只在桌面模式：窗口模式 host 强制块模式，不会发 AU。
+                    if (screen.width == 0) continue
+                    if (screen.width != displayWidth || screen.height != displayHeight) {
+                        // 尺寸不符（窗口视口/切屏中）：丢弃这一帧，只回 ack 保证流控
+                        lastSeq = msg.au.seq
+                        send(Proto.videoAck(lastSeq, receivedBytes))
+                        continue
+                    }
+                    lastSeq = msg.au.seq
+                    auCount += 1
+                    if (auCount % 30L == 0L) {
+                        Log.i("lrc", "VideoAu 收到 " + auCount + " 帧，最近 " + msg.au.data.size + "B key=" + (msg.au.flags and 1))
+                    }
+                    val codec = h264 ?: H264Decoder(screen.width, screen.height) { pixels ->
+                        if (screen.applyFullPixels(pixels)) {
+                            main.post(Runnable { listener.onFrameReady() })
+                        } else {
+                            Log.w("lrc", "H.264 帧尺寸与视口不符，丢弃（" + screen.width + "x" + screen.height + "）")
+                        }
+                    }.also { h264 = it }
+                    codec.feed(msg.au.data, msg.au.flags and 1 != 0)
+                    send(Proto.videoAck(lastSeq, receivedBytes))
+                }
+                is Incoming.Audio -> {
+                    val f = msg.frame
+                    if (!f.isOpus || f.data.isEmpty()) continue
+                    val player = audio ?: OpusAudioPlayer(f.sampleRate.coerceIn(8_000, 192_000), f.channels.coerceIn(1, 2))
+                        .also { audio = it }
+                    player.feed(f.data)
+                }
                 is Incoming.HostCaps -> onHostCaps(msg.caps)
                 is Incoming.CaptureRect -> onCaptureRect(link, msg.rect)
                 is Incoming.Displays -> main.post(Runnable { listener.onDisplays(msg.list) })
@@ -324,6 +372,9 @@ class LrcSession(
             Log.w("lrc", "非法 CAPTURE_RECT " + rect.width + "x" + rect.height + "，保持当前视口")
             return
         }
+        // 窗口模式 v1 只用块模式：选窗后关掉视频解码器（避免桌面尺寸的 AU 写进窗口视口）
+        h264?.close()
+        h264 = null
         val changed = screen.setViewport(rect.width, rect.height)
         synchronized(dirtyLock) { dirty.reset() }
         // W4 口径：从发出 SELECT_WINDOW 到 CAPTURE_RECT 生效（协议往返 + 视口重建）
