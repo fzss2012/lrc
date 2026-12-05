@@ -30,6 +30,20 @@ constexpr int kErrMode = -5;
 uint8_t* g_scratch = nullptr;
 size_t g_scratch_cap = 0;
 
+/**
+ * 压缩上下文复用：`ZSTD_compress()` 每次都新建/销毁 CCtx（内含 MB 级工作区），
+ * 被控端每帧要压 200 块，这笔开销占编码 CPU 的大头。
+ * 这里只保留一个 CCtx，用 `ZSTD_compressCCtx()` 复用（单线程事件循环，无需加锁）。
+ */
+ZSTD_CCtx* g_cctx = nullptr;
+
+ZSTD_CCtx* GetCompressCtx() {
+    if (g_cctx == nullptr) {
+        g_cctx = ZSTD_createCCtx();
+    }
+    return g_cctx;
+}
+
 bool EnsureScratch(size_t need) {
     if (need <= g_scratch_cap) {
         return true;
@@ -353,7 +367,13 @@ napi_value CompressBlock(napi_env env, napi_callback_info info) {
         napi_create_arraybuffer(env, 0, nullptr, &empty);
         return empty;
     }
-    size_t written = ZSTD_compress(out, bound, src, srcLen, level);
+    ZSTD_CCtx* cctx = GetCompressCtx();
+    if (cctx == nullptr) {
+        napi_value empty;
+        napi_create_arraybuffer(env, 0, nullptr, &empty);
+        return empty;
+    }
+    size_t written = ZSTD_compressCCtx(cctx, out, bound, src, srcLen, level);
     if (ZSTD_isError(written)) {
         napi_value empty;
         napi_create_arraybuffer(env, 0, nullptr, &empty);
@@ -518,7 +538,11 @@ napi_value EncodeTiles(napi_env env, napi_callback_info info) {
             break;
         }
         auto* payload = static_cast<uint8_t*>(out);
-        size_t written = ZSTD_compress(payload + 5, bound, g_scratch, rawLen, level);
+        ZSTD_CCtx* cctx = GetCompressCtx();
+        if (cctx == nullptr) {
+            break;
+        }
+        size_t written = ZSTD_compressCCtx(cctx, payload + 5, bound, g_scratch, rawLen, level);
         if (ZSTD_isError(written)) {
             continue;
         }
@@ -544,8 +568,12 @@ napi_value ZstdVersion(napi_env env, napi_callback_info info) {
 
 }  // namespace
 
+void RegisterLrcSurface(napi_env env, napi_value exports);
+
 EXTERN_C_START
 static napi_value Init(napi_env env, napi_value exports) {
+    // XComponent(SURFACE) 场景：exports 上会带 __NATIVE_XCOMPONENT_OBJ__，交给渲染模块注册回调
+    RegisterLrcSurface(env, exports);
     napi_property_descriptor desc[] = {
         {"decodeLossless", nullptr, DecodeLossless, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"blitRaw", nullptr, BlitRaw, nullptr, nullptr, nullptr, napi_default, nullptr},

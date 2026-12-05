@@ -20,8 +20,9 @@ file(GLOB ZSTD_SOURCES CONFIGURE_DEPENDS
 add_library(entry SHARED
     napi_init.cpp
     lrc_frame.cpp
+    lrc_surface.cpp
     ${ZSTD_SOURCES})
 
 target_include_directories(entry PRIVATE ${ZSTD_LIB})
 target_compile_definitions(entry PRIVATE ZSTD_DISABLE_ASM ZSTD_LEGACY_SUPPORT=0)
-target_link_libraries(entry PUBLIC libace_napi.z.so)
+target_link_libraries(entry PUBLIC libace_napi.z.so libace_ndk.z.so libnative_window.so libnative_buffer.so)

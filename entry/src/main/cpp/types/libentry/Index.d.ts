@@ -15,4 +15,7 @@ export const tileHashes: (rgba: ArrayBuffer, stride: number, width: number, heig
 /** 批量块编码：rects 为 [x,y,bw,bh]×n，返回每块的 [1][w][h][zstd(BGRA)] 载荷。 */
 export const encodeTiles: (rgba: ArrayBuffer, stride: number, rects: Int32Array,
                            level: number) => Array<Uint8Array>;
-export const zstdVersion: () => string;
+export const zstdVersion: () => string;/** 原生 Surface 渲染（XComponent）：把 RGBA 帧按 letterbox 画到 Surface。0=成功，负=错误码。 */
+export const presentFrame: (rgba: ArrayBuffer, srcW: number, srcH: number) => number;
+export const surfaceReady: () => boolean;
+export const surfaceSize: () => number[];

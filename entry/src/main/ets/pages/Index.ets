@@ -23,6 +23,7 @@ import { AccessibilityInputSink, NullInputSink } from '../net/InputInjector';
 import { abilityAccessCtrl, Permissions } from '@kit.AbilityKit';
 import { LrcLog } from '../net/LrcLog';
 import { AccessibilityBridge } from '../net/AccessibilityBridge';
+import nativeEntry from 'libentry.so';
 
 const HEARTBEAT_MS: number = 10000;
 
@@ -185,6 +186,9 @@ struct Index {
   private ctx: CanvasRenderingContext2D = new CanvasRenderingContext2D(new RenderingContextSettings(true));
   private canvasW: number = 0;
   private canvasH: number = 0;
+  /** true = 用 XComponent 原生直写 Surface（省掉整帧 PixelMap 上传）；默认 Canvas。 */
+  @State nativeRender: boolean = false;
+  private nativeErrorLogged: number = 0;
   private frameCounter: number = 0;
   private fpsStartedAt: number = 0;
   private avgPaintMs: number = 0;
@@ -200,6 +204,11 @@ struct Index {
 
   /** 启动参数里带了 lrc.signal 就自动直连（联调便捷入口，见 EntryAbility 注释）。 */
   private applyDebugExtras(): void {
+    const nativeFlag = AppStorage.get<string>('lrc.native');
+    if (nativeFlag === '1' || nativeFlag === 'true') {
+      this.nativeRender = true;
+      LrcLog.i('render: 启用 XComponent 原生渲染');
+    }
     // 任何调试参数出现即接管页面，防止 boot() 异步续段把 currentScreen 改回列表页
     const anyExtra = AppStorage.get<string>('lrc.role') !== undefined ||
       AppStorage.get<string>('lrc.signal') !== undefined ||
@@ -628,7 +637,11 @@ struct Index {
   }
 
   onFrameReady(): void {
-    this.paint();
+    if (this.nativeRender) {
+      this.presentNative();
+    } else {
+      this.paint();
+    }
     this.frameCounter += 1;
     const now0 = Date.now();
     if (this.perfLoggedAt === 0) {
@@ -694,6 +707,26 @@ struct Index {
     this.ctx.fillRect(0, 0, this.canvasW, this.canvasH);
     this.ctx.drawImage(pm, dx, dy, dw, dh);
     this.drawnOnce = true;
+  }
+
+  /** XComponent 原生渲染：把当前 RGBA 帧直接画进 Surface（不经过 PixelMap）。 */
+  private presentNative(): void {
+    const w = this.screen.width;
+    const h = this.screen.height;
+    if (w <= 0 || h <= 0) {
+      return;
+    }
+    if (!nativeEntry.surfaceReady()) {
+      return;
+    }
+    const rc = nativeEntry.presentFrame(this.screen.pixelBytes().buffer as ArrayBuffer, w, h);
+    if (rc !== 0) {
+      const now = Date.now();
+      if (now - this.nativeErrorLogged > 3000) {
+        this.nativeErrorLogged = now;
+        LrcLog.w('render: presentFrame 失败 rc=' + rc);
+      }
+    }
   }
 
   /** 触摸坐标 → 远端视口像素坐标（对端负责加 origin 偏移）。 */
@@ -1026,21 +1059,34 @@ struct Index {
   @Builder
   streamView() {
     Stack({ alignContent: Alignment.TopStart }) {
-      Canvas(this.ctx)
-        .width('100%')
-        .height('100%')
-        .backgroundColor('#000000')
-        .onReady(() => {
-          this.ctx.imageSmoothingEnabled = true;
-        })
-        .onAreaChange((oldArea: Area, newArea: Area) => {
-          this.canvasW = Number(newArea.width);
-          this.canvasH = Number(newArea.height);
-          this.paint();
-        })
-        .onTouch((event: TouchEvent) => {
-          this.sendTouch(event);
-        })
+      if (this.nativeRender) {
+        XComponent({ id: 'lrcSurface', type: XComponentType.SURFACE, libraryname: 'entry' })
+          .width('100%')
+          .height('100%')
+          .onAreaChange((oldArea: Area, newArea: Area) => {
+            this.canvasW = Number(newArea.width);
+            this.canvasH = Number(newArea.height);
+          })
+          .onTouch((event: TouchEvent) => {
+            this.sendTouch(event);
+          })
+      } else {
+        Canvas(this.ctx)
+          .width('100%')
+          .height('100%')
+          .backgroundColor('#000000')
+          .onReady(() => {
+            this.ctx.imageSmoothingEnabled = true;
+          })
+          .onAreaChange((oldArea: Area, newArea: Area) => {
+            this.canvasW = Number(newArea.width);
+            this.canvasH = Number(newArea.height);
+            this.paint();
+          })
+          .onTouch((event: TouchEvent) => {
+            this.sendTouch(event);
+          })
+      }
 
       Column({ space: 4 }) {
         Row({ space: 10 }) {
