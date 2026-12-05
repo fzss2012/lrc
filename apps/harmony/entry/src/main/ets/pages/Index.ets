@@ -807,7 +807,7 @@ struct Index {
     if (!nativeEntry.surfaceReady()) {
       return;
     }
-    const rc = nativeEntry.presentFrame(this.screen.pixelBytes().buffer as ArrayBuffer, w, h);
+    const rc: number = nativeEntry.presentFrame(this.screen.pixelBytes().buffer as ArrayBuffer, w, h) as number;
     if (rc !== 0) {
       const now = Date.now();
       if (now - this.nativeErrorLogged > 3000) {

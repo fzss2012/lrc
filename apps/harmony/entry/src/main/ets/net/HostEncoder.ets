@@ -79,7 +79,7 @@ export class HostEncoder {
       return null;
     }
     const rgba = frame.rgba.buffer as ArrayBuffer;
-    const hashes = nativeEntry.tileHashes(rgba, w, w, h, bs);
+    const hashes: Uint32Array = nativeEntry.tileHashes(rgba, w, w, h, bs) as Uint32Array;
     if (hashes.length !== total) {
       // 原生异常：退回整帧
       this.forceFull = true;
@@ -121,11 +121,11 @@ export class HostEncoder {
     for (let i = 0; i < rects.length; i++) {
       rectArray[i] = rects[i];
     }
-    const payloads = nativeEntry.encodeTiles(rgba, w, rectArray, zstdLevel);
+    const payloads: Uint8Array[] = nativeEntry.encodeTiles(rgba, w, rectArray, zstdLevel) as Uint8Array[];
     const entries: BlockEntry[] = [];
     let rawBytes = 0;
     for (let i = 0; i < payloads.length && i < rectIdx.length; i++) {
-      const data = payloads[i];
+      const data: Uint8Array = payloads[i];
       if (data.length === 0) {
         continue;
       }

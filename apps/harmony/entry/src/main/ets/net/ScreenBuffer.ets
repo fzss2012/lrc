@@ -150,12 +150,12 @@ export class ScreenBuffer {
     const data = block.data;
     const dst = this.pixels.buffer as ArrayBuffer;
     if (block.codec === CodecTag.RAW) {
-      const rc = nativeEntry.blitRaw(data.buffer as ArrayBuffer, dst, this._width, this._height, x, y, w, h);
+      const rc: number = nativeEntry.blitRaw(data.buffer as ArrayBuffer, dst, this._width, this._height, x, y, w, h) as number;
       this.checkRc(rc, 'RAW');
       return;
     }
     if (block.codec === CodecTag.LOSSLESS) {
-      const rc = nativeEntry.decodeLossless(data.buffer as ArrayBuffer, dst, this._width, this._height, x, y, w, h);
+      const rc: number = nativeEntry.decodeLossless(data.buffer as ArrayBuffer, dst, this._width, this._height, x, y, w, h) as number;
       this.checkRc(rc, 'LOSSLESS');
       return;
     }
