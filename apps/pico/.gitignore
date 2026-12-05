@@ -1,0 +1,49 @@
+# Gradle files
+.gradle/
+build/
+
+# Local configuration file (sdk path, etc)
+local.properties
+
+# Log/OS Files
+*.log
+.DS_Store
+
+# Android Studio generated files and folders
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+output.json
+
+# IntelliJ
+*.iml
+.idea/
+misc.xml
+deploymentTargetDropDown.xml
+render.experimental.xml
+
+# Keystore files
+*.jks
+*.keystore
+
+# Google Services (e.g. APIs or Firebase)
+google-services.json
+
+# Android Profiling
+*.hprof
+
+# Kotlin / Gradle session dirs
+.kotlin/
+.gradle/
+build/
+
+# 本地交付物 / 临时目录（APK 已由 *.apk 忽略）
+dist/
+.scratch-aar/
+
+# adb 录屏/日志
+*.png.tmp
+
+# 联调截图体积大：保留在本地，不随仓库迁移
+docs/screenshots/
