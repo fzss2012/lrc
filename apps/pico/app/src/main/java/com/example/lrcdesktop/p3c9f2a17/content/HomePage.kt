@@ -30,6 +30,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.example.lrcdesktop.p3c9f2a17.net.AccountPrefs
+import com.example.lrcdesktop.p3c9f2a17.net.Caps
 import com.example.lrcdesktop.p3c9f2a17.net.CaptureRectInfo
 import com.example.lrcdesktop.p3c9f2a17.net.ConnectionGrant
 import com.example.lrcdesktop.p3c9f2a17.net.Device
@@ -263,6 +264,15 @@ fun HomePage() {
                 fpsWindowStart = System.currentTimeMillis()
                 // 不上报 directory.active：目录的 active/disconnected 由被控端在鉴权成功后上报，
                 // 控制端调用会被服务端以 403「无权操作此会话」拒绝（见 scripts/deploy/directory.py）。
+            }
+
+            override fun onCapabilities(caps: Caps) {
+                // 注意：Kotlin 接口默认实现（jvm-default 未开启）在匿名对象上不会生成桥方法，
+                // 不显式 override 会在收到 HostCaps 时抛 AbstractMethodError（真机踩坑）。
+                Log.i("lrc", "能力协商: " + caps.toString())
+                if (caps.viewOnly) {
+                    status = "对端声明仅观看/协助（输入已禁用）"
+                }
             }
 
             override fun onDisplays(list: List<DisplayInfo>) {

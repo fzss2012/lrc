@@ -86,7 +86,7 @@ PICO OS 6 / Spatial SDK 6.3.4 的可安装 APK，把 D:\lrc 的自研远控协�
 $env:JAVA_HOME = 'C:\Program Files\Microsoft\jdk-17.0.18.8-hotspot'   # JDK 25 会挂 AGP
 cd Y:\pico-desktop
 .\gradlew.bat assembleDebug
-.\gradlew.bat testDebugUnitTest        # 91 个 JVM 单测（协议/传输/窗口模式/伪造对端/目录/会话证词/relay 信封）
+.\gradlew.bat testDebugUnitTest        # 97 个 JVM 单测（协议/传输/窗口模式/伪造对端/目录/会话证词/relay 信封）
 .\gradlew.bat test                    # 同上
 
 pico-cli emulator start --avd Pico_Emulator_6_2      # x86_64，API 36
@@ -112,15 +112,17 @@ D:\lrc\target\ship\release\lrc-host.exe --password 1234 --audio off --video off 
 2. 首页「本机」卡片（只作控制端，心跳 `allow=0`）+「我的其他电脑」列表，状态文案与 Windows 一致
    （可连接 / 正在准备 / 被控已关闭 / 使用中 / 离线 · 最后在线）；10 秒心跳
 3. 点「连接」→ `/v1/allocate` 拿授权 → P2P 打洞（2s）→ 失败自动降级 relay 转发 →
-   会话专用密钥握手 → 上报 `active`；`allocate` 报「设备使用中」时先回收本机遗留会话再重试一次
-4. 断开/取消 → 上报 `disconnected`；连接中可取消，目标设备名始终可见
+   会话专用密钥握手；**不向目录上报 `active`**（目录只接受被控端上报，控制端调用会 403）；
+   `allocate` 报「设备使用中」时先回收本机遗留会话再重试一次
+4. 断开/取消 → 控制端用 `/v1/end` 释放授权（`active`/`disconnected` 只由被控端上报）；
+   连接中可取消，目标设备名始终可见
 
 调试用 extras 只剩窗口相关：`--es lrc.window 100`、`--ez lrc.minimize/picker true`。
 已移除：`lrc.host`、`lrc.path`、`lrc.probe`、`lrc.signal`、`lrc.room`、`lrc.password`、`lrc.auto`。
 
 ## 验证状态（2026-12-05，direct + relay）
 
-- `assembleDebug` 通过；`testDebugUnitTest` **91 个单测全部通过**（0 失败）
+- `assembleDebug` 通过；`testDebugUnitTest` **97 个单测全部通过**（0 失败）
 - 单测覆盖：
   - `UdpLinkTest`：回环直连、分片/重组、保活、死链、10% 丢包 + 20% 乱序
   - `RelayE2ETest`：REGISTER/CONNECT/PEER_WANTS + 双向打洞 → `direct_udp` 收发
@@ -135,7 +137,7 @@ D:\lrc\target\ship\release\lrc-host.exe --password 1234 --audio off --video off 
     （`9 fps · path=relay_udp · rtt 22ms`）；打洞成功时同一路径为
     `path=direct_udp`（`15 fps · rtt 10ms`）。截图见 `docs/screenshots/remote-desktop-*.png`
   - relay 带宽/延迟未做长时压测（当前仅功能验证）
-  - 真机/模拟器上的实际打洞（模拟器出站被 NAT 成 127.0.0.1；回环单测不代表真实 NAT）
+  - ~~真机/模拟器上的实际打洞~~ ✅ 2026-12-05 真机 direct_udp 打洞成功（模拟器仍会 NAT 成 127.0.0.1）
   - 真机 60 fps / 掉帧率（模拟器软件渲染只有 10–20 fps）
   - 输入回放（`adb shell input tap` 不会进入 Spatial 窗口的 Compose 命中测试，需真机手柄射线或系统级鼠标注入）
   - 窗口覆盖层（选择器/最小化）截图：模拟器固件版本弹窗会在启动约 3.7s 后把应用窗口移出舞台
@@ -148,23 +150,29 @@ D:\lrc\target\ship\release\lrc-host.exe --password 1234 --audio off --video off 
   - `Selector.select(0)` 是**无限阻塞**（非阻塞轮询要用 `selectNow()`）——UdpLink 曾因此发不动队列
   - Android 的 `DatagramChannel` 没有 `write(ByteBuffer, SocketAddress)` 重载，必须用 `send()`
   - `WINDOW_LIST` 的窗口 id/尺寸是消息层**小端**，可靠 UDP 是**大端**，两套字节序不要混用
+  - Kotlin 接口里加带默认实现的方法（未开 jvm-default）时，**匿名 object 实现**不会生成桥方法：
+    运行期调用该方法会 `AbstractMethodError`。已开 `-Xjvm-default=all`；新增回调仍建议显式 override
+  - 真机 adb 掉线（USB 供电/休眠）会让会话以「udp 对端 6s 无响应」断开；联调前先
+    `adb shell svc power stayon true`，并保持应用在前台（后台会被系统限流/挂起）
 
 ## 验收对照（规范条目）
 
 | 规范 | 条目 | 状态 |
 | --- | --- | --- |
-| 窗口 | W1 单测随 `gradlew test` | ✅ 91 通过 |
+| 窗口 | W1 单测随 `gradlew test` | ✅ 97 通过（含 conformance 向量） |
 | 窗口 | W2 无对端联调“选窗口→切视口→收流→回桌面” | ✅ `LrcSessionWindowE2ETest`（loopback P2P） |
-| 窗口 | W3 真机 720p ≥58fps | ⏳ 待真机 |
+| 窗口 | W3 真机 720p ≥58fps | ⏳ 真机 1080p 桌面 27fps；窗口模式未复测 |
 | 窗口 | W4 视口切换 ≤300ms | ⏳ direct-only 后未复测（历史 TCP 口径 292ms） |
 | 窗口 | W5 对端不支持时入口不可见、整桌面零回归 | ✅ 单测覆盖能力探测 |
-| 窗口 | W6 码率目标实测回填 | ⏳ 待真机（host 窗口模式已实现，PICO 真机联调待做） |
+| 窗口 | W6 码率目标实测回填 | ⏳ 待窗口模式真机复测（host 窗口模式已实现） |
 | P2P | A1 11.1 单测随 `gradlew test` | ✅ |
 | P2P | A2 回环可靠性（含 10% 丢包） | ✅ `UdpLinkTest` |
 | P2P | A3 TCP 零回归 | — 已移除 TCP |
 | P2P | A4 路径在 UI/日志一致 | ✅ 状态栏显示 `path=direct_udp` / `path=relay_udp` |
 | P2P | A5 任一路径失败 15s 内降级 | ✅ 打洞 2s 超时即降级 relay（单测覆盖） |
 | P2P | A6 1 小时会话内存 <30MiB | ⏳ 未测 |
+| 真机 | 桌面 direct_udp | ✅ B3110 真机 27fps / rtt 10ms（2026-12-05） |
+| 真机 | 真机打洞 | ✅ direct_udp 打洞成功（第二次连接）；失败时自动 relay_udp |
 
 ## 约束
 
@@ -179,7 +187,8 @@ D:\lrc\target\ship\release\lrc-host.exe --password 1234 --audio off --video off 
   被控端声明 `VIEW_ONLY` 时本端丢弃所有输入事件。
 - **窗口模式对端契约 C1–C7 已由 Windows `lrc-host` 实现**（W-A 裁剪式，crates/lrc-host/src/window.rs）：
   本机真实 host 联调通过（`D:\lrc\scripts\verify-window-host.ps1`，新客户端 17 项 + 老客户端兼容 5 项）。
-  真机（PICO 设备 + 真实 host）窗口模式验收仍未做（W3/W4/W6/A6）。
+  PICO 真机（B3110）已通过账号/建链/caps/桌面推流（direct_udp 27fps rtt10ms）；窗口模式 C1–C6
+  实机复测待做（设备电量耗尽断连），复测脚本 `scripts\verify-pico-device.ps1`（W3/W4/W6/A6）。
 - conformance：`app/src/test/.../ConformanceVectorsTest.kt` 直接读仓库根 `spec/vectors/`（三端同一组向量；
   Gradle 注入 `lrc.spec.dir`，路径 `../../spec/vectors`）。
 

@@ -38,6 +38,8 @@ class LrcSessionWindowE2ETest {
             connected.countDown()
         }
 
+        override fun onCapabilities(caps: Caps) = Unit
+
         override fun onDisplays(list: List<DisplayInfo>) = Unit
 
         override fun onWindows(list: List<WindowInfo>) {

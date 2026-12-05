@@ -206,3 +206,21 @@ Harmony 端 DirectoryClient.escape 曾用 util.TextEncoder.create('utf-8').encod
 设备列表永远为空（与基线「Harmony 账号未真实验证」一致）。改为项目自带纯 UTF-8 实现
 （net/Utf8.ets）后心跳恢复，设备状态 offline -> disabled（被控开关关），列表立刻出现其他设备。
 SessionAuth 的 UTF-8 也统一到同一实现，避免同类空串边界。
+
+### 6.2 PICO 真机（初步，2026-12-05）
+
+> 设备：PICO B3110（product swan，PICO OS 6.3.1 / Android 16，Spatial SDK 6.3.4），
+> adb over USB；对端同 Windows lrc-host（--managed，个人账号）。APK：0.2.0-rc.1 debug。
+
+| 项 | 结果 |
+|---|---|
+| 账号 | 已登录（fzss），设备列表 6 台，目标 `DESKTOP-KB56TG8` 可连接 |
+| 建链 | 首次 relay_udp（打洞失败降级），第二次 **direct_udp**（打洞成功） |
+| 握手 + caps | remote=1920x1080；HostCaps features=0x17f、window=true、viewOnly=false |
+| 桌面推流 | **27 fps · direct_udp · rtt 10ms**（流界面状态栏） |
+| 窗口模式 | 「窗口 8」入口存在（8 个窗口）；窗口列表/选择/输入 origin 待复测（设备电量耗尽断连） |
+
+真机发现并修复：新增的 `LrcSession.Listener.onCapabilities` 默认方法在**匿名对象**实现上
+没有生成 JVM 桥方法，收到 HostCaps 时抛 `AbstractMethodError` 直接崩溃。修复：监听器显式
+override + 编译参数 `-Xjvm-default=all`；重建 APK 后能力协商正常（日志 `能力协商: Caps(...)`）。
+复测命令：`scripts\verify-pico-device.ps1`（semantic UI 自动连接 + 窗口列表 + 截图 + 摘要）。

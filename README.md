@@ -93,6 +93,7 @@ cargo run --release -p lrc-bench -- --frames 120
 cargo test --workspace
 cargo run -p lrc-conformance -- verify --dir spec/vectors
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-window-host.ps1      # 真实桌面：C1–C7 + 老客户端兼容
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-pico-device.ps1      # PICO 真机：装 APK→连接→窗口列表（需 adb 设备）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1 -Version 0.2.0-rc.1
 ```
 

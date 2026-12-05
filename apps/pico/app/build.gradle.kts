@@ -37,6 +37,9 @@ android {
     }
     kotlinOptions {
         jvmTarget = "11"
+        // 让接口默认方法编译成真正的 JVM default 方法：否则匿名对象实现（如 LrcSession.Listener）
+        // 在调用新增的默认回调时会抛 AbstractMethodError（真机踩坑，2026-12-05）。
+        freeCompilerArgs = listOf("-Xjvm-default=all")
     }
     buildFeatures {
         compose = true

@@ -100,7 +100,7 @@
 |---|---|---|
 | 1. Rust host/client 接 caps | ✅ Windows | lrc-proto caps 语义（legacy/交集/VIEW_ONLY）、lrc-host 300ms 收 ClientCaps + HostCaps 回包 + 媒体/窗口门控、lrc-client 发 caps/收 HostCaps/VIEW_ONLY 丢弃输入 |
 | 2. Rust host 窗口 C1–C7（W-A） | ✅ Windows | crates/lrc-host/src/window.rs（枚举/稳定 id/节流/视口状态机）+ session 集成；GDI 补 FULL 保证 C2；窗口模式仅块模式 |
-| 3. PICO/Harmony 真实 host 窗口联调 | 🟡 Harmony ✅ / PICO ⏳ | Harmony Mate 70 Pro+ 真机通过 C1–C5 + 输入 origin + direct_udp（见 docs/MEASUREMENTS.md §6）；PICO 设备未接 adb |
+| 3. PICO/Harmony 真实 host 窗口联调 | 🟡 Harmony ✅ / PICO 部分 | Harmony Mate 70 Pro+ 真机通过 C1–C5 + 输入 origin + direct_udp（docs/MEASUREMENTS.md §6）；PICO B3110 真机通过账号/建链/caps/桌面 27fps direct_udp，窗口模式待复测（§6.2） |
 | 4. CI Rust Win/Ubuntu + PICO + Harmony | ✅ 配置完成 | .github/workflows/ci.yml + harmony-nightly.yml；Harmony 走 self-hosted（本机无工具链） |
 | 5. conformance（caps + 窗口 + HMAC） | ✅ | spec/vectors 33 条 + crates/lrc-conformance + PICO 单测读文件 + Harmony 生成常量；三端同源 |
 | 6. 0.2.0-rc 发布（三端） | 🟡 部分 | scripts/release.ps1 + RELEASES.md；desktop 产物本机可出，PICO/Harmony 依赖本机工具链（缺失则 SKIP） |
