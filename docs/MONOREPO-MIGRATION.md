@@ -263,4 +263,5 @@ cargo test -p lrc-udp -- --test-threads=1
   - `apps/pico/gradlew testDebugUnitTest`：91/91 通过。
   - `apps/harmony` `assembleHap`：成功，生成 signed HAP。
 - 额外修复：Harmony 在新路径首次全量编译时暴露 `libentry.so` 默认导入的 any/unknown 严格模式错误；已在三个调用点补显式类型，未改协议/运行时行为。
-- 尚未完成：合并到 `master`、推送远程、CI、`spec/` 骨架。
+- 已合并到 `master` 并推送到 `origin/master`（提交 `8ae8cb6`），标签 `pre-monorepo`、`monorepo-v0.1` 已推送。
+- 尚未完成：CI、`spec/` 骨架、旧仓库归档。
