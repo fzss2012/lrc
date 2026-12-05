@@ -132,7 +132,13 @@ impl HdcAssets {
             if candidate.is_file() {
                 return Self::from_path(&candidate);
             } else if candidate.is_dir() {
-                return Self::from_path(&candidate);
+                // 目录可能是已解包的 .so，也可能是内置 jar 所在目录
+                if let Some(jar) = find_jar_in(&candidate) {
+                    return Self::from_jar(&jar);
+                }
+                if dir_has_assets(&candidate) {
+                    return Self::from_dir(&candidate);
+                }
             }
         }
         Err(HdcError::new(
@@ -357,6 +363,72 @@ fn env_path(key: &str) -> Option<PathBuf> {
         .filter(|p| !p.as_os_str().is_empty())
 }
 
+fn has_extension(name: &str, ext: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(ext)
+}
+
+fn find_jar_in(dir: &Path) -> Option<std::path::PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+            if has_extension(&name, ".jar") {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+fn dir_has_assets(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        if !path.is_file() {
+            return false;
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        name.ends_with(".so")
+    })
+}
+
+/// 仓库/发行包内置组件：与 exe 同级的 hos-scrcpy/（jar）或 hdc-assets/（.so），
+/// 以及源码树里沿 exe 目录向上 5 层的 tools/hos-scrcpy、tools/hdc-assets。
+pub fn bundled_asset_candidates() -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let Ok(exe) = std::env::current_exe() else {
+        return out;
+    };
+    let Some(exe_dir) = exe.parent() else {
+        return out;
+    };
+    out.push(exe_dir.join("hos-scrcpy"));
+    out.push(exe_dir.join("hdc-assets"));
+    out.extend(bundled_asset_candidates_for(exe_dir));
+    out
+}
+
+fn bundled_asset_candidates_for(exe_dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let mut dir = Some(exe_dir);
+    for _ in 0..5 {
+        let Some(current) = dir else {
+            break;
+        };
+        out.push(current.join("tools").join("hos-scrcpy"));
+        out.push(current.join("tools").join("hdc-assets"));
+        out.push(current.join("tools").join("hos-scrcpy.jar"));
+        dir = current.parent();
+    }
+    out
+}
+
 /// 本机常见的 hosScrcpy jar/资源位置（不含仓库；用户自行安装/放置）。
 fn discover_candidates() -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -367,6 +439,7 @@ fn discover_candidates() -> Vec<PathBuf> {
             out.push(dir.join("hdc-assets"));
         }
     }
+    out.extend(bundled_asset_candidates());
     out.push(cache_root());
     // DevEco Testing / Hypium 插件目录（IDE 自带组件）：
     // %LOCALAPPDATA%/JetBrains/<product>/plugins/DevecoTesting-Hypium/lib/*.jar
@@ -525,6 +598,31 @@ mod tests {
             "uitest_agent_1.1.12.so"
         );
         assert_eq!(assets.agent_for(AgentVariant::V1_2_3).unwrap().name, "uitest_agent_1.2.3.so");
+    }
+
+    #[test]
+    fn bundled_asset_candidates_walk_up_from_target_dir() {
+        let exe_dir = Path::new("D:/proj/target/release");
+        let candidates = bundled_asset_candidates_for(exe_dir);
+        assert!(candidates.contains(&PathBuf::from("D:/proj/tools/hos-scrcpy")));
+        assert!(candidates.contains(&PathBuf::from("D:/proj/target/release/hos-scrcpy")));
+        assert!(candidates.len() <= 15);
+    }
+
+    #[test]
+    fn find_jar_in_dir_and_has_assets() {
+        let dir = std::env::temp_dir().join(format!("lrc-hdc-jar-scan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(find_jar_in(&dir).is_none());
+        fs::write(dir.join("readme.txt"), b"x").unwrap();
+        assert!(find_jar_in(&dir).is_none());
+        fs::write(dir.join("hosScrcpy-1.0.20-beta.jar"), b"jar").unwrap();
+        assert!(find_jar_in(&dir).is_some());
+        assert!(!dir_has_assets(&dir));
+        fs::write(dir.join("uitest_agent_1.2.3.so"), b"so").unwrap();
+        assert!(dir_has_assets(&dir));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

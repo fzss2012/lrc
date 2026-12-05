@@ -81,6 +81,7 @@
 - [x] UI：面板「HDC 远控（需要开发者模式）」入口 + 许可提示 + 独立远控窗口（D3D11）
 - [x] 错误码/状态机/看门狗/重连/静态画面不误判/清理（规范 §3/§4/§7）
 - [x] 真机链路验证：PLA-AL10 / HarmonyOS 7.0.0.111 / uitest 7.0.0.1 / 无线调试，视频首帧 1316×2832 + 输入注入
+- [x] 华为 hosScrcpy/hdc 组件随仓库内置（`tools/`），个人自用开箱可用（`THIRD-PARTY-NOTICES.md`：禁止商用/再分发）
 - [ ] H3 物理旋转、H5 锁屏探测（ROM 差异）、H7 多设备、H8 30 分钟长稳（见实现文档 §6）
 
 验收与限制：[docs/HDC-REMOTE-IMPLEMENTATION.md](HDC-REMOTE-IMPLEMENTATION.md)。

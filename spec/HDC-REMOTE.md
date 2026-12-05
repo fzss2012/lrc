@@ -287,6 +287,7 @@ y = py * deviceHeight / frameHeight
 - 本通道可复用 hnscrcpy 的 Apache-2.0 代码（保留署名）。
 - 其中内置的 Huawei hosScrcpy jar 与 hdc 二进制**不在 Apache-2.0 范围内**，仅限个人学习/研究；商用 MUST 先取得华为授权。
 - 控制端 UI/文档 MUST 保留上述声明。
+- 本仓库为个人自用项目：内置组件放在 `tools/hos-scrcpy` 与 `tools/hdc`，仅供本机/个人设备研究使用，**禁止对外再分发或商用**（见根目录 `THIRD-PARTY-NOTICES.md`）。
 
 ## 11. 风险与回滚
 

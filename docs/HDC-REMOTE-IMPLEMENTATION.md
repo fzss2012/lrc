@@ -50,18 +50,24 @@ HDC 通道的数据流（与路线 A 完全对应）：
 - 解析 `hdc fport ls`，移除本机 SN 名下指向 uitest/scrcpy socket 的残留规则；
 - 启动 server 的存活校验排除 `sh -c` 包装行，避免把启动命令本身误判成 daemon 已就绪。
 
-## 2. 组件（Huawei hosScrcpy）从哪来
+## 2. 组件（Huawei hosScrcpy / hdc）从哪来
 
-华为 hosScrcpy jar 与 hdc 二进制**不在 Apache-2.0 范围**，仓库不提交这些二进制（规范 §10，仅限个人研究）。
-运行时按以下顺序找组件：
+组件**随仓库内置**（个人自用/研究，见根目录 `THIRD-PARTY-NOTICES.md`；禁止商用/再分发）：
 
-1. `LRC_HOS_SCRCPY_DIR`（已解包的 .so 目录）或 `LRC_HOS_SCRCPY_JAR`（hosScrcpy*.jar）；
-2. exe 同目录的 `hosScrcpy.jar` / `lib/hosScrcpy.jar` / `hdc-assets/`；
-3. `%LOCALAPPDATA%\lrc\hdc-assets\`（缓存目录，可手动放 .so）；
-4. DevEco Testing / Hypium 插件目录下的 hosScrcpy*.jar（装了插件会自动发现）。
+- `tools/hos-scrcpy/hosScrcpy-1.0.20-beta.jar`：HDC 真远控设备侧 server/agent 组件；
+- `tools/hdc/hdc.exe` + `libusb_shared.dll`（hdc 3.2.0d）：HDC 连接工具（`NOTICE.txt` 为华为 SDK 许可声明原文）。
 
-找到 jar 后自动解压 server/agent .so 到缓存目录并算 md5；找不到时报 `E_COMPONENT` 并给出放置说明。
-hdc 可执行文件查找顺序：显式参数 > `LRC_HDC`/`HDC` > exe 同目录 > DevEco Studio 常见安装位置 > PATH。
+查找顺序（先仓库内置，后本机其它来源）：
+
+1. 显式参数 `--assets` / `--hdc`；
+2. `LRC_HOS_SCRCPY_DIR` / `LRC_HOS_SCRCPY_JAR` / `LRC_HDC`；
+3. exe 同目录 `hos-scrcpy/`（jar）、`hdc-assets/`（.so）、`hdc/hdc.exe`；
+4. 源码树/发行包沿 exe 目录向上 5 层的 `tools/hos-scrcpy`、`tools/hdc`；
+5. `%LOCALAPPDATA%\lrc\hdc-assets\` 缓存（jar 解压结果，自动生成）；
+6. DevEco Testing / Hypium 插件目录（如本机安装）。
+
+找到 jar 后自动解压 server/agent .so 到缓存目录并算 md5（按 md5 跳过重复推送）；找不到时报 `E_COMPONENT`。
+发行包（`scripts/release.ps1`）会把 `tools/hos-scrcpy`、`tools/hdc` 拷到 exe 同级，因此解压即用、无需配环境变量。
 
 首次使用 HDC 远控会展示规范 §6 要求的使用提示（面板/窗口各一次），未接受则阻止启动（E_LICENSE）。
 
@@ -135,7 +141,8 @@ lrc-hdc-viewer --sn <SN> [--title 名称]
 
 ```powershell
 # 1) 组件（个人研究用，不提交）：把 hosScrcpy*.jar 放到任意位置
-$env:LRC_HOS_SCRCPY_JAR = 'C:\path\hosScrcpy-1.0.20-beta.jar'   # 或 LRC_HOS_SCRCPY_DIR 指向已解包 .so 目录
+# 组件已内置 tools/（hosScrcpy jar + hdc），默认无需任何环境变量；
+# 如需换版本：$env:LRC_HOS_SCRCPY_JAR = 'C:\path\hosScrcpy-*.jar'  或 $env:LRC_HDC = 'C:\path\hdc.exe'
 # 2) 设备（开发者模式 + USB/无线调试）
 cargo build -p lrc-hdc
 target\debug\lrc-hdc.exe list

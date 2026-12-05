@@ -82,7 +82,7 @@ if (-not $SkipBuild) {
 
 if (Test-Path $winDir) { Remove-Item $winDir -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $winDir | Out-Null
-$desktopBins = @('lrc-host.exe', 'lrc-client.exe', 'lrc-panel.exe', 'lrc-supervisord.exe', 'lrc-ctl.exe', 'lrc-relay.exe')
+$desktopBins = @('lrc-host.exe', 'lrc-client.exe', 'lrc-panel.exe', 'lrc-supervisord.exe', 'lrc-ctl.exe', 'lrc-relay.exe', 'lrc-hdc.exe', 'lrc-hdc-viewer.exe')
 $missing = @()
 foreach ($bin in $desktopBins) {
     $src = Join-Path $root "target\release\$bin"
@@ -93,6 +93,22 @@ foreach ($bin in $desktopBins) {
     }
 }
 if ($missing.Count -gt 0) { Say ("  跳过不存在的产物：" + ($missing -join ', ')) 'Yellow' }
+
+# HDC 真远控组件：hosScrcpy jar + hdc（个人自用/研究，见 THIRD-PARTY-NOTICES.md）
+foreach ($assetDir in @(@('tools\hos-scrcpy', 'hos-scrcpy'), @('tools\hdc', 'hdc'))) {
+    $src = Join-Path $root $assetDir[0]
+    if (Test-Path $src) {
+        Copy-Item $src (Join-Path $winDir $assetDir[1]) -Recurse -Force
+    } else {
+        Say ("  缺少 HDC 组件目录：" + $assetDir[0]) 'Yellow'
+    }
+}
+foreach ($extra in @('THIRD-PARTY-NOTICES.md', 'docs\HDC-REMOTE-IMPLEMENTATION.md')) {
+    $src = Join-Path $root $extra
+    if (Test-Path $src) {
+        Copy-Item $src (Join-Path $winDir (Split-Path $extra -Leaf)) -Force
+    }
+}
 
 # 文档/说明随包分发（自用部署要看的）
 foreach ($doc in @('README.md', 'RELEASES.md', 'docs\USAGE.md', 'docs\SPEC-PERSONAL-REMOTE.md', 'spec\PROTOCOL.md', 'spec\CAPABILITIES.md')) {

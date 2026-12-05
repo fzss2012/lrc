@@ -1,0 +1,5 @@
+# 二进制资源（HDC 组件）不做文本 diff
+*.jar binary
+*.exe binary
+*.dll binary
+*.so binary

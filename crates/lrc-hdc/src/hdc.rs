@@ -106,6 +106,12 @@ impl Hdc {
                 candidates.push(root.join(sub));
             }
         }
+        // 仓库/发行包内置的 hdc（个人研究用途，见 THIRD-PARTY-NOTICES.md）；
+        // 优先于 DevEco 安装路径，保证「source 里直接跑」和「dist 拷贝到别处」都开箱可用。
+        candidates.extend(repo_relative_candidates());
+        // 仓库/发行包内置的 hdc（个人研究用途，见 THIRD-PARTY-NOTICES.md）；
+        // 优先于 DevEco 安装路径，保证「源码里直接跑」和「dist 拷贝到别处」都开箱可用。
+        candidates.extend(repo_relative_candidates());
         for known in [
             r"C:\Program Files\Huawei\DevEco Studio\sdk\default\openharmony\toolchains\hdc.exe",
             r"C:\Program Files\Huawei\DevEco Studio\sdk\openharmony\toolchains\hdc.exe",
@@ -116,6 +122,8 @@ impl Hdc {
 
         for c in candidates {
             if c.is_file() {
+                log::info!("hdc: 使用 {}", c.display());
+                log::info!("hdc: 使用 {}", c.display());
                 return Ok(Self::with_exe(c));
             }
         }
@@ -535,6 +543,37 @@ pub enum ScreenPowerState {
     Asleep,
 }
 
+/// 仓库/发行包内置的 hdc 候选路径：
+/// - 与 exe 同级的 hdc/hdc.exe（发行包把 hdc/ 目录拷到 exe 旁边）；
+/// - 向上最多 5 层找 <ancestor>/tools/hdc/hdc.exe（源码树 target/debug|release 往上走）。
+pub fn repo_relative_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(exe) = std::env::current_exe() else {
+        return out;
+    };
+    let Some(exe_dir) = exe.parent() else {
+        return out;
+    };
+    out.push(exe_dir.join("hdc").join("hdc.exe"));
+    out.push(exe_dir.join("hdc").join("hdc"));
+    out.extend(repo_relative_candidates_for(exe_dir));
+    out
+}
+
+fn repo_relative_candidates_for(exe_dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut dir = Some(exe_dir);
+    for _ in 0..5 {
+        let Some(current) = dir else {
+            break;
+        };
+        out.push(current.join("tools").join("hdc").join("hdc.exe"));
+        out.push(current.join("tools").join("hdc").join("hdc"));
+        dir = current.parent();
+    }
+    out
+}
+
 fn parse_targets(stdout: &str) -> Vec<String> {
     stdout
         .lines()
@@ -675,6 +714,15 @@ mod tests {
             Some("d41d8cd98f00b204e9800998ecf8427e".to_string())
         );
         assert_eq!(parse_md5("no such file"), None);
+    }
+
+    #[test]
+    fn repo_relative_hdc_candidates_walk_up_from_target_dir() {
+        let exe_dir = Path::new("D:/proj/target/release");
+        let candidates = repo_relative_candidates_for(exe_dir);
+        assert!(candidates.contains(&PathBuf::from("D:/proj/tools/hdc/hdc.exe")));
+        assert!(candidates.contains(&PathBuf::from("D:/proj/target/release/tools/hdc/hdc.exe")));
+        assert!(candidates.len() <= 10);
     }
 
     #[test]
