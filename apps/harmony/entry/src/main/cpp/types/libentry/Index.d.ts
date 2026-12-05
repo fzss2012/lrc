@@ -19,3 +19,10 @@ export const zstdVersion: () => string;/** 原生 Surface 渲染（XComponent）
 export const presentFrame: (rgba: ArrayBuffer, srcW: number, srcH: number) => number;
 export const surfaceReady: () => boolean;
 export const surfaceSize: () => number[];
+/** 投屏采集：AVScreenCapture 原始 RGBA 流（替代连续 screenshot）。0=成功，<0 失败。 */
+export const avCaptureStart: (width: number, height: number, useRecording: number) => number;
+export const avCaptureStop: () => number;
+/** 最新一帧 RGBA（宽高见 avCaptureStatus）或 null（还没有新帧）。 */
+export const avCaptureLatest: () => ArrayBuffer | null;
+/** [running, frames, error, width, height, stride] */
+export const avCaptureStatus: () => Int32Array;

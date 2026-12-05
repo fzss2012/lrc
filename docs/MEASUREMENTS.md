@@ -240,6 +240,7 @@ override + 编译参数 `-Xjvm-default=all`；重建 APK 后能力协商正常�
 | 主控端显示 | Windows viewer 窗口正常显示 Harmony 屏幕（截图 viewer5.png，颜色/布局正确） |
 | 断开释放 | 关闭 viewer 后目录 `available`（会话行删除）；被控端回到等待下一次连接 |
 | 帧率问题 | 自适应把 fps/质量压到 4 fps/q40：桌面客户端块模式不发 VIDEO_ACK，host 按 0 收到处理；已改为被控端固定 fps/质量（adaptive=false） |
-| 画质限制（重要） | **连续 `screenshot()` 采集会触发 HarmonyOS 屏幕隐私白罩**：采集期间设备整屏泛白（hdc 截图同样泛白，停止采集立即恢复），投屏画面随之发白；首帧/前几秒可能正常。功能链路不受影响，但投屏画质需要换 AVScreenCapture 通路。 |
+| 画质限制（已解决） | 连续 `screenshot()` 会触发 HarmonyOS 屏幕隐私白罩（整屏泛白）。已改 **AVScreenCapture 原始 RGBA 流**：真机验证设备屏幕不再泛白，Windows 主控端画面颜色正确；状态栏显示系统录屏指示（红点 + “lrc”，系统强制）。 |
+| AV 采集 | 594×1280（stride 2560），首帧约 3.2s；静态画面 1fps/约 44–53kbps（差分零发送）；停止后录屏指示消失、`/v1/end` 释放。 |
 
 注：本表是功能联调口径；帧率/延迟/长跑等量化指标等 AVScreenCapture 采集通路接入后再测。

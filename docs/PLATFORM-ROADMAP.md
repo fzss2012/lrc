@@ -136,7 +136,8 @@
 
 主线 B：Harmony 投屏/协助
 
-- ~~稳定 screenshot/AVScreenCapture 采集；VIEW_ONLY 能力位~~ ✅ 2026-12-05 先落地 screenshot 采集 + 账号模式被控 + HostCaps VIEW_ONLY（真机验证）；AVScreenCapture/更高帧率留给本轮后续。
+- ~~稳定 screenshot/AVScreenCapture 采集；VIEW_ONLY 能力位~~ ✅ 2026-12-05：账号模式被控 + HostCaps VIEW_ONLY 真机验证；
+  采集已改用原生 **AVScreenCapture 原始 RGBA 流**（screenshot 仅回退），连续截图白罩问题解决；动态帧率/延迟与 H.264 硬编待后续。
 - PC/PICO 观看 Harmony 屏幕；不做全量注入。
 - 验收：8–15fps 稳定；前台常驻；不承诺操作其他应用。
 

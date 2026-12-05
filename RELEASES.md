@@ -52,8 +52,9 @@
 
 - PICO 与真实 lrc-host 的窗口真机联调：账号/建链/caps/桌面推流已真机通过（B3110，direct_udp 27fps rtt10ms），窗口列表→选择→输入 origin 待复测（设备电量耗尽断连，复测脚本已备好）。
 - Harmony 被控只做投屏/协助（VIEW_ONLY，不做输入注入）；采集仍为 screenshot 单帧 10fps，未做长跑/弱网；自适应码率临时关闭（桌面客户端块模式不发 VIDEO_ACK）。
-- **Harmony 被控画质**：连续 screenshot() 采集会触发系统屏幕隐私白罩（设备整屏泛白→投屏发白，停止采集恢复），
-  功能链路正常但画质不可用；需要 AVScreenCapture 通路（下一轮主线 B）。
+- **Harmony 被控画质**：连续 screenshot() 会触发系统隐私白罩；已改 **AVScreenCapture 原始 RGBA 流**（原生 lrc_capture.cpp），
+  真机验证不再泛白、Windows 主控端画面正常；screenshot 仅作回退。状态栏录屏指示（红点+lrc）为系统强制显示。
+  首帧约 3.2s、动态帧率/延迟待测；H.264 硬编待 Phase 2。
 - Harmony 真机只做了单次窗口/桌面会话采样（1080p 下 23–33 fps），未做 30 分钟长跑与弱网/重连；CI 的 Harmony 单测仍走 self-hosted（本机 DevEco 已可手动执行）。
 - Linux 被控端（lrc-host-linux）暂未接 caps/窗口模式：Phase 0 只要求 Windows 被控端；Phase 1 主线 C 补齐。
 - 媒体加密、发布签名仍在 Phase 3（见路线图 §9 决策门 G2）。

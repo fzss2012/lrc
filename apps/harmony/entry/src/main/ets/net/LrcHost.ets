@@ -19,7 +19,8 @@ import { LinkDeadException, NetAddr, UdpLink } from './UdpLink';
 import { Packet, RelayErrorKind, RelayException, RelayMsg, RelayType, UdpSession } from './RelayClient';
 import { BlockEntry, Caps, CodecBits, CodecTag, FeatureBits, InputEvent, MsgType, Proto, ServerHello } from './Proto';
 import { SessionAuth } from './SessionAuth';
-import { ScreenCapture } from './ScreenCapture';
+import { RawFrame, ScreenCapture } from './ScreenCapture';
+import { AvCapture } from './AvCapture';
 import { InputSink } from './InputInjector';
 import { LrcLog } from './LrcLog';
 import { EncodedFrame, HostEncoder } from './HostEncoder';
@@ -114,6 +115,8 @@ export class LrcHost {
   private listener: HostListener;
   private sink: InputSink;
   private capture: ScreenCapture = new ScreenCapture();
+  /** 投屏通路（AVScreenCapture）；启动失败时回退 screenshot 截图。 */
+  private av: AvCapture = new AvCapture();
   private encoder: HostEncoder = new HostEncoder();
   private queue: HostMsgQueue = new HostMsgQueue();
 
@@ -183,6 +186,7 @@ export class LrcHost {
   stop(): void {
     this.running = false;
     this.stopFrames();
+    this.av.stop();
     this.closeLink();
     const session = this.session;
     this.session = null;
@@ -344,13 +348,48 @@ export class LrcHost {
     // 采集带缩放，所以这里先探一帧拿**实际输出尺寸**，拿不到再按显示尺寸换算。
     const display = this.displaySize();
     let screen = ScreenCapture.targetSize(display[0], display[1], this.config.maxLongSide);
-    const probe = await this.capture.capture(this.config.quality, this.config.maxLongSide);
-    if (probe !== null) {
-      screen = [probe.width, probe.height];
-      LrcLog.i('host: 采集尺寸 ' + display[0] + 'x' + display[1] + ' → 帧空间 ' + screen[0] + 'x' + screen[1]);
-    } else {
-      LrcLog.w('host: 握手前探测采集失败，按显示尺寸换算 ' + screen[0] + 'x' + screen[1] +
-        '（' + this.capture.errorText() + '）');
+    // 首选投屏通路 AVScreenCapture（连续 screenshot 会被系统加隐私白罩）。
+    // 采集尺寸要求偶数（编码/图形约束），先对齐再启动。
+    const avW = screen[0] - (screen[0] % 2);
+    const avH = screen[1] - (screen[1] % 2);
+    let avEnabled = false;
+    for (let attempt = 0; attempt < 2 && !avEnabled; attempt++) {
+      const avRc = this.av.start(avW, avH, attempt === 1);
+      if (avRc !== 0) {
+        LrcLog.w('host: AVScreenCapture 模式' + attempt + ' 启动失败 rc=' + avRc);
+        continue;
+      }
+      // 系统建流可能耗时 2–4 秒，给足首帧等待时间。
+      const deadline = Date.now() + 3500;
+      let avFrame: RawFrame | null = null;
+      while (Date.now() < deadline && avFrame === null) {
+        avFrame = this.av.latest();
+        if (avFrame === null) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 40));
+        }
+      }
+      if (avFrame !== null) {
+        screen = [avFrame.width, avFrame.height];
+        avEnabled = true;
+        LrcLog.i('host: 投屏采集 AVScreenCapture 模式' + attempt + ' ' + display[0] + 'x' + display[1] +
+          ' → 帧空间 ' + screen[0] + 'x' + screen[1]);
+      } else {
+        LrcLog.w('host: AVScreenCapture 模式' + attempt + ' 3.5s 内没有帧 status=' + this.av.statusText());
+        this.av.stop();
+      }
+    }
+    if (!avEnabled) {
+      LrcLog.w('host: AVScreenCapture 不可用，回退 screenshot 截图（连续截图可能触发系统白罩）');
+    }
+    if (!this.av.isRunning()) {
+      const probe = await this.capture.capture(this.config.quality, this.config.maxLongSide);
+      if (probe !== null) {
+        screen = [probe.width, probe.height];
+        LrcLog.i('host: 采集尺寸 ' + display[0] + 'x' + display[1] + ' → 帧空间 ' + screen[0] + 'x' + screen[1]);
+      } else {
+        LrcLog.w('host: 握手前探测采集失败，按显示尺寸换算 ' + screen[0] + 'x' + screen[1] +
+          '（' + this.capture.errorText() + '）');
+      }
     }
     this.frameW = screen[0];
     this.frameH = screen[1];
@@ -424,6 +463,7 @@ export class LrcHost {
       await this.readInputs(link);
     } finally {
       this.stopFrames();
+      this.av.stop();
       this.frameW = 0;
       this.frameH = 0;
       this.encoder.reset();
@@ -594,9 +634,8 @@ export class LrcHost {
 
   /** 块级差分：只把变化的 64×64 块用 zstd 无损发出去；整帧无变化时一字节都不发。 */
   private async sendDiffFrame(link: UdpLink, width: number, height: number): Promise<void> {
-    const raw = await this.capture.captureRaw(this.config.maxLongSide);
+    const raw = await this.grabFrame();
     if (raw === null) {
-      this.listener.onError(this.capture.errorText());
       return;
     }
     if (raw.width !== width || raw.height !== height) {
@@ -621,6 +660,21 @@ export class LrcHost {
     }
     this.frameCount += 1;
     this.frameBytes += msg.length;
+  }
+
+  /**
+   * 取一帧原始 RGBA：优先 AVScreenCapture（投屏通路，无白罩）；未启动时回退 screenshot。
+   * 投屏通路启动但暂无新帧时返回 null（静止/未变帧，不重复发送）。
+   */
+  private async grabFrame(): Promise<RawFrame | null> {
+    if (this.av.isRunning()) {
+      return this.av.latest();
+    }
+    const raw = await this.capture.captureRaw(this.config.maxLongSide);
+    if (raw === null) {
+      this.listener.onError(this.capture.errorText());
+    }
+    return raw;
   }
 
   /**

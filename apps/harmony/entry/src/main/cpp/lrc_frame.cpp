@@ -569,11 +569,13 @@ napi_value ZstdVersion(napi_env env, napi_callback_info info) {
 }  // namespace
 
 void RegisterLrcSurface(napi_env env, napi_value exports);
+void RegisterLrcCapture(napi_env env, napi_value exports);
 
 EXTERN_C_START
 static napi_value Init(napi_env env, napi_value exports) {
     // XComponent(SURFACE) 场景：exports 上会带 __NATIVE_XCOMPONENT_OBJ__，交给渲染模块注册回调
     RegisterLrcSurface(env, exports);
+    RegisterLrcCapture(env, exports);
     napi_property_descriptor desc[] = {
         {"decodeLossless", nullptr, DecodeLossless, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"blitRaw", nullptr, BlitRaw, nullptr, nullptr, nullptr, napi_default, nullptr},

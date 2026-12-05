@@ -21,8 +21,9 @@ add_library(entry SHARED
     napi_init.cpp
     lrc_frame.cpp
     lrc_surface.cpp
+    lrc_capture.cpp
     ${ZSTD_SOURCES})
 
 target_include_directories(entry PRIVATE ${ZSTD_LIB})
 target_compile_definitions(entry PRIVATE ZSTD_DISABLE_ASM ZSTD_LEGACY_SUPPORT=0)
-target_link_libraries(entry PUBLIC libace_napi.z.so libace_ndk.z.so libnative_window.so libnative_buffer.so)
+target_link_libraries(entry PUBLIC libace_napi.z.so libace_ndk.z.so libnative_window.so libnative_buffer.so libnative_avscreen_capture.so libhilog_ndk.z.so)
