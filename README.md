@@ -7,6 +7,18 @@
 2. **块级脏区**：64×64 块，未变块不发
 3. **文字无损 / 图像有损逐块分流**：zstd(左预测) ⇄ JPEG，按块自动选小者
 
+## 仓库结构（2026-12-05 起单仓）
+
+| 路径 | 内容 |
+|---|---|
+| `crates/` | Rust 协议/传输/采集/编码/被控/主控/relay/目录，Windows + Linux |
+| `apps/pico/` | PICO Spatial 主控端（Kotlin/Android），原 `pico-desktop` 仓库 |
+| `apps/harmony/` | HarmonyOS 主控 + 投屏/协助（ArkTS + NAPI），原 `lrc-harmony` 仓库 |
+| `spec/` | 协议/能力协商/测试向量（待建，见 `docs/COLLABORATION.md`） |
+| `docs/` | 三仓协同分析、单仓迁移、部署与使用文档 |
+
+三端都改协议时，先在 `crates/lrc-proto` 和 `spec/` 收口，再同步 Kotlin/ArkTS。
+
 ## 实测（本机 1080p 双屏，详见 docs/MEASUREMENTS.md）
 
 | 场景 | 实测带宽 |

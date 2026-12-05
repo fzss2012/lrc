@@ -1,5 +1,8 @@
 # LrcDesktop — PICO Spatial 远控客户端（lrc）
 
+> **2026-12-05 已迁入单仓**：本文件中的 `D:\lrc` 指仓库根，`Y:\pico-desktop` 指 `apps/pico`。
+> 从仓库根运行命令时，构建目录为 `apps/pico`；历史命令里的绝对路径仅作背景，不再直接复制执行。
+
 PICO OS 6 / Spatial SDK 6.3.4 的可安装 APK，把 D:\lrc 的自研远控协议（lrc-proto）
 在 Android 侧用 Kotlin 重新实现：连上 Windows 被控端 `lrc-host`，逐块解码桌面并显示在
 平面 WindowContainer 里。M4 起支持**窗口模式**（只推单个窗口，目标 60 fps）。

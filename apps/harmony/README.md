@@ -1,4 +1,6 @@
-# lrc for HarmonyOS —— 鸿蒙版自研远控（主控 + 被控）
+# lrc for HarmonyOS —— 鸿蒙版自研远控（主控 + 投屏/协助）
+
+> **2026-12-05 已迁入单仓**：本文件中的 `D:\lrc` 指仓库根，`Y:\pico-desktop` 指 `apps/pico`，本仓库指 `apps/harmony`。历史命令里的绝对路径仅作背景。
 
 `D:\lrc`（Rust 服务端/协议）与 `Y:\pico-desktop`（Kotlin/PICO 客户端）的 **HarmonyOS 移植版**。
 同一个 App 两种角色：**主控端**连别人的电脑看桌面，**被控端**把本机屏幕推给别人。
