@@ -1,0 +1,13 @@
+/.hvigor
+/.idea
+/oh_modules
+/entry/oh_modules
+/entry/build
+/entry/.cxx
+/local.properties
+/.clangd
+/.clang-tidy
+/build
+/artifacts/*.tmp/entry/.test
+# 含本机签名材料（明文口令），不提交
+/build-profile.json5

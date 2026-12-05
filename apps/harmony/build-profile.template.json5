@@ -1,0 +1,51 @@
+{
+  // 本文件是**结构模板**，不含任何签名材料，随仓库提交。
+  //
+  // 本地构建时把它复制成 build-profile.json5，再按 DevEco Studio 的
+  // "Project Structure → Signing Configs → 自动签名" 填好 material（p12/cer/p7b + 口令）。
+  // build-profile.json5 已被 .gitignore 忽略，**绝不要**提交（内含明文口令）。
+  //
+  // 说明：本项目的 debug profile 绑定的是某个已有应用身份（bundleName 见 AppScope/app.json5），
+  // 正式发布前请换成自有 bundleName 与证书，见 docs/03-双角色可行性.md §6。
+  "app": {
+    "signingConfigs": [],
+    "products": [
+      {
+        "name": "default",
+        "signingConfig": "default",
+        "targetSdkVersion": "6.0.2(22)",
+        "compatibleSdkVersion": "6.0.2(22)",
+        "runtimeOS": "HarmonyOS",
+        "buildOption": {
+          "nativeCompiler": "BiSheng",
+          "strictMode": {
+            "caseSensitiveCheck": true,
+            "useNormalizedOHMUrl": true
+          }
+        }
+      }
+    ],
+    "buildModeSet": [
+      {
+        "name": "debug"
+      },
+      {
+        "name": "release"
+      }
+    ]
+  },
+  "modules": [
+    {
+      "name": "entry",
+      "srcPath": "./entry",
+      "targets": [
+        {
+          "name": "default",
+          "applyToProducts": [
+            "default"
+          ]
+        }
+      ]
+    }
+  ]
+}

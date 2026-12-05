@@ -1,0 +1,1375 @@
+/**
+ * lrc 鸿蒙控制端主页：账号登录 → 设备列表 → 串流。
+ *
+ * 结构对齐 Y:\pico-desktop 的 HomePage.kt（SpatialUI 面板 → ArkUI 面板）：
+ *   - 登录页：账号 + 密码，登录后 token 落 preferences
+ *   - 首页：本机卡片 + 「我的其他电脑」列表（10 秒心跳刷新），状态文案与 Windows 面板一致
+ *   - 串流页：Canvas 绘制远端画面（letterbox 缩放），顶部状态条，触摸回传输入
+ */
+import { common } from '@kit.AbilityKit';
+import { BusinessError } from '@kit.BasicServicesKit';
+import { image } from '@kit.ImageKit';
+import { AccountPrefs, SavedAccount } from '../net/AccountPrefs';
+import {
+  ConnectionGrant, Device, DirectoryClient, DirectoryException, DirectoryReport, DirectorySnapshot
+} from '../net/DirectoryClient';
+import { DeviceCatalog } from '../net/DeviceCatalog';
+import { Endpoint } from '../net/PathSelector';
+import { CaptureRectInfo, InputEvent, ServerHello, WindowInfo, WindowTopic } from '../net/Proto';
+import { LrcSession, SessionListener } from '../net/LrcSession';
+import { ScreenBuffer } from '../net/ScreenBuffer';
+import { HostConfig, HostListener, LrcHost } from '../net/LrcHost';
+import { AccessibilityInputSink, NullInputSink } from '../net/InputInjector';
+import { abilityAccessCtrl, Permissions } from '@kit.AbilityKit';
+import { LrcLog } from '../net/LrcLog';
+import { AccessibilityBridge } from '../net/AccessibilityBridge';
+import nativeEntry from 'libentry.so';
+
+const HEARTBEAT_MS: number = 10000;
+
+/** 信令地址必须是 host:port。 */
+function EntryPoint_isBad(signal: string): boolean {
+  const idx = signal.lastIndexOf(':');
+  if (idx <= 0) {
+    return true;
+  }
+  const port = Number.parseInt(signal.substring(idx + 1), 10);
+  return Number.isNaN(port) || port < 1 || port > 65535;
+}
+const FRAME_RATE: number = 60;
+
+/** 会话回调到 UI 的桥接：把 LrcSession 的事件映射成页面状态。 */
+class PageSessionListener implements SessionListener {
+  private page: Index;
+
+  constructor(page: Index) {
+    this.page = page;
+  }
+
+  onStatus(text: string): void {
+    this.page.onSessionStatus(text);
+  }
+
+  onConnected(hello: ServerHello, path: string): void {
+    this.page.onSessionConnected(hello, path);
+  }
+
+  onDisplays(list: import('../net/Proto').DisplayInfo[]): void {
+  }
+
+  onWindows(list: import('../net/Proto').WindowInfo[]): void {
+    this.page.onSessionWindows(list);
+  }
+
+  onWindowModeAvailable(available: boolean): void {
+    this.page.onSessionWindowMode(available);
+  }
+
+  onViewportChanged(rect: import('../net/Proto').CaptureRectInfo): void {
+    this.page.onSessionViewport(rect.width, rect.height);
+  }
+
+  onWindowSelectTimeout(): void {
+    this.page.onSessionWindowTimeout();
+  }
+
+  onCursor(x: number, y: number, visible: boolean): void {
+    this.page.onSessionCursor(x, y, visible);
+  }
+
+  onFrameReady(): void {
+    this.page.onFrameReady();
+  }
+
+  onDisconnected(reason: string): void {
+    this.page.onSessionDisconnected(reason);
+  }
+}
+
+/** 被控端事件 → 页面状态。 */
+class PageHostListener implements HostListener {
+  private page: Index;
+
+  constructor(page: Index) {
+    this.page = page;
+  }
+
+  onStatus(text: string): void {
+    this.page.onHostStatus(text);
+  }
+
+  onPeerConnected(peer: string): void {
+    this.page.onHostPeer(peer, true);
+  }
+
+  onPeerGone(reason: string): void {
+    this.page.onHostPeer('', false);
+  }
+
+  onFrameStats(fps: number, kbps: number, width: number, height: number): void {
+    this.page.onHostStats(fps, kbps, width, height);
+  }
+
+  onAdaptive(text: string): void {
+    this.page.onHostAdaptive(text);
+  }
+
+  onInputText(text: string): void {
+    this.page.onHostInput(text);
+  }
+
+  onError(text: string): void {
+    this.page.onHostError(text);
+  }
+}
+
+@Entry
+@Component
+struct Index {
+  @State currentScreen: string = 'login';
+  @State statusText: string = '';
+  @State errorText: string = '';
+
+  @State account: string = '';
+  @State password: string = '';
+  @State loginBusy: boolean = false;
+
+  @State localName: string = '';
+  @State deviceList: Device[] = [];
+  @State heartbeatBusy: boolean = false;
+
+  @State streamStatus: string = '';
+  @State streamPath: string = '';
+  @State remoteSize: string = '';
+  @State fpsText: string = '';
+  @State windowMode: boolean = false;
+  // ---- 窗口模式（协议 0x33–0x36）----
+  @State windows: WindowInfo[] = [];
+  @State windowPickerOpen: boolean = false;
+  @State windowPage: number = 0;
+  @State currentWindowId: number = 0;
+  @State currentWindowTitle: string = '';
+  @State windowNotice: string = '';
+  // ---- 远端光标 ----
+  @State cursorX: number = -1;
+  @State cursorY: number = -1;
+  @State cursorVisible: boolean = false;
+  @State connectBusy: boolean = false;
+  // 直连（调试）入口：不依赖账号目录，直接对 relay/房间/密码建链
+  @State debugOpen: boolean = false;
+  @State debugSignal: string = '10.0.2.2:7801';
+  @State debugRoom: string = '1234';
+  @State debugPassword: string = '1234';
+
+  // ---- 被控端（本机作为被控）----
+  @State hostMode: boolean = false;
+  @State hostRunning: boolean = false;
+  @State hostStatus: string = '';
+  @State hostPeerText: string = '';
+  @State hostStatsText: string = '';
+  @State hostInputText: string = '';
+  @State hostError: string = '';
+  @State hostAdaptiveText: string = '';
+  @State hostSignal: string = '118.24.79.47:7801';
+  @State hostRoom: string = '1234';
+  @State hostPassword: string = '1234';
+  @State hostFps: string = '10';
+  @State hostQuality: string = '55';
+  /** true = 块级差分 + zstd 无损（静止 0 字节）；false = 整帧 MJPEG。 */
+  @State hostBlockDiff: boolean = true;
+
+  private host: LrcHost | null = null;
+  private hostSink: AccessibilityInputSink = new AccessibilityInputSink();
+  private hostListener: PageHostListener = new PageHostListener(this);
+
+  private prefs: AccountPrefs | null = null;
+  private client: DirectoryClient = new DirectoryClient();
+  private token: string = '';
+  private saved: SavedAccount | null = null;
+
+  private heartbeatTimer: number = -1;
+  /** 调试入口接管页面后，boot() 的异步续段不得再改 currentScreen。 */
+  private debugScreenLocked: boolean = false;
+  private lastDevicesAt: number = 0;
+
+  private screen: ScreenBuffer = new ScreenBuffer();
+  private session: LrcSession | null = null;
+  private listener: PageSessionListener = new PageSessionListener(this);
+  private sessionId: string = '';
+  private connectDeadline: number = 0;
+
+  private ctx: CanvasRenderingContext2D = new CanvasRenderingContext2D(new RenderingContextSettings(true));
+  private canvasW: number = 0;
+  private canvasH: number = 0;
+  /** true = 用 XComponent 原生直写 Surface（省掉整帧 PixelMap 上传）；默认 Canvas。 */
+  @State nativeRender: boolean = false;
+  private nativeErrorLogged: number = 0;
+  private frameCounter: number = 0;
+  private fpsStartedAt: number = 0;
+  private avgPaintMs: number = 0;
+  private perfLoggedAt: number = 0;
+  private lastRxBytes: number = 0;
+  private lastRxBytesAt: number = 0;
+  private drawnOnce: boolean = false;
+
+  aboutToAppear(): void {
+    this.boot();
+    this.applyDebugExtras();
+  }
+
+  /** 启动参数里带了 lrc.signal 就自动直连（联调便捷入口，见 EntryAbility 注释）。 */
+  private applyDebugExtras(): void {
+    // XComponent 原生渲染目前是**实验性**的：真机上会崩溃（见 docs/04 §9.2/§12），
+    // 因此必须显式传 lrc.native=force 才会启用，避免误开。
+    const nativeFlag = AppStorage.get<string>('lrc.native');
+    if (nativeFlag === 'force') {
+      this.nativeRender = true;
+      LrcLog.w('render: 启用实验性 XComponent 原生渲染（可能崩溃）');
+    }
+    // 任何调试参数出现即接管页面，防止 boot() 异步续段把 currentScreen 改回列表页
+    const anyExtra = AppStorage.get<string>('lrc.role') !== undefined ||
+      AppStorage.get<string>('lrc.signal') !== undefined ||
+      AppStorage.get<string>('lrc.account') !== undefined;
+    if (anyExtra) {
+      this.debugScreenLocked = true;
+    }
+    const autoAccount = AppStorage.get<string>('lrc.account');
+    if (autoAccount !== undefined && autoAccount !== null && autoAccount.length > 0) {
+      this.account = autoAccount;
+      const pwd = AppStorage.get<string>('lrc.autoLoginPassword');
+      if (pwd !== undefined && pwd !== null && pwd.length > 0) {
+        this.password = pwd;
+      }
+      LrcLog.i('debug: 自动登录 account=' + autoAccount + ' pwdLen=' + this.password.length);
+      setTimeout(() => {
+        this.doLogin();
+      }, 800);
+      return;
+    }
+    const role = AppStorage.get<string>('lrc.role');
+    if (role === 'host') {
+      this.hostMode = true;
+      this.currentScreen = 'host';
+      const hostSignal = AppStorage.get<string>('lrc.signal');
+      if (hostSignal !== undefined && hostSignal !== null && hostSignal.length > 0) {
+        this.hostSignal = hostSignal;
+      }
+      const hostRoom = AppStorage.get<string>('lrc.hostroom');
+      if (hostRoom !== undefined && hostRoom !== null && hostRoom.length > 0) {
+        this.hostRoom = hostRoom;
+      }
+      const hostPassword = AppStorage.get<string>('lrc.password');
+      if (hostPassword !== undefined && hostPassword !== null && hostPassword.length > 0) {
+        this.hostPassword = hostPassword;
+      }
+      setTimeout(() => {
+        this.startHost();
+      }, 500);
+      return;
+    }
+    const signal = AppStorage.get<string>('lrc.signal');
+    if (signal === undefined || signal === null || signal.length === 0) {
+      return;
+    }
+    this.debugOpen = true;
+    this.debugSignal = signal;
+    const room = AppStorage.get<string>('lrc.room');
+    if (room !== undefined && room !== null && room.length > 0) {
+      this.debugRoom = room;
+    }
+    const password = AppStorage.get<string>('lrc.password');
+    if (password !== undefined && password !== null && password.length > 0) {
+      this.debugPassword = password;
+    }
+    setTimeout(() => {
+      this.connectDirect();
+    }, 300);
+  }
+
+  aboutToDisappear(): void {
+    this.stopHeartbeat();
+    this.closeSession('页面关闭');
+  }
+
+  // ------------------------------------------------------------------
+  // 启动 / 登录
+  // ------------------------------------------------------------------
+
+  private async boot(): Promise<void> {
+    const ctx = getContext(this) as common.UIAbilityContext;
+    this.prefs = new AccountPrefs(ctx);
+    try {
+      await this.prefs.init();
+      this.localName = await this.prefs.name();
+      this.account = await this.prefs.savedAccount();
+      const saved = await this.prefs.load();
+      if (saved !== null) {
+        this.saved = saved;
+        this.token = saved.token;
+        if (!this.debugScreenLocked) {
+          this.currentScreen = 'devices';
+        }
+        this.startHeartbeat();
+      }
+    } catch (e) {
+      this.errorText = '初始化失败：' + (e as Error).message;
+    }
+  }
+
+  private async doLogin(): Promise<void> {
+    if (this.loginBusy) {
+      return;
+    }
+    const account = this.account.trim();
+    if (account.length === 0 || this.password.length === 0) {
+      this.errorText = '请输入账号与密码';
+      return;
+    }
+    this.loginBusy = true;
+    this.errorText = '';
+    try {
+      const prefs = this.prefs as AccountPrefs;
+      LrcLog.i('login: 步骤1 读取 deviceId');
+      const deviceId = await prefs.deviceId();
+      LrcLog.i('login: deviceId=' + deviceId);
+      const name = await prefs.name();
+      LrcLog.i('login: name=' + name);
+      const login = await this.client.login(account, this.password, deviceId, name);
+      this.token = login.token;
+      await prefs.rememberAccount(account);
+      await prefs.save(login.token, account, name);
+      this.password = '';
+      this.currentScreen = 'devices';
+      this.startHeartbeat();
+    } catch (e) {
+      const err = e as Error;
+      LrcLog.e('login: 失败 name=' + err.name + ' msg=' + err.message + ' stack=' + (err.stack ?? ''));
+      this.errorText = err.message;
+    } finally {
+      this.loginBusy = false;
+    }
+  }
+
+  private async doLogout(): Promise<void> {
+    this.stopHeartbeat();
+    this.closeSession('退出登录');
+    const token = this.token;
+    this.token = '';
+    this.saved = null;
+    this.deviceList = [];
+    this.currentScreen = 'login';
+    const prefs = this.prefs;
+    if (prefs !== null) {
+      await prefs.clear();
+    }
+    if (token.length > 0) {
+      try {
+        await this.client.logout(token);
+      } catch (e) {
+        // 忽略
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // 心跳 / 设备列表
+  // ------------------------------------------------------------------
+
+  private startHeartbeat(): void {
+    this.stopHeartbeat();
+    this.tickHeartbeat();
+    this.heartbeatTimer = setInterval(() => {
+      this.tickHeartbeat();
+    }, HEARTBEAT_MS);
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer >= 0) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = -1;
+    }
+  }
+
+  private async tickHeartbeat(): Promise<void> {
+    if (this.heartbeatBusy || this.token.length === 0) {
+      return;
+    }
+    this.heartbeatBusy = true;
+    try {
+      const report = new DirectoryReport();
+      report.allow = false;
+      report.ready = false;
+      const snap: DirectorySnapshot = await this.client.heartbeat(this.token, report);
+      const self = (this.saved === null ? '' : this.saved.deviceId);
+      const others: Device[] = [];
+      for (const d of snap.devices) {
+        if (d.id !== self) {
+          others.push(d);
+        }
+      }
+      this.deviceList = others;
+      this.lastDevicesAt = Date.now();
+      this.errorText = '';
+    } catch (e) {
+      const err = e as DirectoryException;
+      if (err.kind === 'unauthorized') {
+        this.token = '';
+        this.saved = null;
+        this.currentScreen = 'login';
+        this.errorText = '登录已失效，请重新登录';
+        this.stopHeartbeat();
+      } else {
+        this.errorText = err.message;
+      }
+    } finally {
+      this.heartbeatBusy = false;
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // 建链 / 串流
+  // ------------------------------------------------------------------
+
+  private async connectTo(device: Device): Promise<void> {
+    if (this.connectBusy) {
+      return;
+    }
+    this.connectBusy = true;
+    this.errorText = '';
+    this.streamStatus = '正在申请连接授权…';
+    this.streamPath = '';
+    this.remoteSize = '';
+    this.fpsText = '';
+    this.windowMode = false;
+    this.connectBusy = false;
+    this.currentScreen = 'stream';
+    try {
+      const grant: ConnectionGrant = await this.client.allocate(this.token, device.id);
+      this.sessionId = grant.id;
+      await this.screen.setViewport(device.status === '' ? 1280 : 1280, 720);
+      this.openSession(grant);
+    } catch (e) {
+      const err = e as DirectoryException;
+      this.streamStatus = '连接失败：' + err.message;
+    }
+  }
+
+  private openSession(grant: ConnectionGrant): void {
+    const endpoint = new Endpoint(grant.signal, grant.room);
+    // 控制端不需要密码；账号会话模式用目录下发的会话密钥做双向证词
+    const session = new LrcSession(endpoint, '', this.screen, this.listener, grant.secret, grant.id, FRAME_RATE);
+    this.session = session;
+    this.connectDeadline = Date.now();
+    session.start();
+  }
+
+  /** 直连：跳过账号目录，直接用信令地址 + 房间号 + 密码建链（本地联调/无账号服务时使用）。 */
+  private async connectDirect(): Promise<void> {
+    const signal = this.debugSignal.trim();
+    if (EntryPoint_isBad(signal)) {
+      this.errorText = '信令地址格式应为 ip:port';
+      return;
+    }
+    const room = Number.parseInt(this.debugRoom, 10);
+    if (Number.isNaN(room) || room < 0) {
+      this.errorText = '房间号非法';
+      return;
+    }
+    this.errorText = '';
+    this.streamStatus = '直连中…';
+    this.streamPath = '';
+    this.remoteSize = '';
+    this.fpsText = '';
+    this.windowMode = false;
+    this.currentScreen = 'stream';
+    await this.screen.setViewport(1280, 720);
+    const session = new LrcSession(new Endpoint(signal, room), this.debugPassword, this.screen, this.listener);
+    this.session = session;
+    session.start();
+  }
+
+  private closeSession(reason: string): void {
+    const session = this.session;
+    this.session = null;
+    if (session !== null) {
+      session.stop();
+    }
+    const sessionId = this.sessionId;
+    this.sessionId = '';
+    if (sessionId.length > 0 && this.token.length > 0) {
+      this.client.disconnected(this.token, sessionId).catch((e: BusinessError) => {
+        // 忽略
+      });
+    }
+  }
+
+  private backToDevices(): void {
+    this.closeSession('用户返回');
+    this.drawnOnce = false;
+    this.currentScreen = 'devices';
+    this.tickHeartbeat();
+  }
+
+  // ------------------------------------------------------------------
+  // 被控端
+  // ------------------------------------------------------------------
+
+  private async requestCapturePermission(): Promise<boolean> {
+    const perms: Permissions[] = ['ohos.permission.CUSTOM_SCREEN_CAPTURE'];
+    try {
+      const atManager = abilityAccessCtrl.createAtManager();
+      const ctx = getContext(this) as common.UIAbilityContext;
+      const result = await atManager.requestPermissionsFromUser(ctx, perms);
+      return result.authResults.length > 0 && result.authResults[0] === 0;
+    } catch (e) {
+      this.hostError = '申请录屏权限失败：' + (e as Error).message;
+      return false;
+    }
+  }
+
+  private async startHost(): Promise<void> {
+    if (this.hostRunning) {
+      return;
+    }
+    this.hostError = '';
+    this.hostInputText = '';
+    const granted = await this.requestCapturePermission();
+    if (!granted) {
+      this.hostError = '未授予「屏幕采集」权限，无法被控';
+      return;
+    }
+    const room = Number.parseInt(this.hostRoom, 10);
+    const fps = Number.parseInt(this.hostFps, 10);
+    const quality = Number.parseInt(this.hostQuality, 10);
+    if (Number.isNaN(room) || room < 0) {
+      this.hostError = '房间号非法';
+      return;
+    }
+    const config = new HostConfig();
+    config.signal = this.hostSignal.trim();
+    config.room = room;
+    config.password = this.hostPassword;
+    config.fps = Number.isNaN(fps) ? 10 : fps;
+    config.quality = Number.isNaN(quality) ? 55 : quality;
+    config.useBlockDiff = this.hostBlockDiff;
+    const host = new LrcHost(config, this.hostListener, this.hostSink);
+    this.host = host;
+    this.hostRunning = true;
+    this.hostStatus = '正在启动被控…';
+    host.start();
+  }
+
+  private stopHost(): void {
+    const host = this.host;
+    this.host = null;
+    this.hostRunning = false;
+    this.hostPeerText = '';
+    this.hostStatsText = '';
+    this.hostAdaptiveText = '';
+    this.hostStatus = '已停止被控';
+    if (host !== null) {
+      host.stop();
+    }
+  }
+
+  onHostStatus(text: string): void {
+    this.hostStatus = text;
+  }
+
+  onHostPeer(peer: string, connected: boolean): void {
+    this.hostPeerText = connected ? peer : '';
+    if (!connected) {
+      this.hostStatus = '主控端已断开，等待重连…';
+    }
+  }
+
+  onHostStats(fps: number, kbps: number, width: number, height: number): void {
+    this.hostStatsText = fps + ' fps · ' + kbps + ' kbps · 采集 ' + width + '×' + height;
+  }
+
+  onHostAdaptive(text: string): void {
+    this.hostAdaptiveText = text;
+  }
+
+  onHostInput(text: string): void {
+    this.hostInputText = text;
+  }
+
+  /** 无障碍服务是否已启用（决定被控端能否真正操作本机）。 */
+  private a11yHint(): string {
+    if (AccessibilityBridge.isReady()) {
+      return '输入注入：已启用（无障碍服务）';
+    }
+    return '输入注入：未启用（在 设置 → 无障碍 中开启「lrc 远控输入」后生效；当前只回显）';
+  }
+
+  onHostError(text: string): void {
+    this.hostError = text;
+  }
+
+  // SessionListener 的落地实现（由 PageSessionListener 转发）
+  onSessionStatus(text: string): void {
+    this.streamStatus = text;
+  }
+
+  onSessionConnected(hello: ServerHello, path: string): void {
+    this.streamPath = path;
+    this.remoteSize = hello.width + '×' + hello.height;
+    this.streamStatus = '已连接';
+    this.screen.setViewport(hello.width, hello.height).then(() => {
+      const session = this.session;
+      if (session !== null) {
+        session.requestFull();
+      }
+    }).catch((e: Error) => {
+      this.streamStatus = '建立视口失败：' + e.message;
+    });
+    if (this.sessionId.length > 0) {
+      this.client.active(this.token, this.sessionId, path).catch((e: BusinessError) => {
+        // 忽略
+      });
+    }
+  }
+
+  onSessionWindows(list: WindowInfo[]): void {
+    this.windowMode = true;
+    this.windows = list;
+    this.windowPage = 0;
+    if (this.windowNotice.length > 0) {
+      this.windowNotice = '';
+    }
+  }
+
+  onSessionWindowMode(available: boolean): void {
+    this.windowMode = available;
+    if (!available) {
+      this.windowPickerOpen = false;
+      this.windows = [];
+      this.currentWindowId = 0;
+      this.currentWindowTitle = '';
+    }
+  }
+
+  onSessionViewport(width: number, height: number): void {
+    this.remoteSize = width + '×' + height;
+    this.windowNotice = '';
+  }
+
+  onSessionWindowTimeout(): void {
+    this.windowNotice = '对端未响应：3 秒内没有切换画面';
+  }
+
+  onSessionCursor(x: number, y: number, visible: boolean): void {
+    this.cursorX = x;
+    this.cursorY = y;
+    this.cursorVisible = visible;
+  }
+
+  onSessionDisconnected(reason: string): void {
+    this.streamStatus = '已断开：' + reason;
+    this.session = null;
+    this.windows = [];
+    this.windowPickerOpen = false;
+    this.currentWindowId = 0;
+    this.currentWindowTitle = '';
+    this.windowMode = false;
+    setTimeout(() => {
+      if (this.currentScreen === 'stream') {
+        this.backToDevices();
+      }
+    }, 800);
+  }
+
+  onFrameReady(): void {
+    if (this.nativeRender) {
+      this.presentNative();
+    } else {
+      this.paint();
+    }
+    this.frameCounter += 1;
+    const now0 = Date.now();
+    if (this.perfLoggedAt === 0) {
+      this.perfLoggedAt = now0;
+    } else if (now0 - this.perfLoggedAt >= 2000) {
+      const session = this.session;
+      let rxKbps = 0;
+      let linkText = 'link=none';
+      if (session !== null) {
+        const bytes = session.receivedByteCount();
+        if (this.lastRxBytesAt > 0) {
+          rxKbps = Math.round(((bytes - this.lastRxBytes) * 8) / (now0 - this.lastRxBytesAt));
+        }
+        this.lastRxBytes = bytes;
+        this.lastRxBytesAt = now0;
+        linkText = session.linkStatsText();
+      }
+      LrcLog.i('perf: decode=' + this.screen.avgDecodeMs.toFixed(1) + 'ms flush=' +
+        this.screen.avgFlushMs.toFixed(1) + 'ms paint=' + this.avgPaintMs.toFixed(1) +
+        'ms jpegBlocks=' + this.screen.jpegBlocks() + ' rx=' + rxKbps + 'kbps ' + linkText +
+        ' fps=' + this.fpsText);
+      this.perfLoggedAt = now0;
+    }
+    const now = Date.now();
+    if (this.fpsStartedAt === 0) {
+      this.fpsStartedAt = now;
+    } else if (now - this.fpsStartedAt >= 1000) {
+      const fps = Math.round((this.frameCounter * 1000) / (now - this.fpsStartedAt));
+      this.fpsText = fps + ' fps';
+      this.frameCounter = 0;
+      this.fpsStartedAt = now;
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // 绘制 / 输入
+  // ------------------------------------------------------------------
+
+  /** 把 PixelMap 按 letterbox 画进 Canvas。 */
+  private paint(): void {
+    const t0 = Date.now();
+    this.paintInner();
+    const dt = Date.now() - t0;
+    this.avgPaintMs = this.avgPaintMs === 0 ? dt : this.avgPaintMs * 0.8 + dt * 0.2;
+  }
+
+  private paintInner(): void {
+    const pm = this.screen.getPixelMap();
+    if (pm === null || this.canvasW <= 0 || this.canvasH <= 0) {
+      return;
+    }
+    const srcW = this.screen.width;
+    const srcH = this.screen.height;
+    if (srcW <= 0 || srcH <= 0) {
+      return;
+    }
+    const scale = Math.min(this.canvasW / srcW, this.canvasH / srcH);
+    const dw = srcW * scale;
+    const dh = srcH * scale;
+    const dx = (this.canvasW - dw) / 2;
+    const dy = (this.canvasH - dh) / 2;
+    this.ctx.fillStyle = '#000000';
+    this.ctx.fillRect(0, 0, this.canvasW, this.canvasH);
+    this.ctx.drawImage(pm, dx, dy, dw, dh);
+    this.drawnOnce = true;
+  }
+
+  // ------------------------------------------------------------------
+  // 窗口模式操作
+  // ------------------------------------------------------------------
+
+  private static readonly WINDOW_PAGE_SIZE: number = 5;
+
+  private windowPageCount(): number {
+    if (this.windows.length === 0) {
+      return 1;
+    }
+    return Math.ceil(this.windows.length / Index.WINDOW_PAGE_SIZE);
+  }
+
+  private windowPageItems(): WindowInfo[] {
+    const start = this.windowPage * Index.WINDOW_PAGE_SIZE;
+    return this.windows.slice(start, start + Index.WINDOW_PAGE_SIZE);
+  }
+
+  /** 选择采集窗口；id=0 表示整桌面。 */
+  private selectWindow(id: number, title: string): void {
+    const session = this.session;
+    if (session === null) {
+      return;
+    }
+    this.currentWindowId = id;
+    this.currentWindowTitle = title;
+    this.windowPickerOpen = false;
+    this.windowNotice = '';
+    session.selectWindow(id);
+  }
+
+  private backToDesktop(): void {
+    this.selectWindow(WindowTopic.DESKTOP, '');
+  }
+
+  private refreshWindows(): void {
+    const session = this.session;
+    if (session === null) {
+      return;
+    }
+    session.refreshWindows();
+    this.windowNotice = '正在刷新窗口列表…';
+  }
+
+  /** XComponent 原生渲染：把当前 RGBA 帧直接画进 Surface（不经过 PixelMap）。 */
+  private presentNative(): void {
+    const w = this.screen.width;
+    const h = this.screen.height;
+    if (w <= 0 || h <= 0) {
+      return;
+    }
+    if (!nativeEntry.surfaceReady()) {
+      return;
+    }
+    const rc = nativeEntry.presentFrame(this.screen.pixelBytes().buffer as ArrayBuffer, w, h);
+    if (rc !== 0) {
+      const now = Date.now();
+      if (now - this.nativeErrorLogged > 3000) {
+        this.nativeErrorLogged = now;
+        LrcLog.w('render: presentFrame 失败 rc=' + rc);
+      }
+    }
+  }
+
+  /** 远端视口坐标 → 画布坐标（letterbox 反向映射），用于画远端光标。 */
+  private remoteToLocal(rx: number, ry: number): number[] {
+    const srcW = this.screen.width;
+    const srcH = this.screen.height;
+    if (srcW <= 0 || srcH <= 0 || this.canvasW <= 0 || this.canvasH <= 0) {
+      return [-1, -1];
+    }
+    const scale = Math.min(this.canvasW / srcW, this.canvasH / srcH);
+    const dw = srcW * scale;
+    const dh = srcH * scale;
+    const dx = (this.canvasW - dw) / 2;
+    const dy = (this.canvasH - dh) / 2;
+    return [rx * scale + dx, ry * scale + dy];
+  }
+
+  /** 触摸坐标 → 远端视口像素坐标（对端负责加 origin 偏移）。 */
+  private toRemote(localX: number, localY: number): number[] {
+    const srcW = this.screen.width;
+    const srcH = this.screen.height;
+    if (srcW <= 0 || srcH <= 0 || this.canvasW <= 0 || this.canvasH <= 0) {
+      return [0, 0];
+    }
+    const scale = Math.min(this.canvasW / srcW, this.canvasH / srcH);
+    const dw = srcW * scale;
+    const dh = srcH * scale;
+    const dx = (this.canvasW - dw) / 2;
+    const dy = (this.canvasH - dh) / 2;
+    let x = Math.floor((localX - dx) / scale);
+    let y = Math.floor((localY - dy) / scale);
+    if (x < 0) {
+      x = 0;
+    }
+    if (y < 0) {
+      y = 0;
+    }
+    if (x > srcW - 1) {
+      x = srcW - 1;
+    }
+    if (y > srcH - 1) {
+      y = srcH - 1;
+    }
+    return [x, y];
+  }
+
+  private sendTouch(event: TouchEvent): void {
+    const session = this.session;
+    if (session === null) {
+      return;
+    }
+    const touch = event.touches.length > 0 ? event.touches[0] : null;
+    if (touch === null) {
+      return;
+    }
+    const p = this.toRemote(touch.x, touch.y);
+    session.sendInput(InputEvent.mouseMove(p[0], p[1]));
+    if (event.type === TouchType.Down) {
+      session.sendInput(InputEvent.mouseButton(0, true, p[0], p[1]));
+    } else if (event.type === TouchType.Up) {
+      session.sendInput(InputEvent.mouseButton(0, false, p[0], p[1]));
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // 视图
+  // ------------------------------------------------------------------
+
+  @Builder
+  statusBar(title: string) {
+    Row() {
+      Text(title).fontSize(18).fontColor('#E6EDF3').fontWeight(FontWeight.Medium)
+      Blank()
+      Text(this.errorText.length > 0 ? this.errorText : '')
+        .fontSize(12).fontColor('#F85149').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+    }
+    .width('100%')
+    .padding({ left: 20, right: 20, top: 14, bottom: 14 })
+    .backgroundColor('#161B22')
+  }
+
+  @Builder
+  roleTabs() {
+    Row({ space: 8 }) {
+      Text('主控')
+        .fontSize(14)
+        .fontColor(this.hostMode ? '#8B949E' : '#E6EDF3')
+        .padding({ left: 18, right: 18, top: 8, bottom: 8 })
+        .backgroundColor(this.hostMode ? '#161B22' : '#1F6FEB')
+        .borderRadius(8)
+        .onClick(() => {
+          this.hostMode = false;
+          this.currentScreen = 'login';
+        })
+      Text('被控')
+        .fontSize(14)
+        .fontColor(this.hostMode ? '#E6EDF3' : '#8B949E')
+        .padding({ left: 18, right: 18, top: 8, bottom: 8 })
+        .backgroundColor(this.hostMode ? '#1F6FEB' : '#161B22')
+        .borderRadius(8)
+        .onClick(() => {
+          this.hostMode = true;
+          this.currentScreen = 'host';
+        })
+    }
+    .width('100%')
+    .justifyContent(FlexAlign.Center)
+  }
+
+  @Builder
+  hostView() {
+    Column({ space: 10 }) {
+      Row() {
+        Column({ space: 2 }) {
+          Text('本机被控').fontSize(12).fontColor('#8B949E')
+          Text(this.hostRunning ? (this.hostPeerText.length > 0 ? '主控端在线' : '等待主控端…') : '未启动')
+            .fontSize(15).fontColor(this.hostRunning ? '#3FB950' : '#E6EDF3')
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+        Button(this.hostRunning ? '停止' : '开始被控')
+          .height(34).fontSize(13)
+          .backgroundColor(this.hostRunning ? '#DA3633' : '#238636')
+          .onClick(() => {
+            if (this.hostRunning) {
+              this.stopHost();
+            } else {
+              this.startHost();
+            }
+          })
+      }
+      .width('100%')
+      .padding(12)
+      .backgroundColor('#161B22')
+      .borderRadius(10)
+
+      Text('信令地址').fontSize(12).fontColor('#8B949E').width('100%')
+      TextInput({ text: this.hostSignal }).width('100%').height(40)
+        .backgroundColor('#161B22').fontColor('#E6EDF3').enabled(!this.hostRunning)
+        .onChange((v: string) => {
+          this.hostSignal = v;
+        })
+      Row({ space: 8 }) {
+        TextInput({ text: this.hostRoom }).width('48%').height(40).type(InputType.Number)
+          .backgroundColor('#161B22').fontColor('#E6EDF3').enabled(!this.hostRunning)
+          .onChange((v: string) => {
+            this.hostRoom = v;
+          })
+        TextInput({ text: this.hostPassword }).width('48%').height(40).type(InputType.Password)
+          .backgroundColor('#161B22').fontColor('#E6EDF3').enabled(!this.hostRunning)
+          .onChange((v: string) => {
+            this.hostPassword = v;
+          })
+      }
+      .width('100%')
+      Row({ space: 8 }) {
+        TextInput({ text: this.hostFps }).width('48%').height(40).type(InputType.Number)
+          .backgroundColor('#161B22').fontColor('#E6EDF3').enabled(!this.hostRunning)
+          .onChange((v: string) => {
+            this.hostFps = v;
+          })
+        TextInput({ text: this.hostQuality }).width('48%').height(40).type(InputType.Number)
+          .backgroundColor('#161B22').fontColor('#E6EDF3').enabled(!this.hostRunning)
+          .onChange((v: string) => {
+            this.hostQuality = v;
+          })
+      }
+      .width('100%')
+
+      if (this.hostStatus.length > 0) {
+        Text(this.hostStatus).fontSize(12).fontColor('#8B949E').width('100%')
+      }
+      if (this.hostStatsText.length > 0) {
+        Text(this.hostStatsText).fontSize(12).fontColor('#3FB950').width('100%')
+      }
+      if (this.hostAdaptiveText.length > 0) {
+        Text(this.hostAdaptiveText).fontSize(12).fontColor('#58A6FF').width('100%')
+      }
+      if (this.hostInputText.length > 0) {
+        Text('远端输入：' + this.hostInputText).fontSize(12).fontColor('#58A6FF').width('100%')
+      }
+      if (this.hostError.length > 0) {
+        Text(this.hostError).fontSize(12).fontColor('#F85149').width('100%')
+      }
+      Row({ space: 8 }) {
+        Toggle({ type: ToggleType.Checkbox, isOn: this.hostBlockDiff })
+          .enabled(!this.hostRunning)
+          .onChange((on: boolean) => {
+            this.hostBlockDiff = on;
+          })
+        Text('块级差分 + zstd 无损（静止 0 字节，只传变化块）').fontSize(12).fontColor('#8B949E')
+      }
+      .width('100%')
+      Text(this.a11yHint())
+        .fontSize(11).fontColor(AccessibilityBridge.isReady() ? '#3FB950' : '#484F58').width('100%')
+        .fontSize(11).fontColor('#484F58').width('100%')
+      Blank()
+    }
+    .width('100%')
+    .height('100%')
+    .padding({ left: 16, right: 16, top: 12, bottom: 16 })
+    .backgroundColor('#0D1117')
+  }
+
+  @Builder
+  loginView() {
+    Column({ space: 14 }) {
+      Text('lrc').fontSize(44).fontColor('#58A6FF').fontWeight(FontWeight.Bold)
+      Text('轻量自研远控 · 鸿蒙控制端').fontSize(13).fontColor('#8B949E')
+      TextInput({ placeholder: '账号', text: this.account })
+        .width('100%').height(46).type(InputType.Normal)
+        .backgroundColor('#161B22').fontColor('#E6EDF3').placeholderColor('#6E7681')
+        .onChange((v: string) => {
+          this.account = v;
+        })
+      TextInput({ placeholder: '密码', text: this.password })
+        .width('100%').height(46).type(InputType.Password)
+        .backgroundColor('#161B22').fontColor('#E6EDF3').placeholderColor('#6E7681')
+        .onChange((v: string) => {
+          this.password = v;
+        })
+      Button(this.loginBusy ? '登录中…' : '登录')
+        .width('100%').height(46).enabled(!this.loginBusy)
+        .backgroundColor('#238636')
+        .onClick(() => {
+          this.doLogin();
+        })
+      if (this.errorText.length > 0) {
+        Text(this.errorText).fontSize(12).fontColor('#F85149').width('100%')
+      }
+      Divider().color('#21262D').margin({ top: 6 })
+      Row() {
+        Text(this.debugOpen ? '▾ 直连（调试）' : '▸ 直连（调试）').fontSize(13).fontColor('#8B949E')
+      }
+      .width('100%')
+      .onClick(() => {
+        this.debugOpen = !this.debugOpen;
+      })
+      if (this.debugOpen) {
+        TextInput({ placeholder: '信令地址 ip:port', text: this.debugSignal })
+          .width('100%').height(42).backgroundColor('#161B22').fontColor('#E6EDF3')
+          .onChange((v: string) => {
+            this.debugSignal = v;
+          })
+        TextInput({ placeholder: '房间号', text: this.debugRoom })
+          .width('100%').height(42).type(InputType.Number).backgroundColor('#161B22').fontColor('#E6EDF3')
+          .onChange((v: string) => {
+            this.debugRoom = v;
+          })
+        TextInput({ placeholder: '被控密码', text: this.debugPassword })
+          .width('100%').height(42).type(InputType.Password).backgroundColor('#161B22').fontColor('#E6EDF3')
+          .onChange((v: string) => {
+            this.debugPassword = v;
+          })
+        Button('直连')
+          .width('100%').height(42).backgroundColor('#1F6FEB')
+          .onClick(() => {
+            this.connectDirect();
+          })
+      }
+      Blank()
+      Text('服务端：' + DirectoryClient.DEFAULT_ENDPOINT).fontSize(11).fontColor('#484F58')
+    }
+    .width('100%')
+    .height('100%')
+    .padding({ left: 28, right: 28, top: 80, bottom: 40 })
+    .alignItems(HorizontalAlign.Start)
+    .backgroundColor('#0D1117')
+  }
+
+  @Builder
+  deviceRow(device: Device) {
+    Row({ space: 10 }) {
+      Column({ space: 4 }) {
+        Text(DeviceCatalog.displayName(device.id, device.name, this.deviceList))
+          .fontSize(16).fontColor('#E6EDF3').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(DeviceCatalog.statusText(device)).fontSize(12).fontColor('#8B949E')
+      }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+
+      Button('连接')
+        .height(34).fontSize(13)
+        .backgroundColor('#1F6FEB')
+        .enabled(device.status === 'available' || device.status === 'preparing')
+        .onClick(() => {
+          this.connectTo(device);
+        })
+    }
+    .width('100%')
+    .padding(12)
+    .backgroundColor('#161B22')
+    .borderRadius(10)
+  }
+
+  @Builder
+  devicesView() {
+    Column({ space: 12 }) {
+      Row() {
+        Column({ space: 2 }) {
+          Text('本机').fontSize(12).fontColor('#8B949E')
+          Text(this.localName).fontSize(15).fontColor('#E6EDF3')
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+        Text('退出').fontSize(13).fontColor('#8B949E')
+          .onClick(() => {
+            this.doLogout();
+          })
+      }
+      .width('100%')
+      .padding(12)
+      .backgroundColor('#161B22')
+      .borderRadius(10)
+
+      Text('我的其他电脑').fontSize(13).fontColor('#8B949E').width('100%')
+      if (this.deviceList.length === 0) {
+        Column({ space: 6 }) {
+          Text('暂无可连接设备').fontSize(14).fontColor('#8B949E')
+          Text('在被控电脑上登录同一账号并开启被控').fontSize(12).fontColor('#484F58')
+        }
+        .width('100%')
+        .padding(24)
+        .backgroundColor('#161B22')
+        .borderRadius(10)
+      } else {
+        List({ space: 8 }) {
+          ForEach(this.deviceList, (device: Device) => {
+            ListItem() {
+              this.deviceRow(device);
+            }
+          }, (device: Device) => device.id)
+        }
+        .layoutWeight(1)
+        .width('100%')
+      }
+      Blank()
+    }
+    .width('100%')
+    .height('100%')
+    .padding({ left: 16, right: 16, top: 16, bottom: 16 })
+    .backgroundColor('#0D1117')
+  }
+
+  @Builder
+  windowPickerOverlay() {
+    Column({ space: 10 }) {
+      Row() {
+        Text('选择采集窗口').fontSize(16).fontColor('#E6EDF3').fontWeight(FontWeight.Medium)
+        Blank()
+        Text('关闭').fontSize(13).fontColor('#8B949E')
+          .onClick(() => {
+            this.windowPickerOpen = false;
+          })
+      }
+      .width('100%')
+
+      if (this.windows.length === 0) {
+        Text('暂无可选窗口（对端可能不支持窗口模式）').fontSize(13).fontColor('#8B949E')
+          .width('100%').padding({ top: 20, bottom: 20 })
+      } else {
+        ForEach(this.windowPageItems(), (w: WindowInfo) => {
+          Row({ space: 8 }) {
+            Column({ space: 2 }) {
+              Text(w.title.length > 0 ? w.title : ('窗口 ' + w.id))
+                .fontSize(14).fontColor(w.selectable() ? '#E6EDF3' : '#6E7681')
+                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+              Text(w.width + '×' + w.height +
+                (w.isMinimized() ? ' · 已最小化' : '') +
+                (w.isCrossDisplay() ? ' · 跨显示器（不可选）' : ''))
+                .fontSize(11).fontColor('#8B949E')
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+            if (w.selectable()) {
+              Text('选择').fontSize(13).fontColor('#58A6FF')
+                .onClick(() => {
+                  this.selectWindow(w.id, w.title);
+                })
+            }
+          }
+          .width('100%')
+          .padding(10)
+          .backgroundColor(this.currentWindowId === w.id ? '#1F6FEB33' : '#21262D')
+          .borderRadius(8)
+        }, (w: WindowInfo) => w.id.toString())
+
+        Row({ space: 16 }) {
+          Text('上一页').fontSize(13).fontColor(this.windowPage > 0 ? '#58A6FF' : '#484F58')
+            .onClick(() => {
+              if (this.windowPage > 0) {
+                this.windowPage -= 1;
+              }
+            })
+          Text((this.windowPage + 1) + ' / ' + this.windowPageCount()).fontSize(12).fontColor('#8B949E')
+          Text('下一页').fontSize(13)
+            .fontColor(this.windowPage < this.windowPageCount() - 1 ? '#58A6FF' : '#484F58')
+            .onClick(() => {
+              if (this.windowPage < this.windowPageCount() - 1) {
+                this.windowPage += 1;
+              }
+            })
+        }
+        .width('100%')
+        .justifyContent(FlexAlign.Center)
+      }
+
+      Row({ space: 12 }) {
+        Text('整桌面').fontSize(13).fontColor('#58A6FF')
+          .onClick(() => {
+            this.backToDesktop();
+          })
+        Text('刷新列表').fontSize(13).fontColor('#58A6FF')
+          .onClick(() => {
+            this.refreshWindows();
+          })
+      }
+      .width('100%')
+    }
+    .width('88%')
+    .padding(16)
+    .backgroundColor('#161B22')
+    .borderRadius(12)
+  }
+
+  @Builder
+  streamView() {
+    Stack({ alignContent: Alignment.TopStart }) {
+      if (this.nativeRender) {
+        XComponent({ id: 'lrcSurface', type: XComponentType.SURFACE, libraryname: 'entry' })
+          .width('100%')
+          .height('100%')
+          .onAreaChange((oldArea: Area, newArea: Area) => {
+            this.canvasW = Number(newArea.width);
+            this.canvasH = Number(newArea.height);
+          })
+          .onTouch((event: TouchEvent) => {
+            this.sendTouch(event);
+          })
+      } else {
+        Canvas(this.ctx)
+          .width('100%')
+          .height('100%')
+          .backgroundColor('#000000')
+          .onReady(() => {
+            this.ctx.imageSmoothingEnabled = true;
+          })
+          .onAreaChange((oldArea: Area, newArea: Area) => {
+            this.canvasW = Number(newArea.width);
+            this.canvasH = Number(newArea.height);
+            this.paint();
+          })
+          .onTouch((event: TouchEvent) => {
+            this.sendTouch(event);
+          })
+      }
+
+      Column({ space: 4 }) {
+        Row({ space: 10 }) {
+          Text('◀ 返回').fontSize(14).fontColor('#58A6FF')
+            .onClick(() => {
+              this.backToDevices();
+            })
+          Blank()
+          Text(this.fpsText).fontSize(12).fontColor('#8B949E')
+        }
+        .width('100%')
+        Row({ space: 10 }) {
+          Text(this.streamStatus).fontSize(12).fontColor('#E6EDF3').maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+          Text(this.remoteSize).fontSize(12).fontColor('#8B949E')
+          Text(this.streamPath.length > 0 ? DeviceCatalog.pathName(this.streamPath) : '')
+            .fontSize(12).fontColor('#3FB950')
+        }
+        .width('100%')
+        Row({ space: 12 }) {
+          if (this.currentWindowId !== 0 && this.currentWindowTitle.length > 0) {
+            Text('窗口：' + this.currentWindowTitle).fontSize(12).fontColor('#D29922').maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+          } else {
+            Text('桌面').fontSize(12).fontColor('#8B949E').layoutWeight(1)
+          }
+          if (this.windowMode) {
+            Text('窗口列表').fontSize(13).fontColor('#58A6FF')
+              .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+              .onClick(() => {
+                this.windowPickerOpen = true;
+                this.windowPage = 0;
+                this.refreshWindows();
+              })
+            if (this.currentWindowId !== 0) {
+              Text('返回桌面').fontSize(13).fontColor('#58A6FF')
+                .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+                .onClick(() => {
+                  this.backToDesktop();
+                })
+            }
+          }
+        }
+        .width('100%')
+        if (this.windowNotice.length > 0) {
+          Text(this.windowNotice).fontSize(11).fontColor('#D29922').width('100%')
+        }
+      }
+      .width('100%')
+      .padding({ left: 14, right: 14, top: 10, bottom: 10 })
+      .backgroundColor('#CC161B22')
+
+      if (this.cursorVisible && this.cursorX >= 0 && this.cursorY >= 0) {
+        // 远端光标：小箭头（用圆点 + 描边，避免引入图片资源）
+        Circle()
+          .width(12)
+          .height(12)
+          .fill('#FFFFFF')
+          .stroke('#000000')
+          .strokeWidth(1.5)
+          .position({
+            x: this.remoteToLocal(this.cursorX, this.cursorY)[0] - 6,
+            y: this.remoteToLocal(this.cursorX, this.cursorY)[1] - 6
+          })
+          .hitTestBehavior(HitTestMode.None)
+      }
+
+      if (this.windowPickerOpen) {
+        Column() {
+          this.windowPickerOverlay()
+        }
+        .width('100%')
+        .height('100%')
+        .justifyContent(FlexAlign.Center)
+        .backgroundColor('#99000000')
+      }
+    }
+    .width('100%')
+    .height('100%')
+  }
+
+  build() {
+    Column() {
+      if (this.currentScreen !== 'stream') {
+        this.roleTabs()
+      }
+      if (this.currentScreen === 'host') {
+        this.hostView()
+      } else if (this.currentScreen === 'login') {
+        this.loginView()
+      } else if (this.currentScreen === 'devices') {
+        this.devicesView()
+      } else {
+        this.streamView()
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .padding({ top: this.currentScreen !== 'stream' ? 8 : 0 })
+    .backgroundColor('#0D1117')
+  }
+}

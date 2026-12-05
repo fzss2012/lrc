@@ -1,0 +1,28 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "lrc 鸿蒙控制端/被控端"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "lrc 远程桌面"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "lrc"
+    },
+    {
+      "name": "screen_capture_reason",
+      "value": "被控时需要采集本机屏幕画面发送给主控端"
+    },
+    {
+      "name": "accessibility_label",
+      "value": "lrc 远控输入"
+    },
+    {
+      "name": "accessibility_desc",
+      "value": "允许主控端向本机注入点击与滑动（被控模式用）"
+    }
+  ]
+}
