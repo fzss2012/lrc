@@ -317,8 +317,14 @@ struct Index {
       await this.prefs.init();
       this.localName = await this.prefs.name();
       this.account = await this.prefs.savedAccount();
+      const rememberedPwd = await this.prefs.savedPassword();
+      if (rememberedPwd.length > 0) {
+        // 登录页预填密码：手机被控端要求「打开就能用」，不能每次都手输
+        this.password = rememberedPwd;
+      }
       const saved = await this.prefs.load();
-      LrcLog.i('boot: saved=' + (saved === null ? 'null' : 'yes'));
+      LrcLog.i('boot: saved=' + (saved === null ? 'null' : 'yes') +
+        ' rememberedPwd=' + (rememberedPwd.length > 0 ? 'yes' : 'no'));
       if (saved !== null) {
         this.saved = saved;
         this.token = saved.token;
@@ -326,6 +332,12 @@ struct Index {
           this.currentScreen = 'devices';
         }
         this.startHeartbeat();
+      } else if (!this.debugScreenLocked && this.account.length > 0 && this.password.length > 0) {
+        // 无可用 token（首登后 token 过期/被清）：用记住的账号密码静默登录
+        LrcLog.i('boot: 使用记住的账号密码自动登录');
+        setTimeout(() => {
+          this.doLogin();
+        }, 200);
       }
     } catch (e) {
       this.errorText = '初始化失败：' + (e as Error).message;
@@ -352,9 +364,13 @@ struct Index {
       LrcLog.i('login: name=' + name);
       const login = await this.client.login(account, this.password, deviceId, name);
       this.token = login.token;
+      // 关键：首次登录也要把 saved 填上，否则账号模式被控/心跳里的 self 设备号一直为空
+      this.saved = new SavedAccount(login.token, account, name, deviceId);
+      this.localName = name;
       await prefs.rememberAccount(account);
       await prefs.save(login.token, account, name);
-      this.password = '';
+      // 记住密码：token 过期后可以静默重新登录，无需用户每次输入
+      await prefs.savePassword(this.password);
       this.currentScreen = 'devices';
       this.startHeartbeat();
     } catch (e) {
@@ -442,9 +458,16 @@ struct Index {
       if (err.kind === 'unauthorized') {
         this.token = '';
         this.saved = null;
-        this.currentScreen = 'login';
-        this.errorText = '登录已失效，请重新登录';
         this.stopHeartbeat();
+        this.currentScreen = 'login';
+        if (this.account.length > 0 && this.password.length > 0 && !this.loginBusy) {
+          // token 过期：用记住的账号密码静默重登，用户无感
+          LrcLog.w('heartbeat: token 失效，使用记住的账号密码自动重新登录');
+          this.errorText = '';
+          this.doLogin();
+        } else {
+          this.errorText = '登录已失效，请重新登录';
+        }
       } else {
         this.errorText = err.message;
       }
@@ -1097,7 +1120,19 @@ struct Index {
         .borderRadius(8)
         .onClick(() => {
           this.hostMode = false;
-          this.currentScreen = 'login';
+          if (this.token.length > 0) {
+            // 已登录：切回主控必须回到设备列表/正在进行的串流，不能退回登录页（登录结果丢失）
+            this.currentScreen = this.session !== null ? 'stream' : 'devices';
+            if (this.heartbeatTimer < 0) {
+              this.startHeartbeat();
+            }
+          } else if (this.account.length > 0 && this.password.length > 0) {
+            // 未登录但记住了账号密码：静默登录，避免每次切换都手输
+            this.currentScreen = 'login';
+            this.doLogin();
+          } else {
+            this.currentScreen = 'login';
+          }
         })
       Text('被控')
         .fontSize(14)
@@ -1266,6 +1301,8 @@ struct Index {
       if (this.errorText.length > 0) {
         Text(this.errorText).fontSize(12).fontColor('#F85149').width('100%')
       }
+      Text('登录状态与密码保存在本机应用私有目录，下次打开/切换角色会自动登录。')
+        .fontSize(11).fontColor('#484F58').width('100%')
       Divider().color('#21262D').margin({ top: 6 })
       Row() {
         Text(this.debugOpen ? '▾ 直连（调试）' : '▸ 直连（调试）').fontSize(13).fontColor('#8B949E')

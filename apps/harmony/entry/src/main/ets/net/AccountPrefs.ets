@@ -31,6 +31,7 @@ export class AccountPrefs {
   private static readonly KEY_ACCOUNT: string = 'account';
   private static readonly KEY_NAME: string = 'name';
   private static readonly KEY_DEVICE_ID: string = 'device_id';
+  private static readonly KEY_PASSWORD: string = 'password';
 
   private store: preferences.Preferences | null = null;
   private context: common.UIAbilityContext;
@@ -90,7 +91,29 @@ export class AccountPrefs {
     await this.store.flush();
   }
 
-  /** 退出登录：清凭据但**保留账号名**，下次登录只需输密码。 */
+  /**
+   * 记住密码（应用私有 preferences，明文）。
+   *
+   * 手机被控端场景要求「打开就能用」：token 过期后仍能静默重新登录，
+   * 否则每次都要手输密码。与 token 同级存储（正式发布应换系统凭据存储）。
+   */
+  async savedPassword(): Promise<string> {
+    if (this.store === null) {
+      return '';
+    }
+    const v = await this.store.get(AccountPrefs.KEY_PASSWORD, '');
+    return typeof v === 'string' ? (v as string) : '';
+  }
+
+  async savePassword(password: string): Promise<void> {
+    if (this.store === null || password.length === 0) {
+      return;
+    }
+    await this.store.put(AccountPrefs.KEY_PASSWORD, password);
+    await this.store.flush();
+  }
+
+  /** 退出登录：清 token 但**保留账号名与密码**，下次打开/切换可自动登录。 */
   async clear(): Promise<void> {
     if (this.store === null) {
       return;
