@@ -71,6 +71,25 @@ X11 的 root 是**一张合成画面**（yanfa2 是 3840×1080），默认推的
 | 鼠标 | 客户端坐标 + 区域原点 → root 坐标；**实测**点 client (640,360) 落在 DP-1 的 (960,540)、HDMI-0 的 (2880,540) |
 | 光标 | 位置换算成区域内坐标；跑到区域外按不可见处理，不会在画面上画出别处的光标 |
 
+### 运行中切屏（多显示器）
+
+`--monitor` / `--region` 只决定**开局**推哪块。鉴权后 host 还会下发 `DisplayList`：
+
+- **0 = 整屏**（X root，双屏合成的那张 3840×1080）
+- **1.. = 每台 RandR 显示器**（按左上角排序；名字、分辨率、主屏标记都在列表里）
+
+客户端随时可以回 `SelectDisplay{index}` 切过去：
+
+| 入口 | 操作 |
+|---|---|
+| 独立客户端窗口 | `Ctrl+Alt+1..9`（1 = 整屏、2 = 排序第一的显示器…） |
+| 面板 | 连上后「显示器」下拉框直接选（被控端只有一路输出时不显示） |
+
+host 收到请求后重建采集器、更新输入/光标原点，下一帧发整帧（`FULL|KEY`）重同步；
+画面尺寸变了客户端会重新按被控端宽高比调整窗口。切到不同分辨率的屏时**本次会话的视频
+通道会禁用**（块模式继续，与 Windows 版一致）。日志里有
+「显示输出 N 路」「已切换到显示输出 #N」两行可以核对。
+
 ### 从 yanfa2 控 Windows
 
 ```bash
@@ -101,9 +120,9 @@ sudo ip rule add sport 7801 lookup main pref 8998
 ## 本期没做
 
 - **音频**（lrc-audio 是 WASAPI，Linux 要重写 PulseAudio/PipeWire）
-- 视频通道（NVENC）、自适应降级、多显示器切换（Linux 端只有块模式；
-  多屏要么整张 root 一起推，要么用 --monitor / --region 定死一台，运行中不能切）
+- 视频通道（NVENC）、自适应降级
 - **Wayland**（只支持 X11；Wayland 会话下采集要换 PipeWire+portal）
+- 显示器热插拔：会话开始时枚举一次，插拔后要重连（见 docs/DISPLAY-SWITCH.md §6）
 
 ## 构建/测试
 
@@ -114,56 +133,41 @@ powershell -NoProfile -File scripts\remote\linux-build.ps1 -CargoArgs "test -p l
 # 一键安装（构建 + 装 bin + systemd 用户服务）；只要一台屏时加 -Monitor
 powershell -NoProfile -File scripts\remote\install-linux-clients.ps1 -Monitor DP-1
 ```
-## 排障：远程键盘打不进去（IBus 抢键）
+## 排障：鼠标正常，但键盘没有输入
 
-**现象**：鼠标能正常操作、画面正常，但键盘完全没反应——打字、回车、方向键都没反应。
-**lrc 和 ToDesk 两个工具同时都这样**，说明不是远控软件的问题。
+> **现在默认有输入法守卫**：每次会话开始时 host 执行一次 `ibus engine`，如果当前是
+> libpinyin 这类会做拼音组合的引擎，就临时切到英文引擎（`xkb:us::eng`，没有就找
+> `*::eng`），**断开时还原**。日志里是「输入法守卫：libpinyin → xkb:us::eng」。
+> 只切英文布局；做不到（没 ibus、没会话总线、没有英文引擎）就安静跳过。
+> 不想让它碰输入法：`--ime-guard off`。
+>
+> 下面是当时的手工排查记录，守卫失效时照这套流程查。
 
-### 根因
+在 `yanfa2` 上，用户通过 LRC 能移动鼠标，但在文本框里打字看不到结果。检查时 IBus 正在用
+`libpinyin`。切到英文后，用户在同一个远程桌面确认 `abc` 和回车都正常。
 
-GNOME 桌面默认输入法处于 **IBus + libpinyin（中文拼音）** 引擎时，XTEST 注入的按键会被
-IBus 的输入法预编辑层截获并缓存，不会送到应用。表现就是「按了没反应」，
-切回英文引擎的一瞬间，之前缓存的按键才一起提交（实测 `GOT:focusonlyafteribus`）。
+### 用鼠标恢复输入
 
-关键点：**输入法引擎状态是全局的**，它同时影响 lrc、ToDesk、VNC 等所有走 XTEST 注入的工具。
+在远程 GNOME 桌面右上角打开输入源菜单，选 **英语（美国）**。点回空白文本框，输入
+`abc`，再按回车。需要中文时，可以在同一菜单切回中文拼音。
 
-### 诊断（30 秒）
+### 从 SSH 切换当前输入源
 
 ```bash
-# 1) 看当前 IBus 引擎——如果是 libpinyin/其他中文引擎，基本就中招了
-DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority ibus engine
-
-# 2) 看默认输入源顺序（第一项就是默认）
-gsettings get org.gnome.desktop.input-sources sources
+# 以 yanfa2 桌面用户执行，连接它的 X11 和 IBus 会话
+export DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority
+export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
+ibus engine
+ibus engine xkb:us::eng && ibus engine
 ```
 
-典型「有问题」的配置：`[('xkb', 'cn'), ('ibus', 'libpinyin')]` —— 默认是 cn 布局 + 拼音引擎。
+最后一行应输出 `xkb:us::eng`。输入源列表里的顺序和当前选中的输入源可以不同。
+此次检查时，列表中英语已经排第一，但实际引擎仍是中文拼音。
 
-### 修复
-
-```bash
-# 把英文设为第一输入源（默认），中文拼音保留为第二项，用户仍可用 Super+Space 切换
-gsettings set org.gnome.desktop.input-sources sources "[('xkb', 'us'), ('ibus', 'libpinyin')]"
-gsettings set org.gnome.desktop.input-sources current 0
-
-# 重启 ibus 让引擎与 gsettings 重新同步
-systemctl --user restart org.freedesktop.IBus.session.GNOME.service
-```
-
-验证：`ibus engine` 应输出 `xkb:us::eng`。
-
-### 验证方法（不依赖 lrc，排除法）
+### 在独立 X11 显示器验证按键注入
 
 ```bash
-# 开个终端，用 XTEST 注入文字，看能否收到
-DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus \
-  gnome-terminal --title=VERIFY -- bash -c 'read -r l; echo "GOT:$l" > /tmp/verify.txt; sleep 30' &
-sleep 5
-W=$(DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority xdotool search --name VERIFY | tail -1)
-DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority xdotool windowactivate --sync $W
-DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority xdotool type --clearmodifiers 'hello123'
-DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority xdotool key --clearmodifiers Return
-sleep 2; cat /tmp/verify.txt   # 期望：GOT:hello123
+xvfb-run -a sh -c 'LRC_TEST_X11_DISPLAY="$DISPLAY" cargo test -p lrc-linux --test keyboard_x11 -- --ignored'
 ```
 
 ### 已排除的原因（本次排查记录）

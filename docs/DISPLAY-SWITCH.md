@@ -158,13 +158,13 @@ Client                     Host
 | 请求不存在的 index | host 日志忽略 | 回 `ActiveDisplay(result=1)`，客户端提示 |
 | `open_capturer` 失败 | 日志忽略，保持旧屏 | 同左 + `result=2`，已有重试预算不重置 |
 | 快速连按 | `AtomicI32` 自然覆盖，只处理最后一个 | 加 generation 号，避免旧的 `ActiveDisplay` 覆盖新状态 |
-| 新屏宽高比不同 | 客户端 `aspect_fixed` 只调一次 → 拉伸失真 | 每次成功切换重新按远端比例调整（用户手动拉伸后本次会话不再自动调） |
+| 新屏宽高比不同 | ✅ 客户端按（被控端尺寸）记住了对齐结果，尺寸一变就重新调客户区 | 保持 |
 | 新屏尺寸不同 | 视频通道本会话永久禁用 | 重建编码器；失败才禁用 |
 | 不同 DPI | 两端 `PER_MONITOR_AWARE_V2`，全物理像素 | 保持；`origin` 必须按物理像素 |
 | 新屏是 HDR/10bit | 采集报 `Unsupported` | 回 `result=3`，保持旧屏 |
 | TCP / UDP 路径 | 切换与路径无关 | 保持 |
-| Linux host/client | 明确忽略 `SelectDisplay` | 保持非目标；文档标注 |
-| 面板 `lrc-panel` | 完全没有切屏入口；只有配置 `display=0` 且需重启生效 | 见 §10：面板加选屏下拉 + 状态显示 + 下发 `select-display` |
+| Linux host | ✅ 支持：`DisplayList` = 0 整屏 + 1.. RandR 显示器，`SelectDisplay` 重建采集区域；客户端（Linux 版）仍忽略 | 客户端侧保持非目标 |
+| 面板 `lrc-panel` | ✅ 连上后出现「显示器」下拉框（经视口 stdin 下发 `display N`）；本机被控的 `display=` 配置仍需重启 | 见 §10：监督器 IPC 路由留给本机被控场景 |
 
 ## 8. 验收标准
 
@@ -196,12 +196,13 @@ Client                     Host
 - [x] 客户端 `Ctrl+Alt+1..9` 拦截与 `displays=` 统计
 - [ ] `ActiveDisplay`(0x33) 消息 + 双向处理 + 失败提示
 - [ ] 热插拔时 `DisplayList` 刷新 + 当前屏消失自动回主屏
-- [ ] 客户端每次成功切换重置宽高比 / 光标缓存 / 输入映射
+- [x] 客户端每次成功切换重置宽高比（按被控端尺寸记，尺寸变了就重新对齐）/ 光标缓存 / 输入映射
 - [ ] 视频编码器按新尺寸重建（失败降级）
 - [ ] `Ctrl+Alt+0` 回主屏 + 9..15 菜单 + `active=` 统计
 - [ ] `acceptance.ps1` 增加切屏正负例；Linux 文档标注不支持
 - [ ] **面板集成（§10）**：监督器 IPC `select-display N` + `status` 暴露 `display/active/display_list`
-- [ ] **面板集成（§10）**：`lrc-panel` 加选屏下拉/按钮与当前屏状态显示
+- [x] **面板集成（§10 的简化版）**：`lrc-panel` 加「显示器」下拉框；命令走视口 stdin（`display N`），显示列表走 stdout（`displays ...`），不占新连接
+- [ ] **面板集成（§10 完整版）**：本机被控时经监督器 IPC 下发 `select-display N`（不依赖视口已打开）
 - [ ] **面板集成（§10）**：`lrc-ctl display <N>` 命令行入口 + `lrc-ctl status` 显示当前屏
 
 ## 10. 面板（lrc-panel）集成设计
@@ -218,9 +219,12 @@ Client                     Host
   有 `display=0`，但模板注释明确「改完请关掉程序再重新打开，设置才会生效」——面板启动时
   监督器用 `--display <N>` 起 host（[crates/lrc-supervisor/src/daemon.rs:205](crates/lrc-supervisor/src/daemon.rs#L205)），
   这是**启动参数**，不是运行时切换。
-- 切屏功能目前只在独立的 `lrc-client.exe` 远程画面窗口里（`Ctrl+Alt+1..9`）。面板的
-  「打开远程画面」只是拉起该 exe（[ui.rs:395-440](crates/lrc-panel/src/ui.rs#L395-L440)），
-  面板既不显示当前第几屏，也不提供菜单入口。
+- 切屏功能在独立的 `lrc-client.exe` 远程画面窗口里（`Ctrl+Alt+1..9`）。面板的
+  「打开远程画面」只是拉起该 exe（[ui.rs:395-440](crates/lrc-panel/src/ui.rs#L395-L440)）。
+- **已实现的简化版（2026-12）**：面板加了「显示器」下拉框。列表由受管的 `lrc-client.exe`
+  经 stdout 上报（`displays <index>:<w>x<h>:<x>:<y>:<primary> ...`），用户选择后面板往
+  视口 stdin 写 `display <N>`，由视口在**已有会话**里发 `SelectDisplay`。
+  不占第二条连接、不依赖监督器 IPC；监督器 IPC 路线仍适用于「本机被控 + 面板不打开视口」。
 
 ### 10.2 目标
 

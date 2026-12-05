@@ -7,12 +7,13 @@
 //! 只推一台显示器时，客户端送来的是"采集区域内的相对坐标"，这里加上区域原点
 //! 换算成 root 坐标（见 set_pointer_origin）。整屏采集时原点就是 (0, 0)。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+use crate::physical_keys::{load_physical_keys, PhysicalKeys};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ConnectionExt as _, Keysym};
+use x11rb::protocol::xproto::{ConnectionExt as _, KeyButMask, Keysym};
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
@@ -39,7 +40,11 @@ struct Input {
     /// 每个 keycode 的 keysyms 数量（改映射时要保持一致）
     keysyms_per_keycode: u8,
     map: HashMap<Keysym, KeyBind>,
+    physical_keys: PhysicalKeys,
     shift_kc: Option<u8>,
+    held: Vec<u8>,
+    shifted: HashSet<Keysym>,
+    synthetic_shift: bool,
     /// 整行都是 NoSymbol 的 keycode，可临时借用
     spare: Vec<u8>,
     /// 已经临时映射过的 keysym → keycode（松开时恢复）
@@ -99,6 +104,10 @@ impl Input {
             }
         }
         let shift_kc = map.get(&XK_SHIFT_L).map(|b| b.keycode);
+        let physical_keys = load_physical_keys(&conn).unwrap_or_else(|err| {
+            log::warn!("XKB 物理键位不可用，回退到 keysym 映射: {err}");
+            PhysicalKeys::default()
+        });
         log::debug!(
             "X11 输入就绪：root={root} keycodes={min_kc}..={max_kc} per={per} 已映射={} 空闲={}",
             map.len(),
@@ -109,7 +118,11 @@ impl Input {
             root,
             keysyms_per_keycode: per,
             map,
+            physical_keys,
             shift_kc,
+            held: Vec::new(),
+            shifted: HashSet::new(),
+            synthetic_shift: false,
             spare,
             temp: HashMap::new(),
         })
@@ -117,6 +130,55 @@ impl Input {
 
     fn flush(&self) {
         let _ = self.conn.flush();
+    }
+
+    fn key(&mut self, kc: u8, down: bool) -> Result<(), String> {
+        if Some(kc) == self.shift_kc && down && self.synthetic_shift {
+            // 左 Shift 已经按下，接下来由显式 Shift 键负责释放。
+            self.synthetic_shift = false;
+        } else if Some(kc) == self.shift_kc && !down && !self.shifted.is_empty() {
+            self.synthetic_shift = true;
+        } else {
+            self.fake(if down { EV_KEY_PRESS } else { EV_KEY_RELEASE }, kc, 0, 0)?;
+        }
+        if down {
+            if !self.held.contains(&kc) {
+                self.held.push(kc);
+            }
+        } else {
+            self.held.retain(|key| *key != kc);
+        }
+        Ok(())
+    }
+
+    fn press_for_symbol(&mut self, sym: Keysym) -> Result<(), String> {
+        if self.shifted.is_empty() {
+            if let Some(kc) = self.shift_kc {
+                let state = self
+                    .conn
+                    .query_pointer(self.root)
+                    .map_err(|e| e.to_string())?
+                    .reply()
+                    .map_err(|e| e.to_string())?;
+                if !state.mask.contains(KeyButMask::SHIFT) {
+                    self.fake(EV_KEY_PRESS, kc, 0, 0)?;
+                    self.synthetic_shift = true;
+                }
+            }
+        }
+        self.shifted.insert(sym);
+        Ok(())
+    }
+
+    fn release_for_symbol(&mut self, sym: Keysym) -> Result<(), String> {
+        self.shifted.remove(&sym);
+        if self.synthetic_shift && self.shifted.is_empty() {
+            if let Some(kc) = self.shift_kc {
+                self.fake(EV_KEY_RELEASE, kc, 0, 0)?;
+            }
+            self.synthetic_shift = false;
+        }
+        Ok(())
     }
 
     /// 读当前指针位置（不带锁，供已持有锁的调用方使用）。
@@ -280,7 +342,21 @@ pub fn send_wheel(notches: i32) {
     inp.flush();
 }
 
-/// 键盘。`keysym` 是 X11 keysym（不是 scancode）；上层会被控端把 scancode 转 keysym。
+/// 通过键位名称注入物理键，按下和松开使用同一 X11 键位，由当前布局解释。
+pub fn send_scancode(scancode: u16, extended: bool, down: bool) -> bool {
+    let mut g = global();
+    let Some(inp) = g.as_mut() else { return false };
+    let Some(kc) = inp.physical_keys.keycode(scancode, extended) else {
+        return false;
+    };
+    if let Err(e) = inp.key(kc, down) {
+        log::warn!("{e}");
+    }
+    inp.flush();
+    true
+}
+
+/// 注入显式字符，或在 XKB 物理键位不可用时按 keysym 回退。
 pub fn send_key(keysym: u32, down: bool) {
     let mut g = global();
     let Some(inp) = g.as_mut() else { return };
@@ -292,25 +368,20 @@ pub fn send_key(keysym: u32, down: bool) {
         }
     };
 
-    // 需要 Shift 的组合：按下时先按 Shift，松开时最后放 Shift
-    if need_shift {
-        if let Some(sk) = inp.shift_kc {
-            let shift_type = if down { EV_KEY_PRESS } else { EV_KEY_RELEASE };
-            if let Err(e) = inp.fake(shift_type, sk, 0, 0) {
-                log::warn!("{e}");
-            }
+    if need_shift && down {
+        if let Err(e) = inp.press_for_symbol(keysym) {
+            log::warn!("{e}");
+            return;
         }
     }
-    let type_ = if down { EV_KEY_PRESS } else { EV_KEY_RELEASE };
-    if let Err(e) = inp.fake(type_, kc, 0, 0) {
+    let key_result = inp.key(kc, down);
+    if need_shift && (!down || key_result.is_err()) {
+        if let Err(e) = inp.release_for_symbol(keysym) {
+            log::warn!("{e}");
+        }
+    }
+    if let Err(e) = key_result {
         log::warn!("{e}");
-    }
-    if need_shift {
-        if let Some(sk) = inp.shift_kc {
-            // Shift 的松开要在主键之后（顺序与按下相反）
-            let shift_type = if down { EV_KEY_RELEASE } else { EV_KEY_PRESS };
-            let _ = inp.fake(shift_type, sk, 0, 0);
-        }
     }
     inp.flush();
 
@@ -319,6 +390,28 @@ pub fn send_key(keysym: u32, down: bool) {
         inp.release_temp(keysym);
         inp.flush();
     }
+}
+
+/// 本服务一次只接待一个查看端。断开时释放它按住的键并归还临时键位。
+pub fn release_session_keys() {
+    let mut g = global();
+    let Some(inp) = g.as_mut() else { return };
+    for kc in std::mem::take(&mut inp.held).into_iter().rev() {
+        if let Err(e) = inp.fake(EV_KEY_RELEASE, kc, 0, 0) {
+            log::warn!("{e}");
+        }
+    }
+    inp.shifted.clear();
+    if inp.synthetic_shift {
+        if let Some(kc) = inp.shift_kc {
+            let _ = inp.fake(EV_KEY_RELEASE, kc, 0, 0);
+        }
+        inp.synthetic_shift = false;
+    }
+    for sym in inp.temp.keys().copied().collect::<Vec<_>>() {
+        inp.release_temp(sym);
+    }
+    inp.flush();
 }
 
 #[cfg(test)]

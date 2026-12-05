@@ -7,7 +7,7 @@
 //!
 //! 与 Windows 版 crates/lrc-host 的差别（平台相关部分）：
 //! - 采集：lrc_linux::X11Capturer 每次抓整屏，没有脏区通知，靠块哈希自己算增量
-//! - 输入：lrc_linux::input 的 XTEST 封装，键位需要把 Windows scancode 翻成 X11 keysym
+//! - 输入：通过 XKB 物理键名将 Windows 扫描码对应到 XTEST keycode，字符输入按 keysym 回放
 //! - 多显示器：Windows 版按 DXGI 输出逐屏推；Linux 版是**单个 X root**，
 //!   双屏会被合成一张（例如 3840x1080）。只想推一台屏时用 --monitor / --region
 //!   裁出那块矩形，ServerHello 报的是这块的尺寸，输入坐标也按这块换算。
@@ -15,14 +15,14 @@
 
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, Mac};
 use lrc_proto::{
-    auth_reason, frame_flags, AuthResult, BlockEntry, ClientHello, Grid, InputEvent,
-    Message, Pong, Rect, ServerHello, VideoFrame, PROTO_VERSION,
+    auth_reason, frame_flags, AuthResult, BlockEntry, ClientHello, DisplayInfo as ProtoDisplay, Grid,
+    InputEvent, Message, Pong, Rect, ServerHello, VideoFrame, PROTO_VERSION,
 };
 use lrc_transport::link::{self, LinkReader, LinkWriter};
 use lrc_video::{FfmpegEncoder, VideoEncoder};
@@ -80,6 +80,15 @@ impl P2pMode {
     }
 }
 
+/// 输入法守卫（docs/LINUX.md 已知问题：IBus 拼音引擎吃掉注入按键）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImeGuardMode {
+    /// 会话期间切到 ASCII 引擎，断开时还原
+    Auto,
+    /// 完全不碰输入法
+    Off,
+}
+
 #[derive(Debug, Clone)]
 struct Args {
     password: String,
@@ -102,6 +111,8 @@ struct Args {
     signal: Option<SocketAddr>,
     room: u32,
     p2p: P2pMode,
+    /// 输入法守卫：auto = 会话期间把 IBus 中文引擎切成 ASCII（断开还原）；off = 不碰
+    ime_guard: ImeGuardMode,
     /// P2P 模式下等客户端来登记的秒数。
     ///
     /// host 是串行的（一次只服务一条链路）：等 peer 期间 TCP 监听**不 accept**，
@@ -110,7 +121,7 @@ struct Args {
 }
 
 fn usage() -> &'static str {
-    "用法: lrc-host-linux --password <PWD> [--listen IP:PORT] [--display :1] [--fps N] [--quality N]\n                         [--stats] [--signal IP:PORT] [--room N] [--p2p auto|off|direct|relay]\n                         [--peer-wait SECS]\n                         [--monitor <输出名> | --region WxH+X+Y]\n                         [--video off|auto|h264] [--video-bitrate N] [--video-max-fps N]"
+    "用法: lrc-host-linux --password <PWD> [--listen IP:PORT] [--display :1] [--fps N] [--quality N]\n                         [--stats] [--signal IP:PORT] [--room N] [--p2p auto|off|direct|relay]\n                         [--peer-wait SECS]\n                         [--monitor <输出名> | --region WxH+X+Y] [--ime-guard auto|off]\n                         [--video off|auto|h264] [--video-bitrate N] [--video-max-fps N]"
 }
 
 /// 取一个参数值：支持 --flag value 与 --flag=value 两种写法。
@@ -141,6 +152,7 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
     let mut room: u32 = 1;
     let mut p2p = P2pMode::Auto;
     let mut peer_wait: u32 = PEER_WAIT.as_secs() as u32;
+    let mut ime_guard = ImeGuardMode::Auto;
 
     let mut it = argv.into_iter();
     while let Some(arg) = it.next() {
@@ -228,6 +240,14 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
                 }
                 peer_wait = n;
             }
+            "--ime-guard" => {
+                let v = take_value(&mut it, inline_val.clone(), &name)?;
+                ime_guard = match v.as_str() {
+                    "auto" | "on" => ImeGuardMode::Auto,
+                    "off" | "none" | "0" => ImeGuardMode::Off,
+                    other => return Err(format!("--ime-guard 只支持 auto|off，收到 {other}")),
+                };
+            }
             "--p2p" => {
                 let v = take_value(&mut it, inline_val.clone(), &name)?;
                 p2p = match v.as_str() {
@@ -264,6 +284,7 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
         room,
         p2p,
         peer_wait,
+        ime_guard,
     })
 }
 
@@ -607,6 +628,8 @@ struct Shared {
     sent_bytes: AtomicU64,
     /// 客户端请求整帧
     request_full: AtomicBool,
+    /// 客户端请求切换显示输出（-1 = 无请求）；采集线程取走后清回 -1
+    select_display: AtomicI32,
     /// UDP 链路的 RTT（毫秒 ×10）与丢包（千分比），由读线程发布
     udp_rtt_x10: AtomicU32,
     udp_loss_permille: AtomicU32,
@@ -623,6 +646,7 @@ impl Shared {
             ack_seen: AtomicBool::new(false),
             sent_bytes: AtomicU64::new(0),
             request_full: AtomicBool::new(false),
+            select_display: AtomicI32::new(-1),
             udp_rtt_x10: AtomicU32::new(0),
             udp_loss_permille: AtomicU32::new(0),
         }
@@ -681,6 +705,21 @@ impl Shared {
         self.sent_bytes
             .load(Ordering::Relaxed)
             .saturating_sub(self.ack_bytes.load(Ordering::Relaxed))
+    }
+
+    /// 接收线程登记"客户端要切显示输出"。
+    fn request_display(&self, index: u8) {
+        self.select_display.store(i32::from(index), Ordering::Relaxed);
+    }
+
+    /// 采集线程取走切换请求（-1 = 无）。
+    fn take_display_request(&self) -> Option<u8> {
+        let v = self.select_display.swap(-1, Ordering::Relaxed);
+        if v < 0 {
+            None
+        } else {
+            u8::try_from(v).ok()
+        }
     }
 
     fn note_ack(&self, seq: u32, recv_bytes: u64) {
@@ -808,6 +847,35 @@ fn run(link: AcquiredLink, args: &Args) -> Result<(), String> {
         log::warn!("设置写超时失败：{e}");
     }
 
+    // 3.1) 显示输出列表：客户端据此出"切屏"菜单（之后回 SelectDisplay）
+    let displays = display_list(&info);
+    let summary = displays
+        .iter()
+        .map(|d| {
+            format!(
+                "#{} {}x{}+{}+{}{}",
+                d.index,
+                d.width,
+                d.height,
+                d.origin_x,
+                d.origin_y,
+                if d.primary { "(primary)" } else { "" }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("，");
+    log::info!("显示输出 {} 路：{summary}", displays.len());
+    if let Err(e) = writer.send(&Message::DisplayList(displays).encode()) {
+        log::warn!("发送显示输出列表失败：{e}");
+    }
+
+    // 输入法守卫：IBus 中文引擎会把注入的按键当成拼音组合吃掉（docs/LINUX.md 已验证）。
+    // 会话期间切到 ASCII 引擎，run() 退出时 Drop 还原。
+    let _ime_guard = match args.ime_guard {
+        ImeGuardMode::Auto => lrc_linux::ime::engage(),
+        ImeGuardMode::Off => None,
+    };
+
     let shared = Arc::new(Shared::new(writer));
     let reader_shared = Arc::clone(&shared);
     let reader_handle = match std::thread::Builder::new()
@@ -925,6 +993,7 @@ fn reader_loop(mut reader: LinkReader, shared: Arc<Shared>) {
             }
         }
     }
+    lrc_linux::input::release_session_keys();
     shared.peer_gone.store(true, Ordering::Relaxed);
     shared.stop_now();
     shared.shutdown();
@@ -955,10 +1024,8 @@ fn handle_incoming(payload: &[u8], shared: &Shared) {
             }
         }
         Message::SelectDisplay(sel) => {
-            log::info!(
-                "忽略 SelectDisplay({})（Linux 版不做显示器切换）",
-                sel.index
-            );
+            log::info!("客户端请求切换显示输出 → #{}", sel.index);
+            shared.request_display(sel.index);
         }
         other => log::debug!("忽略消息 {other:?}"),
     }
@@ -1005,10 +1072,14 @@ fn apply_input(ev: InputEvent) {
             scancode,
             down,
             extended,
-        } => match scancode_to_keysym(scancode, extended) {
-            Some(keysym) => lrc_linux::send_key(keysym, down),
-            None => log::debug!("未映射的 scancode=0x{scancode:02x} extended={extended}"),
-        },
+        } => {
+            if !lrc_linux::send_scancode(scancode, extended, down) {
+                match scancode_to_keysym(scancode, extended) {
+                    Some(keysym) => lrc_linux::send_key(keysym, down),
+                    None => log::debug!("未映射的 scancode=0x{scancode:02x} extended={extended}"),
+                }
+            }
+        }
         InputEvent::KeyUnicode { codepoint, down } => {
             lrc_linux::send_key(unicode_keysym(codepoint), down)
         }
@@ -1030,7 +1101,7 @@ fn unicode_keysym(codepoint: u32) -> u32 {
     }
 }
 
-/// Windows scancode（set 1）→ X11 keysym。扩展键用 extended 区分。
+/// XKB 未提供对应的物理键名时，沿用 keysym 映射。
 fn scancode_to_keysym(scancode: u16, extended: bool) -> Option<u32> {
     const XK_BACKSPACE: u32 = 0xff08;
     const XK_TAB: u32 = 0xff09;
@@ -1061,6 +1132,7 @@ fn scancode_to_keysym(scancode: u16, extended: bool) -> Option<u32> {
     const XK_NUM_LOCK: u32 = 0xff7f;
     const XK_SCROLL_LOCK: u32 = 0xff14;
     const XK_KP_ENTER: u32 = 0xff8d;
+    const XK_KP_MULTIPLY: u32 = 0xffaa;
     const XK_KP_ADD: u32 = 0xffab;
     const XK_KP_SUBTRACT: u32 = 0xffad;
     const XK_KP_DIVIDE: u32 = 0xffaf;
@@ -1076,6 +1148,7 @@ fn scancode_to_keysym(scancode: u16, extended: bool) -> Option<u32> {
             0x35 => XK_KP_DIVIDE,
             0x37 => XK_PRINT,
             0x38 => XK_ALT_R,
+            0x45 => XK_NUM_LOCK,
             0x47 => XK_HOME,
             0x48 => XK_UP,
             0x49 => XK_PAGE_UP,
@@ -1101,7 +1174,7 @@ fn scancode_to_keysym(scancode: u16, extended: bool) -> Option<u32> {
         0x1d => XK_CONTROL_L,
         0x2a => XK_SHIFT_L,
         0x36 => XK_SHIFT_R,
-        0x37 => XK_PRINT,
+        0x37 => XK_KP_MULTIPLY,
         0x38 => XK_ALT_L,
         0x39 => 0x20,
         0x3a => XK_CAPS_LOCK,
@@ -1336,6 +1409,80 @@ fn resolve_region(args: &Args) -> Result<Option<lrc_linux::Region>, String> {
         }
         None => Err(format!("--monitor {want} 没找到；已连接：{listed}")),
     }
+}
+
+/// RandR 显示器按"左上角 → 名字"排序：会话内序号必须稳定，客户端菜单才不会跳。
+fn sorted_monitors() -> Result<Vec<lrc_linux::MonitorInfo>, String> {
+    let mut monitors = lrc_linux::monitors().map_err(|e| format!("枚举显示器失败：{e}"))?;
+    monitors.sort_by(|a, b| (a.x, a.y, &a.name).cmp(&(b.x, b.y, &b.name)));
+    Ok(monitors)
+}
+
+/// 会话里可切换的显示输出：0 = 整屏（X root），1.. = 每台 RandR 显示器。
+///
+/// X11 双屏被合成一张 root 时"整屏"本身也是一路有意义的输出（默认就是它），
+/// 所以固定排 0；单台显示器序号从 1 开始，随时可以切回整屏。
+fn display_list(info: &lrc_linux::DisplayInfo) -> Vec<ProtoDisplay> {
+    match sorted_monitors() {
+        Ok(monitors) => display_list_from(info, &monitors),
+        Err(e) => {
+            log::warn!("{e}（只提供整屏）");
+            display_list_from(info, &[])
+        }
+    }
+}
+
+/// 纯函数版本：给定已经排好序的显示器列表，拼出下发列表（便于单测）。
+fn display_list_from(
+    info: &lrc_linux::DisplayInfo,
+    monitors: &[lrc_linux::MonitorInfo],
+) -> Vec<ProtoDisplay> {
+    let mut list = vec![ProtoDisplay {
+        index: 0,
+        width: info.width,
+        height: info.height,
+        origin_x: 0,
+        origin_y: 0,
+        primary: true,
+    }];
+    for (slot, m) in monitors.iter().enumerate() {
+        let Some(index) = u8::try_from(slot + 1).ok().filter(|i| *i < 16) else {
+            log::warn!("显示器超过 15 台，多余的不下发");
+            break;
+        };
+        list.push(ProtoDisplay {
+            index,
+            width: m.width,
+            height: m.height,
+            origin_x: m.x,
+            origin_y: m.y,
+            primary: m.primary,
+        });
+    }
+    list
+}
+
+/// 显示输出序号 → 采集区域（0 = 整屏 → None）。
+fn display_region(index: u8) -> Result<Option<lrc_linux::Region>, String> {
+    if index == 0 {
+        return Ok(None);
+    }
+    let monitors = sorted_monitors()?;
+    region_of(&monitors, index).map(Some)
+}
+
+/// 纯函数版本：序号 → 显示器区域。
+fn region_of(
+    monitors: &[lrc_linux::MonitorInfo],
+    index: u8,
+) -> Result<lrc_linux::Region, String> {
+    let slot = usize::from(index)
+        .checked_sub(1)
+        .ok_or_else(|| "0 是整屏，不是显示器".to_string())?;
+    monitors
+        .get(slot)
+        .map(|m| m.region())
+        .ok_or_else(|| format!("显示器 #{index} 不存在（当前 {} 台）", monitors.len()))
 }
 
 // ─────────────────────────── 视频通道（NVENC） ───────────────────────────
@@ -1918,11 +2065,12 @@ fn capture_loop(
     let mut capturer = lrc_linux::X11Capturer::new_with_region(info, region)
         .map_err(|e| format!("创建 X11 采集器失败：{e}"))?;
     // 鼠标注入要加采集区域原点，否则单屏模式下点击整体偏移
-    let (origin_x, origin_y) = capturer.origin();
+    let (mut origin_x, mut origin_y) = capturer.origin();
     lrc_linux::set_pointer_origin(origin_x, origin_y);
     let mut grid = Grid::new(BLOCK_SIZE, capturer.size().0, capturer.size().1)
         .ok_or_else(|| format!("网格非法 {}x{}", capturer.size().0, capturer.size().1))?;
-    let (out_w, out_h) = capturer.size();
+    // 当前推流尺寸：运行中切屏后由新采集器覆盖，光标换算也用它
+    let (mut out_w, mut out_h) = capturer.size();
     log::info!("采集路径：{}", capturer.path_name());
     let mut hashes: Vec<u64> = vec![0; grid.count() as usize];
     let mut have_prev = false;
@@ -1996,7 +2144,44 @@ fn capture_loop(
             break;
         }
 
-        // 统计行（每秒一行）。注意：判定/统计都必须每秒跑，--stats 只控制打印，
+        // 客户端请求切换显示输出：重建采集器 → 更新区域原点 → 下一帧整帧重同步。
+        // 状态更新顺序与 Windows 版一致：采集器、原点、尺寸、整帧标志，最后立刻取帧。
+        if let Some(index) = shared.take_display_request() {
+            match display_region(index) {
+                Ok(region) => match lrc_linux::X11Capturer::new_with_region(info, region) {
+                    Ok(fresh) => {
+                        capturer = fresh;
+                        let (ox, oy) = capturer.origin();
+                        origin_x = ox;
+                        origin_y = oy;
+                        lrc_linux::set_pointer_origin(ox, oy);
+                        let (w, h) = capturer.size();
+                        log::info!("已切换到显示输出 #{index}：{w}x{h}+{ox}+{oy}，下一帧整帧重同步");
+                        // 视频编码器按旧尺寸建的：尺寸不一致就本会话禁用（与 Windows 版一致）
+                        if let Some(v) = video.as_ref() {
+                            let (vw, vh) = v.frame_size();
+                            if (vw, vh) != (w, h) {
+                                log::warn!(
+                                    "新显示 {w}x{h} 与视频编码器 {vw}x{vh} 尺寸不一致 → 本会话禁用视频通道"
+                                );
+                                mode_switch.disable();
+                                video = None;
+                            }
+                        }
+                        out_w = w;
+                        out_h = h;
+                        force_full = true;
+                        have_prev = false;
+                        mode_switch.reset_streaks();
+                        next_grab_at = Instant::now();
+                    }
+                    Err(e) => log::warn!("切换显示输出 #{index} 失败，保持当前画面：{e}"),
+                },
+                Err(e) => log::warn!("忽略显示输出切换请求 #{index}：{e}"),
+            }
+        }
+
+        // 统计行（每秒一行）。注意：判定/统计都必须跑，--stats 只控制打印，
         // 否则不开 --stats 时判据②永远不生效。
         {
             let elapsed = last_report.elapsed();
@@ -2566,6 +2751,74 @@ mod tests {
         assert_eq!(sw.observe(400, 510), None);
     }
 
+    fn monitor(name: &str, x: i32, w: u32, primary: bool) -> lrc_linux::MonitorInfo {
+        lrc_linux::MonitorInfo {
+            name: name.to_string(),
+            x,
+            y: 0,
+            width: w,
+            height: 1080,
+            primary,
+        }
+    }
+
+    #[test]
+    fn display_list_starts_with_whole_desktop() {
+        let info = lrc_linux::DisplayInfo {
+            width: 3840,
+            height: 1080,
+            screen: 0,
+        };
+        let monitors = [
+            monitor("DP-1", 0, 1920, true),
+            monitor("HDMI-0", 1920, 1920, false),
+        ];
+        let list = display_list_from(&info, &monitors);
+        assert_eq!(list.len(), 3);
+        // 0 = 整屏，原点固定 0,0
+        assert_eq!(list[0].index, 0);
+        assert_eq!((list[0].width, list[0].height), (3840, 1080));
+        assert_eq!((list[0].origin_x, list[0].origin_y), (0, 0));
+        // 1..= 每台显示器，原点就是它的 root 坐标
+        assert_eq!(list[1].index, 1);
+        assert_eq!((list[1].origin_x, list[1].height), (0, 1080));
+        assert!(list[1].primary);
+        assert_eq!(list[2].index, 2);
+        assert_eq!(list[2].origin_x, 1920);
+        assert!(!list[2].primary);
+    }
+
+    #[test]
+    fn display_list_caps_at_proto_limit() {
+        let info = lrc_linux::DisplayInfo {
+            width: 1920,
+            height: 1080,
+            screen: 0,
+        };
+        let many: Vec<_> = (0..20)
+            .map(|i| monitor(&format!("M{i}"), i as i32 * 1920, 1920, i == 0))
+            .collect();
+        let list = display_list_from(&info, &many);
+        // 0 是整屏，加上最多 15 台显示器
+        assert_eq!(list.len(), 16);
+        assert!(list.iter().all(|d| d.index < 16));
+    }
+
+    #[test]
+    fn region_of_maps_one_based_index() {
+        let monitors = [
+            monitor("DP-1", 0, 1920, true),
+            monitor("HDMI-0", 1920, 1920, false),
+        ];
+        let r = region_of(&monitors, 1).expect("first monitor");
+        assert_eq!((r.x, r.width, r.height), (0, 1920, 1080));
+        let r = region_of(&monitors, 2).expect("second monitor");
+        assert_eq!((r.x, r.width), (1920, 1920));
+        // 越界/0 不是"显示器"，0 由 display_region 当作整屏（None）
+        assert!(region_of(&monitors, 0).is_err());
+        assert!(region_of(&monitors, 3).is_err());
+    }
+
     #[test]
     fn monitor_and_region_are_exclusive() {
         let a = parse_args(argv(&["--password", "1", "--monitor", "DP-1"])).expect("parse");
@@ -2670,6 +2923,9 @@ mod tests {
         assert_eq!(scancode_to_keysym(0x44, false), Some(0xffc7));
         assert_eq!(scancode_to_keysym(0x47, true), Some(0xff50));
         assert_eq!(scancode_to_keysym(0x48, false), Some(0xffb8));
+        assert_eq!(scancode_to_keysym(0x37, false), Some(0xffaa));
+        assert_eq!(scancode_to_keysym(0x37, true), Some(0xff61));
+        assert_eq!(scancode_to_keysym(0x45, true), Some(0xff7f));
         assert_eq!(scancode_to_keysym(0x29, false), Some(0x60));
         assert_eq!(scancode_to_keysym(0x0200, false), None);
         assert_eq!(x11_button(lrc_proto::input::mouse_button::LEFT), 1);

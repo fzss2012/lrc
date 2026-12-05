@@ -615,6 +615,7 @@ fn session_loop(
                     })
                     .collect();
                 log::info!("可用显示输出 {} 个：{}", displays.len(), summary.join("，"));
+                shared.report_displays(&displays);
                 shared.set_displays(displays);
             }
             Ok(Message::SelectDisplay(sel)) => {

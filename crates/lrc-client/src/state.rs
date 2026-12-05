@@ -3,12 +3,13 @@
 //! 窗口线程（主线程）是唯一碰 D3D/GDI 的地方；接收线程只解码并把"脏块"塞进队列，
 //! 由 8ms 定时器在主线程 drain。
 
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use lrc_proto::{DisplayInfo, Grid};
+use lrc_proto::{DisplayInfo, Grid, Message, SelectDisplay};
 use lrc_udp::UdpStats;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 
@@ -170,6 +171,8 @@ pub struct Shared {
     audio_rms_n: AtomicU64,
     /// host 上报的显示输出列表（DisplayList）
     displays: Mutex<Vec<DisplayInfo>>,
+    /// managed 模式（面板拉起）：显示列表/切屏结果按行写 stdout 给面板
+    managed: AtomicBool,
     /// 当前链路路径（tcp / direct_udp / relay_udp），--stats 的 path= 用
     link_path: Mutex<&'static str>,
     /// UDP 链路质量（TCP 路径为 None）
@@ -212,6 +215,7 @@ impl Shared {
             audio_rms_acc: AtomicU64::new(0),
             audio_rms_n: AtomicU64::new(0),
             displays: Mutex::new(Vec::new()),
+            managed: AtomicBool::new(false),
             link_path: Mutex::new("tcp"),
             udp: Mutex::new(None),
         }
@@ -532,6 +536,49 @@ impl Shared {
     }
 
     // ---- 显示输出列表 ----
+
+    /// 受管窗口（面板拉起）：显示列表与切屏结果要按行写 stdout 报给面板。
+    pub fn set_managed(&self, on: bool) {
+        self.managed.store(on, Ordering::Relaxed);
+    }
+
+    fn managed(&self) -> bool {
+        self.managed.load(Ordering::Relaxed)
+    }
+
+    /// 请求被控端切换显示输出；发出去后在受管模式下回报一行给面板。
+    pub fn select_display(&self, index: u8) {
+        let payload = Message::SelectDisplay(SelectDisplay { index }).encode();
+        if !self.send(payload) {
+            return;
+        }
+        if self.managed() {
+            println!("display {index}");
+            let _ = std::io::stdout().flush();
+        }
+    }
+
+    /// 受管模式下把被控端上报的显示列表转成一行给面板：
+    /// "displays <index>:<w>x<h>:<x>:<y>:<primary> ..."
+    pub fn report_displays(&self, list: &[DisplayInfo]) {
+        if !self.managed() {
+            return;
+        }
+        let mut line = String::from("displays");
+        for d in list {
+            line.push_str(&format!(
+                " {}:{}x{}:{}:{}:{}",
+                d.index,
+                d.width,
+                d.height,
+                d.origin_x,
+                d.origin_y,
+                u8::from(d.primary)
+            ));
+        }
+        println!("{line}");
+        let _ = std::io::stdout().flush();
+    }
 
     pub fn set_displays(&self, list: Vec<DisplayInfo>) {
         *lock_or_recover(&self.displays) = list;

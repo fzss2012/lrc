@@ -18,7 +18,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::devices::{display_name, local_time, path_name, row};
-use crate::viewer::{Phase, Viewer};
+use crate::viewer::{Display, Phase, Viewer};
 
 const REFRESH_MS: u32 = 300;
 const WM_TRAY: u32 = WM_USER + 1;
@@ -43,6 +43,8 @@ const DETAIL_BUTTON: usize = 120;
 const DETAIL_TEXT: usize = 121;
 const SSH: usize = 122;
 const CONNECTION: usize = 123;
+const DISPLAYS_LABEL: usize = 124;
+const DISPLAYS: usize = 125;
 const NOTICE: usize = 130;
 
 const ID_TRAY_SHOW: usize = 300;
@@ -59,6 +61,8 @@ struct App {
     details: Cell<bool>,
     rows: RefCell<Vec<(String, String)>>,
     last_name: RefCell<String>,
+    /// 下拉框里已经填过的显示列表（列表变了才重建）
+    displays_shown: RefCell<Vec<Display>>,
     pending: RefCell<Option<mpsc::Receiver<Result<(), String>>>>,
     notice: RefCell<String>,
     viewer: RefCell<Option<Viewer>>,
@@ -84,6 +88,7 @@ pub fn run(personal: PersonalHandle, config_path: PathBuf, tray: bool) -> Result
         pending: RefCell::new(None),
         notice: RefCell::new(String::new()),
         last_name: RefCell::new(String::new()),
+        displays_shown: RefCell::new(Vec::new()),
         viewer: std::cell::RefCell::new(None),
     });
     let app_ptr: *const App = app.as_ref();
@@ -123,7 +128,7 @@ pub fn run(personal: PersonalHandle, config_path: PathBuf, tray: bool) -> Result
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             640,
-            600,
+            660,
             None,
             None,
             Some(hinstance),
@@ -287,7 +292,12 @@ fn create_controls(hwnd: HWND) {
     create(hwnd, "BUTTON", "连接详情", 20, 376, 140, 31, DETAIL_BUTTON);
     create(hwnd, "STATIC", "", 20, 418, 580, 50, DETAIL_TEXT);
     create(hwnd, "CHECK", "启用 SSH 隧道", 20, 469, 200, 25, SSH);
-    create(hwnd, "STATIC", "", 20, 507, 580, 44, NOTICE);
+    // 切屏：只有连上视口、被控端报来多路显示输出时才显示（见 sync_displays）
+    create(hwnd, "STATIC", "显示器", 20, 505, 64, 24, DISPLAYS_LABEL);
+    create(hwnd, "COMBO", "", 90, 501, 330, 240, DISPLAYS);
+    create(hwnd, "STATIC", "", 20, 556, 580, 44, NOTICE);
+    show(hwnd, DISPLAYS_LABEL, false);
+    show(hwnd, DISPLAYS, false);
 }
 
 fn create(parent: HWND, kind: &str, title: &str, x: i32, y: i32, w: i32, h: i32, id: usize) {
@@ -307,6 +317,10 @@ fn create(parent: HWND, kind: &str, title: &str, x: i32, y: i32, w: i32, h: i32,
                 | WS_VSCROLL
                 | WS_TABSTOP
                 | WINDOW_STYLE((LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32),
+        ),
+        "COMBO" => (
+            kind,
+            WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
         ),
         "BUTTON" => (kind, WS_TABSTOP),
         _ => (kind, WINDOW_STYLE(SS_NOPREFIX_STYLE)),
@@ -406,6 +420,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 refresh(hwnd);
             } else if id == LIST && event == LBN_DBLCLK {
                 connect(hwnd, false);
+            } else if id == DISPLAYS && event == CBN_SELCHANGE {
+                switch_display(hwnd);
             } else if event == 0 {
                 action(hwnd, id);
             }
@@ -564,6 +580,63 @@ fn update_rows(hwnd: HWND, rows: &mut Vec<(String, String)>, snapshot: &Personal
     *rows = next;
 }
 
+/// 显示输出下拉框：连接中且被控端报来多路输出时才出现。
+///
+/// 只有一路（普通单屏）时不打扰用户；列表变化才重建条目，避免每 300ms 刷新闪一下。
+fn sync_displays(hwnd: HWND, app: &App, displays: &[Display], active: Option<u8>) {
+    let visible = displays.len() > 1;
+    show(hwnd, DISPLAYS_LABEL, visible);
+    show(hwnd, DISPLAYS, visible);
+    if !visible {
+        if !app.displays_shown.borrow().is_empty() {
+            message(hwnd, DISPLAYS, CB_RESETCONTENT, 0, 0);
+            app.displays_shown.borrow_mut().clear();
+        }
+        return;
+    }
+    if *app.displays_shown.borrow() != displays {
+        message(hwnd, DISPLAYS, CB_RESETCONTENT, 0, 0);
+        for d in displays {
+            let text = wide(&display_label(d));
+            message(hwnd, DISPLAYS, CB_ADDSTRING, 0, text.as_ptr() as isize);
+        }
+        *app.displays_shown.borrow_mut() = displays.to_vec();
+    }
+    let selected = active
+        .and_then(|a| displays.iter().position(|d| d.index == a))
+        .unwrap_or(0);
+    if message(hwnd, DISPLAYS, CB_GETCURSEL, 0, 0) != selected as isize {
+        message(hwnd, DISPLAYS, CB_SETCURSEL, selected, 0);
+    }
+}
+
+fn display_label(d: &Display) -> String {
+    format!(
+        "第 {} 屏 · {}×{}{}",
+        u32::from(d.index) + 1,
+        d.width,
+        d.height,
+        if d.primary { "（主）" } else { "" }
+    )
+}
+
+/// 用户在下拉框里选了另一路显示输出：通过视口转给被控端。
+fn switch_display(hwnd: HWND) {
+    let app = unsafe { app_of(hwnd) };
+    let Ok(pos) = usize::try_from(message(hwnd, DISPLAYS, CB_GETCURSEL, 0, 0)) else {
+        return;
+    };
+    let shown = app.displays_shown.borrow().clone();
+    let Some(display) = shown.get(pos) else {
+        return;
+    };
+    let mut slot = app.viewer.borrow_mut();
+    let Some(viewer) = slot.as_mut() else { return };
+    if !viewer.switch(display.index) {
+        *app.notice.borrow_mut() = "远程画面已断开，切屏请求没有发出去".into();
+    }
+}
+
 fn refresh(hwnd: HWND) {
     let app = unsafe { app_of(hwnd) };
     let response = app.pending.borrow().as_ref().map(|rx| rx.try_recv());
@@ -586,6 +659,9 @@ fn refresh(hwnd: HWND) {
             show(hwnd, id, !signed_in);
         }
         for id in LOCAL..=CONNECTION {
+            show(hwnd, id, signed_in);
+        }
+        for id in DISPLAYS_LABEL..=DISPLAYS {
             show(hwnd, id, signed_in);
         }
         show(hwnd, NOTICE, true);
@@ -686,6 +762,13 @@ fn refresh(hwnd: HWND) {
         label(hwnd, CONNECT, button);
         label(hwnd, CONNECTION, &message);
         enable(hwnd, CONNECT, enabled);
+        let displays = slot
+            .as_ref()
+            .filter(|v| matches!(v.phase, Phase::Connected(_)))
+            .map(|v| v.displays())
+            .unwrap_or_default();
+        let active = slot.as_ref().and_then(|v| v.active());
+        sync_displays(hwnd, app, &displays, active);
         let details = app.details.get();
         show(hwnd, DETAIL_TEXT, details);
         show(hwnd, SSH, details);
