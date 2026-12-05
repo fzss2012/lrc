@@ -44,7 +44,7 @@
 | --- | --- | --- |
 | <code>direct_udp</code> / <code>relay_udp</code> | lrc 自研协议，App 被控/主控 | 账号 + 授权 |
 | **HDC 远控（本文）** | 零售手机真远控 | 开发者模式 + hdc |
-| App 内 VIEW_ONLY | 投屏/协助 | Harmony App |
+| App 内 VIEW_ONLY | 投屏/协助（零售 HarmonyOS 不开放第三方无障碍注入，实测无法变为可控制） | Harmony App |
 
 控制端 MUST 在 UI 上明确标注“HDC 远控（需要开发者模式）”，不得与账号会话混淆。
 

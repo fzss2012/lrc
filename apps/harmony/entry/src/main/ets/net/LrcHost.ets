@@ -22,6 +22,8 @@ import { SessionAuth } from './SessionAuth';
 import { RawFrame, ScreenCapture } from './ScreenCapture';
 import { AvCapture } from './AvCapture';
 import { InputSink } from './InputInjector';
+import { AccessibilityBridge } from './AccessibilityBridge';
+import { mapInputToScreen } from './InputMapping';
 import { LrcLog } from './LrcLog';
 import { EncodedFrame, HostEncoder } from './HostEncoder';
 
@@ -151,6 +153,9 @@ export class LrcHost {
   /** 与 SERVER_HELLO 一致的实际帧空间（缩放后的采集尺寸），FRAME_RATE 变更时不能丢。 */
   private frameW: number = 0;
   private frameH: number = 0;
+  /** 物理屏幕尺寸（输入事件要映射回物理像素再注入）。 */
+  private screenW: number = 0;
+  private screenH: number = 0;
 
   constructor(config: HostConfig, listener: HostListener, sink: InputSink) {
     this.config = config;
@@ -347,6 +352,8 @@ export class LrcHost {
     // 帧空间必须与 SERVER_HELLO 的宽高一致，否则客户端会按 CAPTURE_RECT/视口把整帧丢掉。
     // 采集带缩放，所以这里先探一帧拿**实际输出尺寸**，拿不到再按显示尺寸换算。
     const display = this.displaySize();
+    this.screenW = display[0];
+    this.screenH = display[1];
     let screen = ScreenCapture.targetSize(display[0], display[1], this.config.maxLongSide);
     // 首选投屏通路 AVScreenCapture（连续 screenshot 会被系统加隐私白罩）。
     // 采集尺寸要求偶数（编码/图形约束），先对齐再启动。
@@ -495,7 +502,8 @@ export class LrcHost {
       if (type === MsgType.INPUT_EVENT) {
         const event = Proto.parseInput(payload);
         if (event !== null) {
-          this.sink.handle(event);
+          // 客户端用 SERVER_HELLO 帧空间坐标；注入需要物理屏幕坐标（maxLongSide 会缩放）。
+          this.sink.handle(mapInputToScreen(event, this.frameW, this.frameH, this.screenW, this.screenH));
           this.listener.onInputText(this.sink.lastText());
         }
       } else if (type === MsgType.PING) {
@@ -512,9 +520,12 @@ export class LrcHost {
           this.clientCaps = caps;
           this.capsSent = true;
           link.sendMessage(Proto.hostCaps(this.hostCaps()));
+          const inputReady = AccessibilityBridge.isReady();
           LrcLog.i('host: 收到 ClientCaps features=0x' + caps.features.toString(16) +
-            '，已回 HostCaps（VIEW_ONLY）');
-          this.listener.onStatus('主控端能力已协商（仅观看/协助）');
+            '，已回 HostCaps（' + (inputReady ? '可输入：无障碍注入已启用' : 'VIEW_ONLY：无障碍未启用') + '）');
+          this.listener.onStatus(inputReady
+            ? '主控端能力已协商（可点击/滑动本机；键盘文本不支持）'
+            : '主控端能力已协商（仅观看/协助）');
         }
       } else if (type === MsgType.FRAME_RATE) {
         const r = new ByteReader(payload);
@@ -535,14 +546,12 @@ export class LrcHost {
     }
   }
 
-  /** 被控端能力声明：只投屏/协助（VIEW_ONLY），块编码，无视频/音频。 */
+  /** 被控端能力声明：块编码，无视频/音频；无障碍注入就绪时不声明 VIEW_ONLY（允许对端输入）。 */
   private hostCaps(): Caps {
-    return new Caps(
-      FeatureBits.VIEW_ONLY,
+    return Caps.mobileHost(
+      AccessibilityBridge.isReady(),
       Math.max(1, Math.min(60, this.config.maxFps)),
       Math.max(1, this.config.maxLongSide),
-      CodecBits.BLOCKS,
-      0,
     );
   }
 

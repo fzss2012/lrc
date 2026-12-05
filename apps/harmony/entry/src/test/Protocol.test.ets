@@ -9,7 +9,8 @@
  */
 import { describe, it, expect } from '@ohos/hypium';
 import { ByteReader, ByteWriter, ProtocolException } from '../main/ets/net/Wire';
-import { Caps, CodecBits, FeatureBits, Proto } from '../main/ets/net/Proto';
+import { Caps, CodecBits, FeatureBits, InputEvent, Proto } from '../main/ets/net/Proto';
+import { mapInputToScreen } from '../main/ets/net/InputMapping';
 import { UdpConst, UdpWire } from '../main/ets/net/UdpWire';
 import { RelayEnvelope } from '../main/ets/net/RelayEnvelope';
 import { BlockDiff } from '../main/ets/net/BlockDiff';
@@ -254,6 +255,42 @@ export default function protocolTest() {
       expect(caps.viewOnly()).assertFalse();
       expect(caps.windowMode()).assertTrue();
       expect(caps.supports(FeatureBits.FRAME_RATE_HINT)).assertTrue();
+    });
+
+    it('mobile_host_with_input_has_no_view_only', 0, () => {
+      const caps = Caps.mobileHost(true, 30, 1280);
+      expect(caps.viewOnly()).assertFalse();
+      expect(caps.features).assertEqual(0);
+      expect(caps.codecMask).assertEqual(CodecBits.BLOCKS);
+      const viewOnly = Caps.mobileHost(false, 30, 1280);
+      expect(viewOnly.viewOnly()).assertTrue();
+      expect(viewOnly.features).assertEqual(FeatureBits.VIEW_ONLY);
+    });
+  });
+
+  describe('输入坐标映射（帧空间 → 物理屏幕）', () => {
+    it('mouse_button_scales_to_physical', 0, () => {
+      const event = mapInputToScreen(InputEvent.mouseButton(0, true, 500, 1000), 1000, 2000, 2000, 4000);
+      expect(event.kind).assertEqual(InputEvent.KIND_MOUSE_BUTTON);
+      expect(event.button).assertEqual(0);
+      expect(event.down).assertTrue();
+      expect(event.x).assertEqual(1000);
+      expect(event.y).assertEqual(2000);
+    });
+
+    it('clamps_out_of_screen_coordinates', 0, () => {
+      const event = mapInputToScreen(InputEvent.mouseMove(-10, 5000), 1000, 2000, 2000, 4000);
+      expect(event.x).assertEqual(0);
+      expect(event.y).assertEqual(3999);
+    });
+
+    it('wheel_keeps_delta_and_maps_point', 0, () => {
+      const event = mapInputToScreen(InputEvent.wheel(3, -4, 250, 500), 1000, 2000, 2000, 4000);
+      expect(event.kind).assertEqual(InputEvent.KIND_WHEEL);
+      expect(event.dx).assertEqual(3);
+      expect(event.dy).assertEqual(-4);
+      expect(event.x).assertEqual(500);
+      expect(event.y).assertEqual(1000);
     });
   });
 }

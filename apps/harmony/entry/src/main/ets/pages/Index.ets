@@ -637,7 +637,7 @@ struct Index {
    *
    * 已登录（账号模式）走目录驱动：心跳 allow=1 → 其它端在设备列表看到「可连接」→
    * 主控端 allocate 后本机在快照里看到 pending session → /v1/incoming 领 grant(secret)
-   * → 带 secret 启动 LrcHost（VIEW_ONLY 投屏）。未登录时回退到手动直连（调试）。
+   * → 带 secret 启动 LrcHost（块投屏；无障碍就绪时可控制）。未登录时回退到手动直连（调试）。
    */
   private async startHost(): Promise<void> {
     if (this.hostRunning) {
@@ -936,7 +936,8 @@ struct Index {
       this.hostPeerText = peer;
       this.hostSessionPath = path;
       this.hostGrantText = '主控端在线 · ' + path;
-      this.hostStatus = '主控端已连接（' + path + '，仅观看/协助）';
+      this.hostStatus = '主控端已连接（' + path + '，' +
+        (AccessibilityBridge.isReady() ? '可控制本机：点击/滑动' : '仅观看/协助') + '）';
       const sid = this.hostSessionId;
       if (sid.length > 0 && this.token.length > 0) {
         this.client.active(this.token, sid, path).catch((e: BusinessError) => {
@@ -979,7 +980,8 @@ struct Index {
     if (AccessibilityBridge.isReady()) {
       return '输入注入：已启用（无障碍服务）';
     }
-    return '输入注入：未启用（在 设置 → 无障碍 中开启「lrc 远控输入」后生效；当前只回显）';
+    return '输入注入：未启用（零售 HarmonyOS 不开放第三方无障碍扩展入口；' +
+      'OpenHarmony/开发版可在 设置 → 无障碍 开启「lrc 远控输入」；当前只回显）';
   }
 
   onHostError(text: string): void {
@@ -1342,7 +1344,9 @@ struct Index {
       if (this.token.length > 0) {
         Text('账号模式：开启后，同账号的 Windows/PICO 主控端可在设备列表里连接本机。')
           .fontSize(12).fontColor('#8B949E').width('100%')
-        Text('能力声明 VIEW_ONLY（投屏/协助）：对端只能看屏，键鼠入口不显示。')
+        Text(AccessibilityBridge.isReady()
+          ? '能力声明：可控制（无障碍输入已启用）——对端可点击/滑动本机；键盘文本/滚轮暂不支持。'
+          : '能力声明 VIEW_ONLY（投屏/协助）：零售 HarmonyOS 不开放第三方无障碍注入入口，对端只能看屏；真远控请走 HDC 通道。')
           .fontSize(12).fontColor('#8B949E').width('100%')
       } else {
         Text('未登录账号：当前只能用下方「直连（调试）」手动连接。')
@@ -1424,7 +1428,11 @@ struct Index {
             this.startHostDirect();
           })
       }
-      Text(this.token.length > 0 ? '仅观看：账号模式已声明 VIEW_ONLY，远端输入会被客户端丢弃。' : this.a11yHint())
+      Text(this.token.length > 0
+        ? (AccessibilityBridge.isReady()
+          ? '账号模式：无障碍输入已启用 → 主控端可点击/滑动本机。'
+          : '账号模式：仅观看（零售系统不开放第三方无障碍注入；真远控请用 HDC 通道）')
+        : this.a11yHint())
         .fontSize(11).fontColor('#484F58').width('100%')
       if (this.hostDebugOpen) {
         Text(this.a11yHint()).fontSize(11)

@@ -130,19 +130,21 @@ export class Caps {
    * 这就是"移动端不再需要给被控端加 --video off"的来源（CAPABILITIES.md §6）。
    */
   /**
-   * HarmonyOS 被控端能力（投屏/协助）：只声明 VIEW_ONLY + 块编码。
+   * HarmonyOS 被控端能力（投屏/协助）：块编码，不声明视频/音频。
    *
-   * 客户端收到后应隐藏/禁用键鼠入口；VIEW_ONLY 不参与 caps 交集裁剪（被控端声明即生效）。
-   * 不声明视频/音频：Harmony 被控只做 JPEG/zstd 块投屏。
+   * - allowInput=false：声明 VIEW_ONLY，客户端隐藏/禁用键鼠入口；
+   * - allowInput=true：不声明 VIEW_ONLY（客户端可发触摸/键鼠），实际注入依赖
+   *   用户开启无障碍服务（AccessibilityBridge.isReady()）。
+   * VIEW_ONLY 不参与 caps 交集裁剪（被控端声明即生效）。
    */
+  static mobileHost(allowInput: boolean, maxFps: number = 15, maxBlockSize: number = 1280): Caps {
+    const features = allowInput ? 0 : FeatureBits.VIEW_ONLY;
+    return new Caps(features, maxFps, maxBlockSize, CodecBits.BLOCKS, 0);
+  }
+
+  /** 只投屏/协助（VIEW_ONLY）的便捷入口，兼容旧调用。 */
   static mobileHostViewOnly(maxFps: number = 15, maxBlockSize: number = 1280): Caps {
-    return new Caps(
-      FeatureBits.VIEW_ONLY,
-      maxFps,
-      maxBlockSize,
-      CodecBits.BLOCKS,
-      0,
-    );
+    return Caps.mobileHost(false, maxFps, maxBlockSize);
   }
 
   static mobileController(maxFps: number = 60, maxBlockSize: number = 64): Caps {
