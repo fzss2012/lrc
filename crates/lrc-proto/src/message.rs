@@ -11,6 +11,10 @@ pub const MSG_AUTH_RESULT: u8 = 0x04;
 pub const MSG_SESSION_HELLO: u8 = 0x05;
 pub const MSG_HOST_PROOF: u8 = 0x06;
 pub const MSG_SESSION_ENDED: u8 = 0x07;
+/// 客户端在鉴权成功后声明可选能力（窗口/视频/音频/多屏等）。
+pub const MSG_CLIENT_CAPS: u8 = 0x08;
+/// 被控端对 CLIENT_CAPS 的回应；只在收到客户端能力时发送。
+pub const MSG_HOST_CAPS: u8 = 0x09;
 pub const MSG_VIDEO_FRAME: u8 = 0x10;
 pub const MSG_CURSOR_SHAPE: u8 = 0x11;
 pub const MSG_CURSOR_POS: u8 = 0x12;
@@ -25,6 +29,14 @@ pub const MSG_REQUEST_FULL: u8 = 0x30;
 pub const MSG_SELECT_DISPLAY: u8 = 0x31;
 /// 被控端 → 主控端：可用显示输出列表
 pub const MSG_DISPLAY_LIST: u8 = 0x32;
+/// 被控端 → 主控端：可投送的窗口列表（窗口模式 v1）
+pub const MSG_WINDOW_LIST: u8 = 0x33;
+/// 主控端 → 被控端：选择窗口 / 回桌面 / 刷新列表
+pub const MSG_SELECT_WINDOW: u8 = 0x34;
+/// 被控端 → 主控端：帧空间（窗口外接矩形）变更
+pub const MSG_CAPTURE_RECT: u8 = 0x35;
+/// 主控端 → 被控端：目标帧率提示（可选）
+pub const MSG_FRAME_RATE: u8 = 0x36;
 pub const MSG_PING: u8 = 0x40;
 pub const MSG_PONG: u8 = 0x41;
 
@@ -40,6 +52,16 @@ pub const MAX_AUDIO_FRAME: usize = 64 * 1024;
 pub const MAX_DISPLAYS: usize = 16;
 /// 单帧最多块数。
 pub const MAX_BLOCKS_PER_FRAME: usize = 65_535;
+/// 窗口列表最多条数（窗口模式规范 v1）。
+pub const MAX_WINDOWS: usize = 64;
+/// 单个窗口标题的 UTF-8 字节上限。
+pub const MAX_WINDOW_TITLE: usize = 120;
+/// 合法视口尺寸上界；0 或超过此值由客户端忽略。
+pub const MAX_VIEWPORT: u32 = 16_384;
+/// 窗口 id 保留值：整桌面。
+pub const WINDOW_DESKTOP: u32 = 0;
+/// 窗口 id 保留值：刷新列表。
+pub const WINDOW_REFRESH: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClientHello {
@@ -225,6 +247,70 @@ pub struct SelectDisplay {
     pub index: u8,
 }
 
+/// 客户端/被控端可选能力（CLIENT_CAPS / HOST_CAPS）。
+///
+/// 新字段只在协议版本内追加；老端不认识 0x08/0x09 会按未知消息丢弃。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Caps {
+    /// 见 `crate::feature_bits`。
+    pub features: u32,
+    /// 本端能接受的最高帧率提示。
+    pub max_fps: u16,
+    /// 本端能处理的最大块边长（像素）。
+    pub max_block_size: u16,
+    /// bit0 LOSSLESS / bit1 JPEG / bit2 RAW / bit3 H264 / bit4 HEVC。
+    pub codec_mask: u8,
+    /// bit0 Opus。
+    pub audio_mask: u8,
+}
+
+impl Caps {
+    pub fn supports(self, feature: u32) -> bool {
+        self.features & feature != 0
+    }
+}
+
+/// 一个可投送窗口（窗口模式 v1）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowInfo {
+    /// 窗口句柄派生值；会话内稳定。0 保留为整桌面。
+    pub id: u32,
+    /// 屏幕坐标左上角（物理像素，可为负）。
+    pub x: i32,
+    pub y: i32,
+    /// 外接矩形宽高（物理像素）。
+    pub width: u32,
+    pub height: u32,
+    /// 见 `crate::window_flags`。
+    pub flags: u8,
+    /// UTF-8 标题；编码时按字符边界截断到 `MAX_WINDOW_TITLE` 字节。
+    pub title: String,
+}
+
+/// 主控端请求选择窗口。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectWindow {
+    /// 0 = 整桌面；u32::MAX = 刷新列表。
+    pub id: u32,
+}
+
+/// 被控端通知帧空间变更；这是唯一会改变视口的消息。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaptureRect {
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub width: u32,
+    pub height: u32,
+    /// 见 `crate::capture_reason`。
+    pub reason: u8,
+}
+
+/// 目标帧率提示（可选消息，对端可忽略）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameRate {
+    pub fps: u16,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameAck {
     pub seq: u32,
@@ -252,6 +338,8 @@ pub enum Message<'a> {
     ServerHello(ServerHello),
     AuthRequest(AuthRequest),
     AuthResult(AuthResult),
+    ClientCaps(Caps),
+    HostCaps(Caps),
     VideoFrame(VideoFrame<'a>),
     VideoAu(VideoAu<'a>),
     AudioFrame(AudioFrame<'a>),
@@ -262,6 +350,10 @@ pub enum Message<'a> {
     RequestFull,
     DisplayList(Vec<DisplayInfo>),
     SelectDisplay(SelectDisplay),
+    WindowList(Vec<WindowInfo>),
+    SelectWindow(SelectWindow),
+    CaptureRect(CaptureRect),
+    FrameRate(FrameRate),
     Ping(Ping),
     Pong(Pong),
 }
@@ -276,6 +368,8 @@ impl<'a> Message<'a> {
             Message::ServerHello(_) => MSG_SERVER_HELLO,
             Message::AuthRequest(_) => MSG_AUTH_REQUEST,
             Message::AuthResult(_) => MSG_AUTH_RESULT,
+            Message::ClientCaps(_) => MSG_CLIENT_CAPS,
+            Message::HostCaps(_) => MSG_HOST_CAPS,
             Message::VideoFrame(_) => MSG_VIDEO_FRAME,
             Message::VideoAu(_) => MSG_VIDEO_AU,
             Message::AudioFrame(_) => MSG_AUDIO_FRAME,
@@ -286,6 +380,10 @@ impl<'a> Message<'a> {
             Message::RequestFull => MSG_REQUEST_FULL,
             Message::DisplayList(_) => MSG_DISPLAY_LIST,
             Message::SelectDisplay(_) => MSG_SELECT_DISPLAY,
+            Message::WindowList(_) => MSG_WINDOW_LIST,
+            Message::SelectWindow(_) => MSG_SELECT_WINDOW,
+            Message::CaptureRect(_) => MSG_CAPTURE_RECT,
+            Message::FrameRate(_) => MSG_FRAME_RATE,
             Message::Ping(_) => MSG_PING,
             Message::Pong(_) => MSG_PONG,
         }
@@ -319,6 +417,13 @@ impl<'a> Message<'a> {
             Message::AuthResult(res) => {
                 w.bool(res.ok);
                 w.u8(res.reason);
+            }
+            Message::ClientCaps(caps) | Message::HostCaps(caps) => {
+                w.u32(caps.features);
+                w.u16(caps.max_fps);
+                w.u16(caps.max_block_size);
+                w.u8(caps.codec_mask);
+                w.u8(caps.audio_mask);
             }
             Message::VideoFrame(frame) => {
                 let count = frame.entries.len().min(MAX_BLOCKS_PER_FRAME);
@@ -381,6 +486,34 @@ impl<'a> Message<'a> {
             Message::SelectDisplay(sel) => {
                 w.u8(sel.index);
             }
+            Message::WindowList(list) => {
+                let count = list.len().min(MAX_WINDOWS);
+                w.u8(count as u8);
+                for info in list.iter().take(count) {
+                    w.u32(info.id);
+                    w.i32(info.x);
+                    w.i32(info.y);
+                    w.u32(info.width);
+                    w.u32(info.height);
+                    w.u8(info.flags);
+                    let title = truncate_utf8(&info.title, MAX_WINDOW_TITLE);
+                    w.u16(title.len() as u16);
+                    w.bytes(title.as_bytes());
+                }
+            }
+            Message::SelectWindow(sel) => {
+                w.u32(sel.id);
+            }
+            Message::CaptureRect(rect) => {
+                w.i32(rect.origin_x);
+                w.i32(rect.origin_y);
+                w.u32(rect.width);
+                w.u32(rect.height);
+                w.u8(rect.reason);
+            }
+            Message::FrameRate(fps) => {
+                w.u16(fps.fps);
+            }
             Message::RequestFull => {}
             Message::Ping(p) => w.u64(p.ts_ms),
             Message::Pong(p) => w.u64(p.ts_ms),
@@ -426,6 +559,8 @@ impl<'a> Message<'a> {
                 ok: r.bool()?,
                 reason: r.u8()?,
             }),
+            MSG_CLIENT_CAPS => Message::ClientCaps(read_caps(&mut r)?),
+            MSG_HOST_CAPS => Message::HostCaps(read_caps(&mut r)?),
             MSG_VIDEO_FRAME => {
                 let seq = r.u32()?;
                 let flags = r.u8()?;
@@ -522,6 +657,48 @@ impl<'a> Message<'a> {
             MSG_SELECT_DISPLAY => {
                 Message::SelectDisplay(SelectDisplay { index: r.u8()? })
             }
+            MSG_WINDOW_LIST => {
+                let n = usize::from(r.u8()?);
+                if n > MAX_WINDOWS {
+                    return Err(ProtoError::BadValue);
+                }
+                let mut list = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let id = r.u32()?;
+                    let x = r.i32()?;
+                    let y = r.i32()?;
+                    let width = r.u32()?;
+                    let height = r.u32()?;
+                    let flags = r.u8()?;
+                    let title_len = usize::from(r.u16()?);
+                    if title_len > MAX_WINDOW_TITLE {
+                        return Err(ProtoError::BadValue);
+                    }
+                    let title_bytes = r.take(title_len)?;
+                    let title = std::str::from_utf8(title_bytes)
+                        .map_err(|_| ProtoError::BadValue)?
+                        .to_string();
+                    list.push(WindowInfo {
+                        id,
+                        x,
+                        y,
+                        width,
+                        height,
+                        flags,
+                        title,
+                    });
+                }
+                Message::WindowList(list)
+            }
+            MSG_SELECT_WINDOW => Message::SelectWindow(SelectWindow { id: r.u32()? }),
+            MSG_CAPTURE_RECT => Message::CaptureRect(CaptureRect {
+                origin_x: r.i32()?,
+                origin_y: r.i32()?,
+                width: r.u32()?,
+                height: r.u32()?,
+                reason: r.u8()?,
+            }),
+            MSG_FRAME_RATE => Message::FrameRate(FrameRate { fps: r.u16()? }),
             MSG_PING => Message::Ping(Ping { ts_ms: r.u64()? }),
             MSG_PONG => Message::Pong(Pong { ts_ms: r.u64()? }),
             other => return Err(ProtoError::UnknownMessage(other)),
@@ -530,12 +707,33 @@ impl<'a> Message<'a> {
     }
 }
 
+fn read_caps(r: &mut Reader<'_>) -> ProtoResult<Caps> {
+    Ok(Caps {
+        features: r.u32()?,
+        max_fps: r.u16()?,
+        max_block_size: r.u16()?,
+        codec_mask: r.u8()?,
+        audio_mask: r.u8()?,
+    })
+}
+
+/// 按 UTF-8 字符边界截断标题，避免把中文/emoji 截成半个字符。
+fn truncate_utf8(s: &str, max: usize) -> &str {
+    let mut end = s.len().min(max);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::codec_tag;
+    use crate::feature_bits;
     use crate::frame_flags;
     use crate::input::mouse_button;
+    use crate::window_flags;
 
     #[test]
     fn roundtrip_hello_and_auth() {
@@ -731,6 +929,137 @@ mod tests {
         w.i16(0);
         w.i16(0);
         w.blob(&[0u8; 8]);
+        let bad = w.into_vec();
+        assert!(Message::decode(&bad).is_err());
+    }
+
+    #[test]
+    fn roundtrip_caps() {
+        let caps = Caps {
+            features: feature_bits::WINDOW_MODE
+                | feature_bits::VIDEO_H264
+                | feature_bits::AUDIO_OPUS
+                | feature_bits::VIEW_ONLY,
+            max_fps: 120,
+            max_block_size: 128,
+            codec_mask: (1 << 0) | (1 << 1) | (1 << 3),
+            audio_mask: 1,
+        };
+        for msg in [Message::ClientCaps(caps), Message::HostCaps(caps)] {
+            let buf = msg.encode();
+            assert_eq!(Message::decode(&buf).expect("decode"), msg);
+            assert_eq!(buf[0], msg.msg_type());
+        }
+        assert!(caps.supports(feature_bits::WINDOW_MODE));
+        assert!(!caps.supports(feature_bits::VIDEO_HEVC));
+    }
+
+    #[test]
+    fn caps_wire_vector_matches_spec() {
+        let caps = Caps {
+            features: feature_bits::WINDOW_MODE
+                | feature_bits::AUDIO_OPUS
+                | feature_bits::VIDEO_H264
+                | feature_bits::FRAME_RATE_HINT,
+            max_fps: 120,
+            max_block_size: 128,
+            codec_mask: (1 << 0) | (1 << 1) | (1 << 3),
+            audio_mask: 1,
+        };
+        let buf = Message::ClientCaps(caps).encode();
+        let hex: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "080d010000780080000b01");
+    }
+
+    #[test]
+    fn roundtrip_window_messages() {
+        let list = Message::WindowList(vec![
+            WindowInfo {
+                id: 11,
+                x: -1920,
+                y: 0,
+                width: 800,
+                height: 600,
+                flags: window_flags::FOCUSED,
+                title: "记事本 — 无标题".to_string(),
+            },
+            WindowInfo {
+                id: u32::MAX,
+                x: 100,
+                y: 50,
+                width: 640,
+                height: 480,
+                flags: window_flags::MINIMIZED | window_flags::CROSS_DISPLAY,
+                title: "emoji 🚀 窗口".to_string(),
+            },
+        ]);
+        let buf = list.encode();
+        assert_eq!(Message::decode(&buf).expect("decode"), list);
+
+        let select = Message::SelectWindow(SelectWindow {
+            id: WINDOW_REFRESH,
+        });
+        let buf = select.encode();
+        assert_eq!(Message::decode(&buf).expect("decode"), select);
+
+        let rect = Message::CaptureRect(CaptureRect {
+            origin_x: -1920,
+            origin_y: -200,
+            width: 800,
+            height: 600,
+            reason: crate::capture_reason::SWITCH,
+        });
+        let buf = rect.encode();
+        assert_eq!(Message::decode(&buf).expect("decode"), rect);
+
+        let fps = Message::FrameRate(FrameRate { fps: 60 });
+        let buf = fps.encode();
+        assert_eq!(Message::decode(&buf).expect("decode"), fps);
+    }
+
+    #[test]
+    fn window_list_truncates_title_and_count() {
+        let windows: Vec<WindowInfo> = (0..(MAX_WINDOWS + 1))
+            .map(|i| WindowInfo {
+                id: i as u32,
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 64,
+                flags: 0,
+                title: if i == 0 {
+                    "中".repeat(60)
+                } else {
+                    format!("w{i}")
+                },
+            })
+            .collect();
+        let msg = Message::WindowList(windows);
+        let buf = msg.encode();
+        let decoded = Message::decode(&buf).expect("decode");
+        match decoded {
+            Message::WindowList(list) => {
+                assert_eq!(list.len(), MAX_WINDOWS);
+                assert!(list[0].title.len() <= MAX_WINDOW_TITLE);
+                assert!(list[0].title.chars().all(|c| c == '中'));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn window_list_rejects_bad_title_utf8() {
+        let mut w = Writer::new();
+        w.u8(MSG_WINDOW_LIST);
+        w.u8(1);
+        w.u32(1);
+        w.i32(0);
+        w.i32(0);
+        w.u32(64);
+        w.u32(64);
+        w.u8(0);
+        w.u16(2);
+        w.bytes(&[0xff, 0xfe]);
         let bad = w.into_vec();
         assert!(Message::decode(&bad).is_err());
     }

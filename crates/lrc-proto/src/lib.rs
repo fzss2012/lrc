@@ -11,11 +11,15 @@ pub mod wire;
 pub use grid::{Grid, Rect};
 pub use input::InputEvent;
 pub use message::{
-    AudioFrame, AuthRequest, AuthResult, BlockEntry, ClientHello, CursorPos, CursorShape,
-    DisplayInfo, FrameAck, Message, Ping, Pong, SelectDisplay, ServerHello, VideoAu, VideoFrame,
-    MSG_AUDIO_FRAME, MSG_AUTH_REQUEST, MSG_AUTH_RESULT, MSG_CLIENT_HELLO, MSG_CURSOR_POS,
-    MSG_CURSOR_SHAPE, MSG_DISPLAY_LIST, MSG_INPUT_EVENT, MSG_PING, MSG_PONG, MSG_REQUEST_FULL,
-    MSG_SELECT_DISPLAY, MSG_SERVER_HELLO, MSG_VIDEO_ACK, MSG_VIDEO_AU, MSG_VIDEO_FRAME,
+    AudioFrame, AuthRequest, AuthResult, BlockEntry, Caps, CaptureRect, ClientHello, CursorPos,
+    CursorShape, DisplayInfo, FrameAck, FrameRate, Message, Ping, Pong, SelectDisplay,
+    SelectWindow, ServerHello, VideoAu, VideoFrame, WindowInfo, MSG_AUDIO_FRAME,
+    MSG_AUTH_REQUEST, MSG_AUTH_RESULT, MSG_CAPTURE_RECT, MSG_CLIENT_CAPS, MSG_CLIENT_HELLO,
+    MSG_CURSOR_POS, MSG_CURSOR_SHAPE, MSG_DISPLAY_LIST, MSG_FRAME_RATE, MSG_HOST_CAPS,
+    MSG_INPUT_EVENT, MSG_PING, MSG_PONG, MSG_REQUEST_FULL, MSG_SELECT_DISPLAY,
+    MSG_SELECT_WINDOW, MSG_SERVER_HELLO, MSG_VIDEO_ACK, MSG_VIDEO_AU, MSG_VIDEO_FRAME,
+    MSG_WINDOW_LIST, MAX_VIEWPORT, MAX_WINDOWS, MAX_WINDOW_TITLE, WINDOW_DESKTOP,
+    WINDOW_REFRESH,
 };
 pub use wire::{ProtoError, Reader, Writer};
 pub use message::SessionRoute;
@@ -38,6 +42,48 @@ pub mod codec_tag {
     pub const H264: u8 = 3;
     /// 视频码流：HEVC / H.265
     pub const HEVC: u8 = 4;
+}
+
+/// CLIENT_CAPS / HOST_CAPS 的 feature bits。
+pub mod feature_bits {
+    /// 支持 0x33–0x36 与窗口模式对端契约 C1–C7。
+    pub const WINDOW_MODE: u32 = 1 << 0;
+    /// 支持 DisplayList / SelectDisplay。
+    pub const MULTI_DISPLAY: u32 = 1 << 1;
+    /// 支持 Opus 音频帧。
+    pub const AUDIO_OPUS: u32 = 1 << 2;
+    /// 支持 H.264 VideoAu。
+    pub const VIDEO_H264: u32 = 1 << 3;
+    /// 支持 HEVC VideoAu。
+    pub const VIDEO_HEVC: u32 = 1 << 4;
+    /// 支持键盘事件。
+    pub const KEYBOARD: u32 = 1 << 5;
+    /// 支持输入法 / Unicode 文本。
+    pub const IME: u32 = 1 << 6;
+    /// 支持剪贴板（预留）。
+    pub const CLIPBOARD: u32 = 1 << 7;
+    /// 支持 FRAME_RATE(0x36) 提示。
+    pub const FRAME_RATE_HINT: u32 = 1 << 8;
+    /// 被控端只投屏/协助，不接收远程控制（HOST_CAPS 用）。
+    pub const VIEW_ONLY: u32 = 1 << 9;
+}
+
+/// WINDOW_LIST 条目的 flags。
+pub mod window_flags {
+    pub const FOCUSED: u8 = 1 << 0;
+    pub const MINIMIZED: u8 = 1 << 1;
+    pub const TOPMOST: u8 = 1 << 2;
+    /// 跨显示器窗口：客户端应禁用选择（单矩形无法裁剪）。
+    pub const CROSS_DISPLAY: u8 = 1 << 3;
+}
+
+/// CAPTURE_RECT.reason。
+pub mod capture_reason {
+    pub const SWITCH: u8 = 0;
+    pub const MOVE: u8 = 1;
+    pub const RESIZE: u8 = 2;
+    pub const DESKTOP: u8 = 3;
+    pub const OTHER: u8 = 4;
 }
 
 /// VideoFrame 的 flags 位。
