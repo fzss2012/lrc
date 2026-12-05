@@ -8,13 +8,18 @@ package com.example.lrcdesktop.p3c9f2a17.net
  */
 class PathSelector(private val endpoint: Endpoint) {
 
-    /** 建立一条尚未握手的链路（直连或 relay 转发）。 */
-    fun connect(progress: (String) -> Unit = {}): Link {
+    /**
+     * 建立一条尚未握手的链路（直连或 relay 转发）。
+     *
+     * @param roomEmptyWaitMs 房间暂时无人时最多等多久（账号模式用：被控端要等心跳看到
+     *   pending session 才会去 relay 登记，主控端先到是常态）。测试/调试传 0 保持快速失败。
+     */
+    fun connect(progress: (String) -> Unit = {}, roomEmptyWaitMs: Int = 0): Link {
         val signal = endpoint.signalAddress()
             ?: throw LinkException("信令地址无效：" + endpoint.signal)
         progress("P2P 打洞连接 " + signal + " …")
         val established = try {
-            RelayClient.connectOrRelay(signal, endpoint.room, PUNCH_MS)
+            RelayClient.connectOrRelay(signal, endpoint.room, PUNCH_MS, roomEmptyWaitMs = roomEmptyWaitMs)
         } catch (e: RelayException) {
             throw LinkException("P2P 打洞失败：" + (e.message ?: e.kind.name), e)
         }

@@ -200,7 +200,11 @@ class LrcSession(
         var reason = "连接已关闭"
         try {
             status("P2P 打洞连接…")
-            val l = linkFactory?.invoke() ?: PathSelector(endpoint).connect { text -> status(text) }
+            val l = linkFactory?.invoke() ?: PathSelector(endpoint).connect(
+                { text -> status(text) },
+                // 账号模式：被控端可能还没看到 pending session / 还没登记 relay，等最多 20s
+                roomEmptyWaitMs = if (secret != null) 20_000 else 0,
+            )
             link = l
             currentPath = l.path
             Log.i("lrc", "link established path=" + l.path.wireName)

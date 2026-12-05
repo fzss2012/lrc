@@ -192,7 +192,8 @@ object RelayClient {
         punchTimeoutMs: Int,
         tries: Int = RelayMsg.REGISTER_TRIES,
         perTryTimeoutMs: Int = RelayMsg.REGISTER_TIMEOUT_MS,
-    ): Established = connectSession(relay, room, punchTimeoutMs, tries, perTryTimeoutMs, allowRelay = true)
+        roomEmptyWaitMs: Int = 0,
+    ): Established = connectSession(relay, room, punchTimeoutMs, tries, perTryTimeoutMs, allowRelay = true, roomEmptyWaitMs = roomEmptyWaitMs)
 
     private fun connectSession(
         relay: InetSocketAddress,
@@ -201,8 +202,10 @@ object RelayClient {
         tries: Int,
         perTryTimeoutMs: Int,
         allowRelay: Boolean,
+        roomEmptyWaitMs: Int = 0,
     ): Established {
         val sess = UdpSession.open()
+        var emptyWaitLeft = roomEmptyWaitMs
         var tag = 0
         var host: InetSocketAddress? = null
         try {
@@ -225,7 +228,13 @@ object RelayClient {
                             host = msg.host
                         }
                         is RelayMsg.RoomEmpty -> if (msg.room == room) {
-                            throw RelayException(RelayErrorKind.ROOM_EMPTY, "relay 房间 " + room + " 无人注册")
+                            if (emptyWaitLeft <= 0) {
+                                throw RelayException(RelayErrorKind.ROOM_EMPTY, "relay 房间 " + room + " 无人注册")
+                            }
+                            // 被控端收到 pending session 后才会去 relay 登记（最多等一个心跳周期）
+                            Thread.sleep(300)
+                            emptyWaitLeft -= 300
+                            attempt -= 1
                         }
                         else -> Unit
                     }
