@@ -251,3 +251,16 @@ cargo test -p lrc-udp -- --test-threads=1
 4. 三端 conformance + 互操作矩阵。
 
 这样窗口/视频/能力协商都在单仓里一次改完，不再跨三个仓库同步。
+
+## 13. 执行记录（2026-12-05）
+
+- 迁移分支：`monorepo-migration`（基于 `master`，未合并前旧分支不动）。
+- 迁移前基线：Rust `pre-monorepo`、PICO `pre-monorepo`、Harmony `pre-monorepo`。
+- 导入方式：`git subtree add`，PICO 来自 `59febf8`，Harmony 来自 `f224d14`；历史保留。
+- 恢复的本地文件：`apps/harmony/build-profile.json5`、`apps/harmony/local.properties`、`apps/pico/local.properties`（均被忽略，不入库）。
+- 验证结果：
+  - `cargo test --workspace --locked`：通过。
+  - `apps/pico/gradlew testDebugUnitTest`：91/91 通过。
+  - `apps/harmony` `assembleHap`：成功，生成 signed HAP。
+- 额外修复：Harmony 在新路径首次全量编译时暴露 `libentry.so` 默认导入的 any/unknown 严格模式错误；已在三个调用点补显式类型，未改协议/运行时行为。
+- 尚未完成：合并到 `master`、推送远程、CI、`spec/` 骨架。

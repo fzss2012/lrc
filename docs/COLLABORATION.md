@@ -402,6 +402,8 @@ HOST_CAPS (0x09)    H → C
 
 ### 10.1 单仓迁移（第 1 周）
 
+> 2026-12-05 已执行：`monorepo-migration` 分支完成 `apps/pico`、`apps/harmony` 的 subtree 导入，三端构建验证通过。
+
 先提交/推送三仓 WIP，打 `pre-monorepo` tag，再迁移。目标布局：
 
 ```
