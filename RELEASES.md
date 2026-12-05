@@ -24,7 +24,7 @@
 - 窗口模式 v1 只用块模式（视频 AU 是整帧语义，无 viewport）。
 
 **一致性（conformance）**
-- spec/vectors 扩为 caps/window/hmac/invalid 四组共 33 条向量；Rust 校验器 crates/lrc-conformance（decode→re-encode 逐字节、字段抽查、HMAC、非法输入必须拒绝）。
+- spec/vectors 扩为 caps/window/hmac/invalid 四组共 29 条向量；Rust 校验器 crates/lrc-conformance（decode→re-encode 逐字节、字段抽查、HMAC、非法输入必须拒绝）。
 - PICO：ConformanceVectorsTest（直接读 spec/vectors）；Harmony：scripts/gen-vectors-ets.mjs 生成 ConformanceVectors.ets + Conformance.test.ets（CI 校验生成物无漂移）。
 
 **验证与工程**

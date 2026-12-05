@@ -29,9 +29,26 @@ $dist = Join-Path $root 'dist'
 $winDir = Join-Path $dist "lrc-$Version-win64"
 $notes = [System.Collections.ArrayList]::new()
 $artifacts = [System.Collections.ArrayList]::new()
+$skipped = [System.Collections.ArrayList]::new()
 
 function Say([string]$message, [string]$color = 'Gray') {
     Write-Host $message -ForegroundColor $color
+}
+
+# PICO 需要 JDK 17（JDK 21/25 会挂 AGP）。优先用能验证到 17 的 JAVA_HOME，
+# 否则用本机已知的 Microsoft OpenJDK 17 路径；都没有就不构建（SKIP，不伪造产物）。
+function Resolve-Jdk17([string[]]$candidates) {
+    # 读 JDK 自带的 release 文件判断主版本，避免执行 java -version（PowerShell 5.1 下
+    # 它的 stderr 警告会被当成错误记录，配合 ErrorActionPreference=Stop 很吵）。
+    foreach ($candidate in $candidates) {
+        if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
+        if (-not (Test-Path (Join-Path $candidate 'bin\java.exe'))) { continue }
+        $releaseFile = Join-Path $candidate 'release'
+        if (-not (Test-Path $releaseFile)) { continue }
+        $text = Get-Content $releaseFile -Raw
+        if ($text -match 'JAVA_VERSION="17\.') { return $candidate }
+    }
+    return $null
 }
 
 function RunGit([string[]]$gitArgs) {
@@ -101,33 +118,49 @@ Say "  桌面端：$zip" 'Green'
 # ---- PICO ----
 if (-not $SkipApps) {
     $picoDir = Join-Path $root 'apps\pico'
-    $jdk17 = 'C:\Program Files\Microsoft\jdk-17.0.18.8-hotspot'
-    if (Test-Path (Join-Path $picoDir 'gradlew.bat')) {
-        $javaHome = if ($env:JAVA_HOME) { $env:JAVA_HOME } elseif (Test-Path $jdk17) { $jdk17 } else { '' }
-        if ($javaHome -eq '') {
-            Say '  跳过 PICO：没有 JDK17（设置 JAVA_HOME 或安装 Microsoft OpenJDK 17）' 'Yellow'
+    if (-not (Test-Path (Join-Path $picoDir 'gradlew.bat'))) {
+        Say '  跳过 PICO：缺 apps/pico/gradlew.bat' 'Yellow'
+        [void]$skipped.Add('pico（缺 gradlew.bat）')
+    } else {
+        $javaHome = Resolve-Jdk17 @(
+            $env:JAVA_HOME,
+            'C:\Program Files\Microsoft\jdk-17.0.18.8-hotspot'
+        )
+        if ($null -eq $javaHome) {
+            Say '  跳过 PICO：找不到 JDK17（设置 JAVA_HOME 指向 JDK17）' 'Yellow'
+            [void]$skipped.Add('pico（缺 JDK17）')
         } else {
             Say "-- PICO assembleDebug（JAVA_HOME=$javaHome）" 'Cyan'
             Push-Location $picoDir
             $prev = $env:JAVA_HOME
             $env:JAVA_HOME = $javaHome
+            $picoOk = $false
             try {
                 & .\gradlew.bat --offline assembleDebug
-                if ($LASTEXITCODE -ne 0) { throw "gradlew assembleDebug 失败（exit=$LASTEXITCODE）" }
+                $picoOk = ($LASTEXITCODE -eq 0)
+            } catch {
+                Say "  PICO 构建异常：$($_.Exception.Message)" 'Yellow'
             } finally {
                 $env:JAVA_HOME = $prev
                 Pop-Location
             }
-            $apk = Get-ChildItem (Join-Path $picoDir 'app\build\outputs\apk\debug') -Filter *.apk -ErrorAction SilentlyContinue |
-                Sort-Object LastWriteTime -Descending | Select-Object -First 1
-            if ($null -eq $apk) { throw '找不到 PICO apk 产物' }
-            $dst = Join-Path $dist "pico-$Version-debug.apk"
-            Copy-Item $apk.FullName $dst -Force
-            [void]$artifacts.Add($dst)
-            Say "  PICO：$dst" 'Green'
+            if (-not $picoOk) {
+                Say '  跳过 PICO：assembleDebug 失败（看上面的 Gradle 输出）' 'Yellow'
+                [void]$skipped.Add('pico（assembleDebug 失败）')
+            } else {
+                $apk = Get-ChildItem (Join-Path $picoDir 'app\build\outputs\apk\debug') -Filter *.apk -ErrorAction SilentlyContinue |
+                    Sort-Object LastWriteTime -Descending | Select-Object -First 1
+                if ($null -eq $apk) {
+                    Say '  跳过 PICO：找不到 apk 产物' 'Yellow'
+                    [void]$skipped.Add('pico（无 apk 产物）')
+                } else {
+                    $dst = Join-Path $dist "pico-$Version-debug.apk"
+                    Copy-Item $apk.FullName $dst -Force
+                    [void]$artifacts.Add($dst)
+                    Say "  PICO：$dst" 'Green'
+                }
+            }
         }
-    } else {
-        Say '  跳过 PICO：缺 apps/pico/gradlew.bat' 'Yellow'
     }
 
     # ---- HarmonyOS ----
@@ -135,6 +168,7 @@ if (-not $SkipApps) {
     $hvigor = Get-Command hvigorw -ErrorAction SilentlyContinue
     if ($null -eq $hvigor) {
         Say '  跳过 HarmonyOS：没有 hvigorw（需要 DevEco Studio command-line tools）' 'Yellow'
+        [void]$skipped.Add('harmony（缺 hvigorw）')
     } else {
         Say '-- HarmonyOS assembleHap（hvigorw）' 'Cyan'
         Push-Location $harmonyDir
@@ -162,6 +196,7 @@ $sumFile = Join-Path $dist 'SHA256SUMS'
 ($sumLines -join [Environment]::NewLine) | Set-Content $sumFile -Encoding ASCII
 Say "  校验和：$sumFile" 'Green'
 
+$skippedLine = if ($skipped.Count -eq 0) { '无' } else { $skipped -join '；' }
 $releaseNotes = @"
 # lrc $Version
 
@@ -178,6 +213,7 @@ $($sumLines -join [Environment]::NewLine)
 
 - 桌面端为 Windows x64 release 构建；解压后先看 VERSION.txt 与 docs。
 - PICO/Harmony 产物由本地工具链构建；缺失工具链时脚本会 SKIP（不会伪造产物）。
+- 本次 SKIP：$skippedLine
 - 构建可复现性依赖干净的 git 工作区与相同的 Rust/JDK/SDK 版本。
 "@
 $notesFile = Join-Path $dist "RELEASE-$Version.md"
