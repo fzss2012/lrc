@@ -219,10 +219,12 @@ struct Index {
 
   /** 启动参数里带了 lrc.signal 就自动直连（联调便捷入口，见 EntryAbility 注释）。 */
   private applyDebugExtras(): void {
+    // XComponent 原生渲染目前是**实验性**的：真机上会崩溃（见 docs/04 §9.2/§12），
+    // 因此必须显式传 lrc.native=force 才会启用，避免误开。
     const nativeFlag = AppStorage.get<string>('lrc.native');
-    if (nativeFlag === '1' || nativeFlag === 'true') {
+    if (nativeFlag === 'force') {
       this.nativeRender = true;
-      LrcLog.i('render: 启用 XComponent 原生渲染');
+      LrcLog.w('render: 启用实验性 XComponent 原生渲染（可能崩溃）');
     }
     // 任何调试参数出现即接管页面，防止 boot() 异步续段把 currentScreen 改回列表页
     const anyExtra = AppStorage.get<string>('lrc.role') !== undefined ||
@@ -1296,14 +1298,16 @@ struct Index {
             Text('桌面').fontSize(12).fontColor('#8B949E').layoutWeight(1)
           }
           if (this.windowMode) {
-            Text('窗口列表').fontSize(12).fontColor('#58A6FF')
+            Text('窗口列表').fontSize(13).fontColor('#58A6FF')
+              .padding({ left: 10, right: 10, top: 8, bottom: 8 })
               .onClick(() => {
                 this.windowPickerOpen = true;
                 this.windowPage = 0;
                 this.refreshWindows();
               })
             if (this.currentWindowId !== 0) {
-              Text('返回桌面').fontSize(12).fontColor('#58A6FF')
+              Text('返回桌面').fontSize(13).fontColor('#58A6FF')
+                .padding({ left: 10, right: 10, top: 8, bottom: 8 })
                 .onClick(() => {
                   this.backToDesktop();
                 })
@@ -1342,9 +1346,6 @@ struct Index {
         .height('100%')
         .justifyContent(FlexAlign.Center)
         .backgroundColor('#99000000')
-        .onClick(() => {
-          this.windowPickerOpen = false;
-        })
       }
     }
     .width('100%')

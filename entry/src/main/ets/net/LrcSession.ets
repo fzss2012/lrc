@@ -171,8 +171,15 @@ export class LrcSession {
     this.send(Proto.selectWindow(id));
   }
 
+  /**
+   * 只刷新窗口列表：对端回的是 WINDOW_LIST 而不是 CAPTURE_RECT，
+   * 所以**不能**像 selectWindow 那样挂 3 秒切换超时（否则必然误报"对端未响应"）。
+   */
   refreshWindows(): void {
-    this.selectWindow(WindowTopic.REFRESH);
+    if (this.link === null) {
+      return;
+    }
+    this.send(Proto.selectWindow(WindowTopic.REFRESH));
   }
 
   requestFrameRate(fps: number): void {
@@ -408,11 +415,14 @@ export class LrcSession {
   }
 
   private async onCaptureRect(link: UdpLink, rect: CaptureRectInfo): Promise<void> {
+    LrcLog.i('session: CAPTURE_RECT ' + rect.width + 'x' + rect.height + ' reason=' + rect.reason +
+      ' valid=' + rect.isValid());
     if (!rect.isValid()) {
       // 规范 §9：非法 viewport（0 或 > 16384）忽略消息，保持当前视口并记录日志
       return;
     }
-    await this.screen.setViewport(rect.width, rect.height);
+    const changed = await this.screen.setViewport(rect.width, rect.height);
+    LrcLog.i('session: 视口已切换 changed=' + changed + ' 当前=' + this.screen.width + 'x' + this.screen.height);
     this.pendingWindowSelect = -1;
     // 规范 §5.4：应用视口后应当再发一次 REQUEST_FULL（幂等，兜底）
     link.sendMessage(Proto.requestFull());
@@ -426,6 +436,7 @@ export class LrcSession {
     if (Date.now() - this.pendingWindowSince < LrcSession.WINDOW_SELECT_TIMEOUT_MS) {
       return;
     }
+    LrcLog.w('session: 等待 CAPTURE_RECT 超时 id=' + this.pendingWindowSelect);
     this.pendingWindowSelect = -1;
     this.listener.onWindowSelectTimeout();
   }

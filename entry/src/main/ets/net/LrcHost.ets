@@ -128,6 +128,7 @@ export class LrcHost {
   private frameCount: number = 0;
   private frameBytes: number = 0;
   private idleFrames: number = 0;
+  private firstFrameLogged: boolean = false;
   // ---- 自适应码率 ----
   private clientRxBytes: number = 0;
   private lastClientRxBytes: number = 0;
@@ -403,6 +404,7 @@ export class LrcHost {
 
       this.serving = true;
       this.encoder.reset();
+      this.firstFrameLogged = false;
       this.adaptFps = this.targetFps;
       this.adaptQuality = this.config.quality;
       this.lastClientRxAt = 0;
@@ -583,7 +585,8 @@ export class LrcHost {
     const msg = Proto.videoFrame(this.seq, flags, 0, encoded.blockSize,
       encoded.blocksX, encoded.blocksY, encoded.entries);
     link.sendMessage(msg);
-    if (this.frameCount === 0) {
+    if (!this.firstFrameLogged) {
+      this.firstFrameLogged = true;
       LrcLog.i('host: 首帧(差分) ' + raw.width + 'x' + raw.height + ' blocks=' + encoded.blocksX + 'x' +
         encoded.blocksY + ' 脏块=' + encoded.changedBlocks + '/' + (encoded.blocksX * encoded.blocksY) +
         ' 载荷=' + encoded.rawBytes + 'B 帧消息=' + msg.length + 'B');

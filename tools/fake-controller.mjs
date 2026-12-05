@@ -11,6 +11,7 @@
  */
 import { createSocket } from 'node:dgram';
 import { writeFileSync, mkdirSync } from 'node:fs';
+import { zstdDecompressSync } from 'node:zlib';
 import { createHmac, randomBytes } from 'node:crypto';
 import { dirname } from 'node:path';
 
@@ -196,6 +197,8 @@ const nonceC = randomBytes(16);
 let phase = 'signaling';
 let framesSeen = 0;
 let savedSize = 0;
+let losslessOk = 0;
+let losslessBad = 0;
 
 sock.on('message', (pkt, rinfo) => {
   // 信令阶段：先看是不是信令
@@ -271,10 +274,27 @@ function onMessage(msg) {
         savedSize = jpeg.length;
         log('已保存首帧 JPEG → ' + OUT + ' (' + jpeg.length + ' 字节)');
       }
+      if (codec === 0) {
+        // LOSSLESS：校验 [mode][w u16le][h u16le][zstd] 能否正确解出 BGRA
+        const mode = data[0];
+        const bw = data.readUInt16LE(1);
+        const bh = data.readUInt16LE(3);
+        try {
+          const raw = zstdDecompressSync(data.subarray(5));
+          const okLen = raw.length === bw * bh * 4;
+          losslessOk += okLen ? 1 : 0;
+          losslessBad += okLen ? 0 : 1;
+          if (losslessOk === 1) log('LOSSLESS 块校验通过：mode=' + mode + ' ' + bw + 'x' + bh + ' 解出 ' + raw.length + 'B');
+        } catch (e) {
+          losslessBad += 1;
+          if (losslessBad <= 3) log('LOSSLESS 块解压失败：' + e.message);
+        }
+      }
     }
     if (framesSeen >= WANT_FRAMES) {
-      log('收到 ' + framesSeen + ' 帧，测试通过（保存帧 ' + savedSize + ' 字节）');
-      process.exit(0);
+      log('收到 ' + framesSeen + ' 帧；LOSSLESS 块校验 ok=' + losslessOk + ' bad=' + losslessBad +
+        (savedSize > 0 ? '（JPEG ' + savedSize + ' 字节）' : ''));
+      process.exit(losslessBad > 0 ? 5 : 0);
     }
   }
 }

@@ -208,6 +208,13 @@ napi_value PresentFrame(napi_env env, napi_callback_info info) {
         }
         const int32_t dstW = static_cast<int32_t>(g_surfaceW);
         const int32_t dstH = static_cast<int32_t>(g_surfaceH);
+        // 安全校验：buffer 必须能容纳整帧，否则直接跳过（宁可不画也不能越界写崩进程）
+        if (dstW <= 0 || dstH <= 0 || rowPitch < dstW * 4 ||
+            handle->size < static_cast<int32_t>(rowPitch) * dstH) {
+            ::munmap(mapped, static_cast<size_t>(handle->size));
+            rc = -4;
+            break;
+        }
         BlitLetterbox(src, srcW, srcH, static_cast<uint8_t*>(mapped), dstW, dstH, rowPitch);
         ::munmap(mapped, static_cast<size_t>(handle->size));
         Region::Rect rect = {0, 0, static_cast<uint32_t>(dstW), static_cast<uint32_t>(dstH)};
