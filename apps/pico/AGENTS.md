@@ -47,7 +47,9 @@ PICO OS 6 / Spatial SDK 6.3.4 的可安装 APK，把 D:\lrc 的自研远控协�
   客户端拆页、取 OpusHead 作 csd-0、OpusTags 跳过、音频页载荷喂 `c2.android.opus.decoder`；
   解码 PCM 进抖动队列（>500ms 丢旧帧）→ AudioTrack 48k/2ch。
   **当前卡点**：真机上音频页/OpusHead/解码器启动都正常、输入回调 50 包/s，但 `c2.android.opus.decoder`
-  不产 PCM（无 output callback、AudioTrack 未创建），尚未出声；待试 csd 变体/裸包/libopus NDK。
+  与 `OMX.google.opus.decoder` 都不产 PCM（无 output callback、AudioTrack 未创建），尚未出声。
+  OpusHead 已核对有效：`4f707573486561640102780080bb0000000000`（48k/2ch/preskip632）。
+  已试：MediaCodec 48000Hz 配置、csd-0±csd-1、OMX 软解，均无输出；下一步建议 NDK libopus。
 - 增量刷新：按脏块区域 `Bitmap.setPixels`，Compose `drawBehind` 缩放显示（含 letterbox）
 - **窗口模式**：`WINDOW_LIST / SELECT_WINDOW / CAPTURE_RECT / FRAME_RATE` 四条新消息（不提升协议版本）
   - 收到 `CAPTURE_RECT` → 会话线程加锁重建帧空间 → 清脏区 → 补发 `REQUEST_FULL`
@@ -125,7 +127,8 @@ D:\lrc\target\ship\release\lrc-host.exe --password 1234 --audio off --video off 
 4. 断开/取消 → 控制端用 `/v1/end` 释放授权（`active`/`disconnected` 只由被控端上报）；
    连接中可取消，目标设备名始终可见
 
-调试用 extras 只剩窗口相关：`--es lrc.window 100`、`--ez lrc.minimize/picker true`。
+调试用 extras：`--es lrc.window 100`、`--ez lrc.minimize/picker true`、`--es lrc.connect <device_id>`。
+`lrc.connect` 可在头显不佩戴/无 UI 时自动连接目标设备（拿到目录快照后触发），用于音频/视频免点击联调。
 已移除：`lrc.host`、`lrc.path`、`lrc.probe`、`lrc.signal`、`lrc.room`、`lrc.password`、`lrc.auto`。
 
 ## 验证状态（2026-12-05，direct + relay）

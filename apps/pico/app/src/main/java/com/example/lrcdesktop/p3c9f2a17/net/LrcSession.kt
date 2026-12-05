@@ -339,7 +339,9 @@ class LrcSession(
                 is Incoming.Audio -> {
                     val f = msg.frame
                     if (!f.isOpus || f.data.isEmpty()) continue
-                    val player = audio ?: OpusAudioPlayer(f.sampleRate.coerceIn(8_000, 192_000), f.channels.coerceIn(1, 2))
+                    // Opus 解码器在 PICO 上只支持 48000（media_codecs_google_c2_audio.xml: ranges=48000）；
+                    // AudioFrame.sample_rate 是采集端格式（可能是 44100），不能拿它配 MediaCodec。
+                    val player = audio ?: OpusAudioPlayer(48_000, f.channels.coerceIn(1, 2))
                         .also { audio = it }
                     player.feed(f.data)
                 }

@@ -266,7 +266,7 @@ SessionAuth 的 UTF-8 也统一到同一实现，避免同类空串边界。
 | 客户端解码 | 拆 Ogg 页 → OpusHead 作 csd-0 → `c2.android.opus.decoder` → PCM |
 | 播放 | AudioTrack 48k/2ch PCM16，抖动队列 3 帧预缓冲，积压 >500ms 丢旧帧 |
 | 单测 | AudioProtoTest（AudioFrame 线格式）+ caps 断言 ✅ |
-| 真机出声 | ⏳ **未出声**：OpusHead/OpusTags、解码器启动、输入回调 50 包/s 都正常；但 `c2.android.opus.decoder` 无 output callback，AudioTrack 未创建。待试 csd 变体/裸 Opus 包/libopus NDK |
+| 真机出声 | ⏳ **未出声**：OpusHead（`4f70…0000`，48k/2ch）、解码器启动、输入回调 50 包/s 都正常；`c2.android.opus.decoder` 与 `OMX.google.opus.decoder` 都无 output callback，AudioTrack 未创建。已试 48000Hz 配置/csd-0±csd-1/OMX，均无输出；下一步 NDK libopus |
 
 踩坑：AudioFrame.data 不是裸 Opus 包而是 Ogg 页，直接喂解码器会 `Error 0xe`；必须先提取 OpusHead 作
 csd-0 并拆出音频页载荷。解码器 / AudioTrack 的启动也必须避免持业务锁调用 MediaCodec.start()。

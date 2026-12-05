@@ -78,7 +78,7 @@ class OpusAudioPlayer(
                 startsWith(payload, "OpusHead") -> {
                     csd = payload
                     sawHead = true
-                    Log.i("lrc", "音频：收到 OpusHead（" + payload.size + "B）")
+                    Log.i("lrc", "音频：收到 OpusHead（" + payload.size + "B）hex=" + hexAll(payload))
                 }
                 startsWith(payload, "OpusTags") -> {
                     tags = payload
@@ -160,7 +160,12 @@ class OpusAudioPlayer(
                 if (head != null) fmt.setByteBuffer("csd-0", ByteBuffer.wrap(head))
                 val tag = tags
                 if (tag != null) fmt.setByteBuffer("csd-1", ByteBuffer.wrap(tag))
-                c = MediaCodec.createDecoderByType("audio/opus")
+                c = try {
+                    // 先试 OMX 软解（部分 PICO 固件上 c2 版不出 PCM）
+                    MediaCodec.createByCodecName("OMX.google.opus.decoder")
+                } catch (e: Exception) {
+                    MediaCodec.createDecoderByType("audio/opus")
+                }
                 c.setCallback(object : MediaCodec.Callback() {
                     override fun onInputBufferAvailable(mc: MediaCodec, index: Int) {
                         synchronized(lock) {
@@ -329,6 +334,12 @@ class OpusAudioPlayer(
             o += 2
         }
         return out
+    }
+
+    private fun hexAll(data: ByteArray): String {
+        val sb = StringBuilder()
+        for (b in data) sb.append(String.format("%02x", b.toInt() and 0xff))
+        return sb.toString()
     }
 
     private fun hex(data: ByteArray): String {
