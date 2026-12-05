@@ -207,6 +207,9 @@ D:\lrc\target\ship\release\lrc-host.exe --password 1234 --audio off --video off 
 - **能力协商已接入**（Phase 0；Phase 1 起声明 H.264 + Opus）：鉴权后发 `ClientCaps`（窗口+多屏+帧率提示+
   H.264+Opus），收 `HostCaps` 后按协商结果工作；被控端按 caps 自动启停编码器（不再需要 `--video off`）。
   被控端声明 `VIEW_ONLY` 时本端丢弃所有输入事件。
+- **面板比例跟随远端**（2026-12-05）：`Main.kt` 改用 `WindowContainer(defaultSize = WindowContainerSize(...))`，
+  以 `WindowShape.aspect`（`onConnected` 时由 ServerHello 宽高更新）决定竖屏/横屏面板：
+  手机 595x1280 → ~0.42m×0.9m；桌面 1920x1080 → 0.9m×0.5m。待真机验证重排是否即时生效。
 - **窗口模式对端契约 C1–C7 已由 Windows `lrc-host` 实现**（W-A 裁剪式，crates/lrc-host/src/window.rs）：
   本机真实 host 联调通过（`D:\lrc\scripts\verify-window-host.ps1`，新客户端 17 项 + 老客户端兼容 5 项）。
   PICO 真机（B3110）已通过账号/建链/caps/桌面推流（direct_udp 27–43fps rtt9–11ms）+ 窗口模式 C1–C5

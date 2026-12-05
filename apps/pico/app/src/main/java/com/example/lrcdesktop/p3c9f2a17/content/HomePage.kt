@@ -30,6 +30,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.example.lrcdesktop.p3c9f2a17.net.AccountPrefs
+import com.example.lrcdesktop.p3c9f2a17.platform.WindowShape
 import com.example.lrcdesktop.p3c9f2a17.net.Caps
 import com.example.lrcdesktop.p3c9f2a17.net.CaptureRectInfo
 import com.example.lrcdesktop.p3c9f2a17.net.ConnectionGrant
@@ -255,6 +256,10 @@ fun HomePage() {
             }
 
             override fun onConnected(hello: ServerHello, path: Path) {
+                // 面板跟随远端比例：手机竖屏（595x1280）→ 竖屏面板；桌面 1920x1080 → 横屏
+                if (hello.width > 0 && hello.height > 0) {
+                    WindowShape.aspect.floatValue = hello.width.toFloat() / hello.height.toFloat()
+                }
                 screen.resize(hello.width, hello.height)
                 connected = true
                 connecting = false
