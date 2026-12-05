@@ -73,6 +73,10 @@ class PageSessionListener implements SessionListener {
     this.page.onSessionWindowTimeout();
   }
 
+  onCursor(x: number, y: number, visible: boolean): void {
+    this.page.onSessionCursor(x, y, visible);
+  }
+
   onFrameReady(): void {
     this.page.onFrameReady();
   }
@@ -146,6 +150,10 @@ struct Index {
   @State currentWindowId: number = 0;
   @State currentWindowTitle: string = '';
   @State windowNotice: string = '';
+  // ---- 远端光标 ----
+  @State cursorX: number = -1;
+  @State cursorY: number = -1;
+  @State cursorVisible: boolean = false;
   @State connectBusy: boolean = false;
   // 直连（调试）入口：不依赖账号目录，直接对 relay/房间/密码建链
   @State debugOpen: boolean = false;
@@ -649,6 +657,12 @@ struct Index {
     this.windowNotice = '对端未响应：3 秒内没有切换画面';
   }
 
+  onSessionCursor(x: number, y: number, visible: boolean): void {
+    this.cursorX = x;
+    this.cursorY = y;
+    this.cursorVisible = visible;
+  }
+
   onSessionDisconnected(reason: string): void {
     this.streamStatus = '已断开：' + reason;
     this.session = null;
@@ -799,6 +813,21 @@ struct Index {
         LrcLog.w('render: presentFrame 失败 rc=' + rc);
       }
     }
+  }
+
+  /** 远端视口坐标 → 画布坐标（letterbox 反向映射），用于画远端光标。 */
+  private remoteToLocal(rx: number, ry: number): number[] {
+    const srcW = this.screen.width;
+    const srcH = this.screen.height;
+    if (srcW <= 0 || srcH <= 0 || this.canvasW <= 0 || this.canvasH <= 0) {
+      return [-1, -1];
+    }
+    const scale = Math.min(this.canvasW / srcW, this.canvasH / srcH);
+    const dw = srcW * scale;
+    const dh = srcH * scale;
+    const dx = (this.canvasW - dw) / 2;
+    const dy = (this.canvasH - dh) / 2;
+    return [rx * scale + dx, ry * scale + dy];
   }
 
   /** 触摸坐标 → 远端视口像素坐标（对端负责加 origin 偏移）。 */
@@ -1289,6 +1318,21 @@ struct Index {
       .width('100%')
       .padding({ left: 14, right: 14, top: 10, bottom: 10 })
       .backgroundColor('#CC161B22')
+
+      if (this.cursorVisible && this.cursorX >= 0 && this.cursorY >= 0) {
+        // 远端光标：小箭头（用圆点 + 描边，避免引入图片资源）
+        Circle()
+          .width(12)
+          .height(12)
+          .fill('#FFFFFF')
+          .stroke('#000000')
+          .strokeWidth(1.5)
+          .position({
+            x: this.remoteToLocal(this.cursorX, this.cursorY)[0] - 6,
+            y: this.remoteToLocal(this.cursorX, this.cursorY)[1] - 6
+          })
+          .hitTestBehavior(HitTestMode.None)
+      }
 
       if (this.windowPickerOpen) {
         Column() {

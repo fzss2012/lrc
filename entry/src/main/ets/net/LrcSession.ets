@@ -29,6 +29,8 @@ export interface SessionListener {
   onWindowModeAvailable(available: boolean): void;
   onViewportChanged(rect: CaptureRectInfo): void;
   onWindowSelectTimeout(): void;
+  /** 远端光标位置（视口坐标）；visible=false 表示隐藏。 */
+  onCursor(x: number, y: number, visible: boolean): void;
   onFrameReady(): void;
   onDisconnected(reason: string): void;
 }
@@ -393,6 +395,8 @@ export class LrcSession {
         }
       } else if (msg.kind === IncomingKind.CAPTURE_RECT && msg.captureRect !== null) {
         await this.onCaptureRect(link, msg.captureRect);
+      } else if (msg.kind === IncomingKind.CURSOR_POS) {
+        this.listener.onCursor(msg.cursorX, msg.cursorY, msg.cursorVisible);
       } else if (msg.kind === IncomingKind.DISPLAYS) {
         this.listener.onDisplays(msg.displays);
       } else if (msg.kind === IncomingKind.PING) {

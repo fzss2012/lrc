@@ -142,6 +142,31 @@ export default function windowModeTest() {
     });
   });
 
+  describe('CURSOR_POS 解析', () => {
+    it('position_and_visibility', 0, () => {
+      const w = new ByteWriter(16);
+      w.u8(MsgType.CURSOR_POS);
+      w.i16(640);
+      w.i16(-120);      // 允许负坐标（多显示器左侧）
+      w.bool(true);
+      const msg = Proto.parse(w.toUint8Array());
+      expect(msg.kind).assertEqual(IncomingKind.CURSOR_POS);
+      expect(msg.cursorX).assertEqual(640);
+      expect(msg.cursorY).assertEqual(-120);
+      expect(msg.cursorVisible).assertTrue();
+    });
+
+    it('hidden_cursor', 0, () => {
+      const w = new ByteWriter(16);
+      w.u8(MsgType.CURSOR_POS);
+      w.i16(0);
+      w.i16(0);
+      w.bool(false);
+      const msg = Proto.parse(w.toUint8Array());
+      expect(msg.cursorVisible).assertFalse();
+    });
+  });
+
   describe('窗口 id 与保留值', () => {
     it('reserved_ids', 0, () => {
       expect(WindowTopic.DESKTOP).assertEqual(0);
