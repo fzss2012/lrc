@@ -224,3 +224,22 @@ SessionAuth 的 UTF-8 也统一到同一实现，避免同类空串边界。
 没有生成 JVM 桥方法，收到 HostCaps 时抛 `AbstractMethodError` 直接崩溃。修复：监听器显式
 override + 编译参数 `-Xjvm-default=all`；重建 APK 后能力协商正常（日志 `能力协商: Caps(...)`）。
 复测命令：`scripts\verify-pico-device.ps1`（semantic UI 自动连接 + 窗口列表 + 截图 + 摘要）。
+
+### 6.3 Harmony 被控（投屏/协助）真机数据（2026-12-05）
+
+> 设备：HUAWEI Mate 70 Pro+（采集 1316×2832，编码长边上限 1280 → 帧空间 595×1280）；
+> 主控：Windows `lrc-client`（`--managed`，账号模式）；链路：relay_udp（打洞失败自动降级）。
+
+| 指标 | 实测 |
+|---|---|
+| 上线发现 | 心跳 allow/ready=1 后目录 `available`；控制端 allocate 后本机快照出现 pending session |
+| 受管握手 | `/v1/incoming` 200 → REGISTER_OK → 握手 `ok=true managed=true` → `/v1/active` 200 |
+| 能力协商 | ClientCaps `features=0x17e` → HostCaps 回 `VIEW_ONLY`（日志「已回 HostCaps（VIEW_ONLY）」） |
+| 首帧 | 差分 10×20 块，47.8 KB 载荷 / 49.6 KB 帧消息（595×1280） |
+| 发送码率 | 约 1.5–2.0 Mbps（10 fps 目标下） |
+| 主控端显示 | Windows viewer 窗口正常显示 Harmony 屏幕（截图 viewer5.png，颜色/布局正确） |
+| 断开释放 | 关闭 viewer 后目录 `available`（会话行删除）；被控端回到等待下一次连接 |
+| 帧率问题 | 自适应把 fps/质量压到 4 fps/q40：桌面客户端块模式不发 VIDEO_ACK，host 按 0 收到处理；已改为被控端固定 fps/质量（adaptive=false） |
+| 画质限制（重要） | **连续 `screenshot()` 采集会触发 HarmonyOS 屏幕隐私白罩**：采集期间设备整屏泛白（hdc 截图同样泛白，停止采集立即恢复），投屏画面随之发白；首帧/前几秒可能正常。功能链路不受影响，但投屏画质需要换 AVScreenCapture 通路。 |
+
+注：本表是功能联调口径；帧率/延迟/长跑等量化指标等 AVScreenCapture 采集通路接入后再测。

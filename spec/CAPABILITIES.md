@@ -88,9 +88,11 @@ audio_mask：bit0 Opus。
 | Rust desktop（Windows） | 已接 | 已接 | **host C1–C7 已实现（W-A）；客户端选择 UI 未做（不声明 WINDOW_MODE）** | 已有（按 caps 门控） | 已有（按 caps 门控） |
 | Rust Linux（lrc-host-linux / lrc-client-linux） | 待接（Phase 1 主线 C） | 待接 | 未做 | 已有 | 已有 |
 | PICO | 已接 | 不适用 | 客户端已有 + 真机联调待做 | 待做 | 待做 |
-| HarmonyOS | 已接（真机验证 2026-12-05） | 已接（投屏/协助时声明 VIEW_ONLY） | 客户端已有 + **真机窗口模式已验证（C1–C5）** | 待做 | 待做 |
+| HarmonyOS | 已接（真机验证 2026-12-05） | **已接：账号被控上线后回 HostCaps 并声明 VIEW_ONLY（2026-12-05 真机验证）** | 客户端已有 + **真机窗口模式已验证（C1–C5）** | 待做 | 待做 |
 
 > 本表是实施状态，不是协议能力。协议层 0x08/0x09/0x33–0x36 已进 lrc-proto。
+> Harmony 被控（投屏/协助）2026-12-05 真机验证：账号模式上线→控制端连接→受管握手→HostCaps(VIEW_ONLY)
+> →客户端禁用输入→画面投屏；Windows 主控端（lrc-client 受管）验证通过。
 > 移动端不声明视频/音频能力，被控端因此不会启动编码器/音频回环——**不再需要给被控端加 --video off**。
 
 ## 7. 测试用例

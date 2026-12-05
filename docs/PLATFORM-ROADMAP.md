@@ -110,6 +110,10 @@
 - 老客户端连新 host：只块模式、不崩 → ✅（window-probe --legacy 5 项 + Rust 单测）。
 - 新 PICO/Harmony 连新 host：窗口列表→选择→全帧→输入 origin → ✅ Harmony 真机（Mate 70 Pro+）已验证；
   PICO 真机待把设备接入 adb 后按同一脚本复验。
+- **Harmony 被控（投屏/协助）账号模式已实现并真机验证（2026-12-05，原 Phase 1 主线 B 提前完成）**：
+  心跳 allow/ready 上线 → 控制端 allocate → 被控端快照发现 pending → /v1/incoming 领 grant(secret)
+  → 受管握手 → /v1/active → 收 ClientCaps 回 HostCaps(VIEW_ONLY) → 断开 /v1/end 释放；
+  Windows 主控端可观看 Harmony 屏幕（只观看，不做输入注入）。
 - 三端 conformance 全绿 → ✅ Rust + PICO 本机执行；Harmony 依赖 self-hosted CI。
 - 主分支无未提交 WIP → 发布前保持干净（0.2.0-rc.1 提交）。
 
@@ -132,14 +136,14 @@
 
 主线 B：Harmony 投屏/协助
 
-- 稳定 screenshot/AVScreenCapture 采集；VIEW_ONLY 能力位。
+- ~~稳定 screenshot/AVScreenCapture 采集；VIEW_ONLY 能力位~~ ✅ 2026-12-05 先落地 screenshot 采集 + 账号模式被控 + HostCaps VIEW_ONLY（真机验证）；AVScreenCapture/更高帧率留给本轮后续。
 - PC/PICO 观看 Harmony 屏幕；不做全量注入。
 - 验收：8–15fps 稳定；前台常驻；不承诺操作其他应用。
 
 主线 C：窗口 host + 账号/重连
 
 - Windows host 窗口 C1–C7 完整；PICO/Harmony 联调。
-- 账号跨端：Windows/PICO/Harmony 登录→设备列表→allocate→连接→active/disconnected。
+- 账号跨端：Windows/PICO/Harmony 登录→设备列表→allocate→连接→active/disconnected（Harmony 被控侧 active/end 已接通并真机验证；PICO 被控不做）。
 - 断线自动重连、会话恢复 30s。
 - 验收：三端账号流程跑通；窗口切换 ≤300ms（真机口径）。
 

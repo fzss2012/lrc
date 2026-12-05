@@ -129,6 +129,22 @@ export class Caps {
    * 不声明视频/音频（Harmony 视频/音频通道未实现）——被控端据此不启动编码器，
    * 这就是"移动端不再需要给被控端加 --video off"的来源（CAPABILITIES.md §6）。
    */
+  /**
+   * HarmonyOS 被控端能力（投屏/协助）：只声明 VIEW_ONLY + 块编码。
+   *
+   * 客户端收到后应隐藏/禁用键鼠入口；VIEW_ONLY 不参与 caps 交集裁剪（被控端声明即生效）。
+   * 不声明视频/音频：Harmony 被控只做 JPEG/zstd 块投屏。
+   */
+  static mobileHostViewOnly(maxFps: number = 15, maxBlockSize: number = 1280): Caps {
+    return new Caps(
+      FeatureBits.VIEW_ONLY,
+      maxFps,
+      maxBlockSize,
+      CodecBits.BLOCKS,
+      0,
+    );
+  }
+
   static mobileController(maxFps: number = 60, maxBlockSize: number = 64): Caps {
     return new Caps(
       FeatureBits.WINDOW_MODE | FeatureBits.MULTI_DISPLAY | FeatureBits.FRAME_RATE_HINT,
@@ -736,12 +752,22 @@ export class Proto {
     return w.toUint8Array();
   }
 
-  /** HOST_CAPS(0x09)：测试伪造被控端用。 */
+  /** HOST_CAPS(0x09)：被控端能力回应。 */
   static hostCaps(caps: Caps): Uint8Array {
     const w = new ByteWriter(16);
     w.u8(MsgType.HOST_CAPS);
     Proto.writeCaps(w, caps);
     return w.toUint8Array();
+  }
+
+  /** 解析 CLIENT_CAPS / HOST_CAPS 的 10 字节载荷（payload[0] 是消息类型）。 */
+  static readCaps(payload: Uint8Array): Caps | null {
+    if (payload.length < 11) {
+      return null;
+    }
+    const r = new ByteReader(payload);
+    r.u8();
+    return new Caps(r.u32(), r.u16(), r.u16(), r.u8(), r.u8());
   }
 
   // ------------------------------------------------------------------

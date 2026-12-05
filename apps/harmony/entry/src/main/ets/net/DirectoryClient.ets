@@ -167,6 +167,18 @@ export class DirectoryClient {
     return DirectoryClient.decodeGrant(reply);
   }
 
+  /**
+   * 被控端领取本次会话授权（只有 target 能调用）：/v1/incoming。
+   *
+   * 控制端 allocate 后目录里是 pending；被控端在心跳快照里看到 target == 自己的 session
+   * 后调这里拿到 secret/signal/room，再启动 LrcHost（受管会话用 secret 做双向证词）。
+   */
+  async incoming(token: string, sessionId: string): Promise<ConnectionGrant> {
+    const reply = await this.request('incoming',
+      ['token=' + DirectoryClient.escape(token), 'session=' + DirectoryClient.escape(sessionId)]);
+    return DirectoryClient.decodeGrant(reply);
+  }
+
   async active(token: string, sessionId: string, path: string): Promise<void> {
     await this.request('active', [
       'token=' + DirectoryClient.escape(token),

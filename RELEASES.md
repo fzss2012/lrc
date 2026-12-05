@@ -36,6 +36,11 @@
   改用项目纯 UTF-8 实现后恢复，并统一 SessionAuth 的 UTF-8 路径。
 - **修复控制端越权上报**：控制端不应调用目录 active/disconnected（服务端只接受被控端上报，调用会 403）；PICO/Harmony 改为连接后不上报、结束用 end，日志 403 消失。
 - 链路回退复验：Harmony 真机第二次连接打洞失败自动降级 relay_udp，1920×1080 桌面仍 29 fps。
+- **Harmony 被控（投屏/协助）账号模式真机联调通过（2026-12-05）**：心跳 allow/ready 上线 →
+  控制端 allocate → 被控端快照发现 pending → /v1/incoming 领 grant(secret) → 受管握手（managed=true）
+  → /v1/active 上报 → 收到 ClientCaps 后回 HostCaps(VIEW_ONLY) → 断开用 /v1/end 释放占用；
+  Windows 主控端（受管 lrc-client）打开 viewer 正常观看 Harmony 屏幕，目录状态 available→busy→available。
+  新增 4 个 caps 单测（Harmony 单测 44/44）。
 - Harmony 本地单测：40/40 通过（含新增 conformance caps/window/HMAC 向量测试）；本机 DevEco/hvigor 可直接跑。
 - PICO 真机（B3110 / PICO OS 6.3.1）：APK 安装、账号列表、连 Windows host（relay→direct_udp）、caps 协商、1920x1080 桌面 27fps/rtt10ms 通过；
   修复真机崩溃（Kotlin 接口默认方法在匿名对象上抛 AbstractMethodError）。窗口模式复测入口：scripts\verify-pico-device.ps1。
@@ -46,6 +51,9 @@
 ### 未完成 / 下一阶段
 
 - PICO 与真实 lrc-host 的窗口真机联调：账号/建链/caps/桌面推流已真机通过（B3110，direct_udp 27fps rtt10ms），窗口列表→选择→输入 origin 待复测（设备电量耗尽断连，复测脚本已备好）。
+- Harmony 被控只做投屏/协助（VIEW_ONLY，不做输入注入）；采集仍为 screenshot 单帧 10fps，未做长跑/弱网；自适应码率临时关闭（桌面客户端块模式不发 VIDEO_ACK）。
+- **Harmony 被控画质**：连续 screenshot() 采集会触发系统屏幕隐私白罩（设备整屏泛白→投屏发白，停止采集恢复），
+  功能链路正常但画质不可用；需要 AVScreenCapture 通路（下一轮主线 B）。
 - Harmony 真机只做了单次窗口/桌面会话采样（1080p 下 23–33 fps），未做 30 分钟长跑与弱网/重连；CI 的 Harmony 单测仍走 self-hosted（本机 DevEco 已可手动执行）。
 - Linux 被控端（lrc-host-linux）暂未接 caps/窗口模式：Phase 0 只要求 Windows 被控端；Phase 1 主线 C 补齐。
 - 媒体加密、发布签名仍在 Phase 3（见路线图 §9 决策门 G2）。

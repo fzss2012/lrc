@@ -11,7 +11,8 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { image } from '@kit.ImageKit';
 import { AccountPrefs, SavedAccount } from '../net/AccountPrefs';
 import {
-  ConnectionGrant, Device, DirectoryClient, DirectoryException, DirectoryReport, DirectorySnapshot
+  ConnectionGrant, Device, DirectoryClient, DirectoryException, DirectoryReport, DirectorySession,
+  DirectorySnapshot
 } from '../net/DirectoryClient';
 import { DeviceCatalog } from '../net/DeviceCatalog';
 import { Endpoint } from '../net/PathSelector';
@@ -98,12 +99,12 @@ class PageHostListener implements HostListener {
     this.page.onHostStatus(text);
   }
 
-  onPeerConnected(peer: string): void {
-    this.page.onHostPeer(peer, true);
+  onPeerConnected(peer: string, path: string): void {
+    this.page.onHostPeer(peer, true, path);
   }
 
   onPeerGone(reason: string): void {
-    this.page.onHostPeer('', false);
+    this.page.onHostPeer('', false, '');
   }
 
   onFrameStats(fps: number, kbps: number, width: number, height: number): void {
@@ -177,10 +178,24 @@ struct Index {
   @State hostQuality: string = '55';
   /** true = 块级差分 + zstd 无损（静止 0 字节）；false = 整帧 MJPEG。 */
   @State hostBlockDiff: boolean = true;
+  // ---- 账号模式被控（目录驱动上线 / 被连接；2026-12-05）----
+  /** true = 心跳上报 allow=1，其它端可在设备列表看到本机「可连接」。 */
+  @State hostAllow: boolean = false;
+  /** 采集权限已就绪（心跳 ready）。 */
+  @State hostReady: boolean = false;
+  @State hostGrantText: string = '';
+  /** 直连（调试）参数折叠开关。 */
+  @State hostDebugOpen: boolean = false;
 
   private host: LrcHost | null = null;
   private hostSink: AccessibilityInputSink = new AccessibilityInputSink();
   private hostListener: PageHostListener = new PageHostListener(this);
+  /** 账号模式下当前被控会话（目录 grant id / 链路 path）。 */
+  private hostSessionId: string = '';
+  private hostSessionPath: string = '';
+  private incomingBusy: boolean = false;
+  private lastIncomingId: string = '';
+  private lastIncomingAt: number = 0;
 
   private prefs: AccountPrefs | null = null;
   private client: DirectoryClient = new DirectoryClient();
@@ -352,6 +367,9 @@ struct Index {
   }
 
   private async doLogout(): Promise<void> {
+    if (this.hostRunning || this.host !== null) {
+      await this.stopHost();
+    }
     this.stopHeartbeat();
     this.closeSession('退出登录');
     const token = this.token;
@@ -398,8 +416,12 @@ struct Index {
     this.heartbeatBusy = true;
     try {
       const report = new DirectoryReport();
-      report.allow = false;
-      report.ready = false;
+      // 账号模式被控：allow/ready 让本机在其它端显示「可连接」；
+      // active_session/active_path 让目录把会话标成 active（被控端才是唯一合法上报方）。
+      report.allow = this.hostAllow;
+      report.ready = this.hostAllow && this.hostReady;
+      report.activeSession = this.hostSessionId;
+      report.activePath = this.hostSessionPath;
       const snap: DirectorySnapshot = await this.client.heartbeat(this.token, report);
       const self = (this.saved === null ? '' : this.saved.deviceId);
       const others: Device[] = [];
@@ -411,6 +433,9 @@ struct Index {
       this.deviceList = others;
       this.lastDevicesAt = Date.now();
       this.errorText = '';
+      if (this.hostAllow) {
+        this.acceptIncoming(snap);
+      }
     } catch (e) {
       const err = e as DirectoryException;
       LrcLog.e('heartbeat: 失败 kind=' + err.kind + ' msg=' + err.message);
@@ -535,10 +560,50 @@ struct Index {
     }
   }
 
+  /**
+   * 开始被控。
+   *
+   * 已登录（账号模式）走目录驱动：心跳 allow=1 → 其它端在设备列表看到「可连接」→
+   * 主控端 allocate 后本机在快照里看到 pending session → /v1/incoming 领 grant(secret)
+   * → 带 secret 启动 LrcHost（VIEW_ONLY 投屏）。未登录时回退到手动直连（调试）。
+   */
   private async startHost(): Promise<void> {
     if (this.hostRunning) {
       return;
     }
+    if (this.token.length > 0 && this.saved !== null) {
+      await this.startHostAccount();
+      return;
+    }
+    await this.startHostDirect();
+  }
+
+  /** 账号模式被控：上线（心跳 allow=1）后由目录快照驱动接受连接。 */
+  private async startHostAccount(): Promise<void> {
+    this.hostError = '';
+    this.hostInputText = '';
+    this.hostStatus = '申请屏幕采集权限…';
+    const granted = await this.requestCapturePermission();
+    if (!granted) {
+      this.hostError = '未授予「屏幕采集」权限，无法被控';
+      return;
+    }
+    this.hostAllow = true;
+    this.hostReady = true;
+    this.hostRunning = true;
+    this.hostPeerText = '';
+    this.hostStatsText = '';
+    this.hostGrantText = '';
+    this.hostSessionId = '';
+    this.hostSessionPath = '';
+    this.hostStatus = '已上线账号被控，等待主控端…';
+    LrcLog.i('host: 账号模式被控上线（allow/ready=1）');
+    // 立即心跳一次，让目录尽快把本机标成「可连接」
+    this.tickHeartbeat();
+  }
+
+  /** 手动直连被控（调试用；不经过账号目录，对端用密码握手）。 */
+  private async startHostDirect(): Promise<void> {
     this.hostError = '';
     this.hostInputText = '';
     const granted = await this.requestCapturePermission();
@@ -560,35 +625,155 @@ struct Index {
     config.fps = Number.isNaN(fps) ? 10 : fps;
     config.quality = Number.isNaN(quality) ? 55 : quality;
     config.useBlockDiff = this.hostBlockDiff;
+    config.adaptive = false;
     const host = new LrcHost(config, this.hostListener, this.hostSink);
     this.host = host;
     this.hostRunning = true;
-    this.hostStatus = '正在启动被控…';
+    this.hostStatus = '正在启动被控（直连调试）…';
     host.start();
   }
 
-  private stopHost(): void {
-    const host = this.host;
-    this.host = null;
+  private async stopHost(): Promise<void> {
+    const wasAccount = this.hostAllow;
+    const sessionId = this.hostSessionId;
+    this.hostAllow = false;
+    this.hostReady = false;
+    this.hostSessionId = '';
+    this.hostSessionPath = '';
+    this.hostGrantText = '';
+    this.stopHostSession('用户停止被控');
     this.hostRunning = false;
     this.hostPeerText = '';
     this.hostStatsText = '';
     this.hostAdaptiveText = '';
     this.hostStatus = '已停止被控';
+    if (wasAccount) {
+      // 立刻心跳一次：allow=0 会让目录删除 target=本机的会话（释放占用）
+      this.tickHeartbeat();
+      LrcLog.i('host: 账号模式被控下线');
+    }
+    if (sessionId.length > 0 && this.token.length > 0) {
+      try {
+        await this.client.end(this.token, sessionId);
+      } catch (e) {
+        // 会话可能已被主控端结束，忽略
+      }
+    }
+  }
+
+  /** 停掉当前 LrcHost 实例（账号模式下保持 hostAllow，继续等下一次 incoming）。 */
+  private stopHostSession(reason: string): void {
+    const host = this.host;
+    this.host = null;
     if (host !== null) {
+      LrcLog.i('host: 停止会话（' + reason + '）');
       host.stop();
     }
+  }
+
+  /** 心跳快照里看到 target=自己的 pending 会话 → /v1/incoming 领授权 → 启动被控。 */
+  private acceptIncoming(snap: DirectorySnapshot): void {
+    if (!this.hostAllow || this.incomingBusy || this.token.length === 0) {
+      return;
+    }
+    if (this.hostSessionId.length > 0) {
+      return; // 同一时间只服务一个主控端
+    }
+    const self = this.saved === null ? '' : this.saved.deviceId;
+    if (self.length === 0) {
+      return;
+    }
+    let pending: DirectorySession | null = null;
+    for (const s of snap.sessions) {
+      if (s.targetId === self) {
+        pending = s;
+        break;
+      }
+    }
+    if (pending === null) {
+      return;
+    }
+    // 同一会话失败后 3 秒内不重复领取，避免打爆目录
+    if (pending.id === this.lastIncomingId && Date.now() - this.lastIncomingAt < 3000) {
+      return;
+    }
+    this.lastIncomingId = pending.id;
+    this.lastIncomingAt = Date.now();
+    this.incomingBusy = true;
+    this.hostStatus = '收到主控端连接授权，准备被控…';
+    this.client.incoming(this.token, pending.id).then((grant: ConnectionGrant) => {
+      this.incomingBusy = false;
+      this.startHostGrant(grant);
+    }).catch((e: BusinessError) => {
+      this.incomingBusy = false;
+      LrcLog.w('host: incoming 领取授权失败 ' + e.message);
+      this.hostStatus = '领取连接授权失败：' + e.message;
+    });
+  }
+
+  /** 用目录 grant 启动受管被控会话（secret 做双向证词，只服务授权里的房间）。 */
+  private startHostGrant(grant: ConnectionGrant): void {
+    if (!this.hostAllow || this.hostSessionId.length > 0) {
+      return;
+    }
+    this.hostSessionId = grant.id;
+    this.hostSessionPath = '';
+    this.hostGrantText = '授权已领取（session=' + grant.id.substring(0, 8) + '…），建立链路…';
+    this.hostError = '';
+    const fps = Number.parseInt(this.hostFps, 10);
+    const quality = Number.parseInt(this.hostQuality, 10);
+    const config = new HostConfig();
+    config.signal = grant.signal.length > 0 ? grant.signal : DirectoryClient.DEFAULT_SIGNAL;
+    config.room = grant.room;
+    config.secret = grant.secret;
+    config.password = '';
+    config.fps = Number.isNaN(fps) ? 10 : Math.max(1, Math.min(30, fps));
+    config.quality = Number.isNaN(quality) ? 55 : Math.max(20, Math.min(90, quality));
+    config.useBlockDiff = this.hostBlockDiff;
+    // 桌面主控端在块模式下不发 VIDEO_ACK，自适应会把 fps/质量一路压到下限；
+    // 投屏场景先用固定 fps/质量（等比稳定），等客户端补 ACK 再开自适应。
+    config.adaptive = false;
+    const host = new LrcHost(config, this.hostListener, this.hostSink);
+    this.host = host;
+    this.hostRunning = true;
+    this.hostStatus = '主控端已申请连接，建立会话…';
+    LrcLog.i('host: 领取授权 session=' + grant.id + ' room=' + grant.room + ' signal=' + config.signal);
+    host.start();
   }
 
   onHostStatus(text: string): void {
     this.hostStatus = text;
   }
 
-  onHostPeer(peer: string, connected: boolean): void {
-    this.hostPeerText = connected ? peer : '';
-    if (!connected) {
-      this.hostStatus = '主控端已断开，等待重连…';
+  onHostPeer(peer: string, connected: boolean, path: string): void {
+    if (connected) {
+      this.hostPeerText = peer;
+      this.hostSessionPath = path;
+      this.hostGrantText = '主控端在线 · ' + path;
+      this.hostStatus = '主控端已连接（' + path + '，仅观看/协助）';
+      const sid = this.hostSessionId;
+      if (sid.length > 0 && this.token.length > 0) {
+        this.client.active(this.token, sid, path).catch((e: BusinessError) => {
+          LrcLog.w('host: 上报 active 失败 ' + e.message);
+        });
+      }
+      return;
     }
+    // 断开：释放目录占用（target 可以 end），停掉本实例，但保持 hostAllow 等下一次连接
+    const sid = this.hostSessionId;
+    this.hostPeerText = '';
+    this.hostSessionPath = '';
+    this.hostGrantText = '';
+    this.hostStatus = this.hostAllow ? '主控端已断开，等待下一次连接…' : '主控端已断开';
+    if (sid.length > 0 && this.token.length > 0) {
+      this.client.end(this.token, sid).catch((e: BusinessError) => {
+        LrcLog.w('host: 释放会话失败 ' + e.message);
+      });
+    }
+    this.hostSessionId = '';
+    this.stopHostSession('主控端断开');
+    this.hostStatsText = '';
+    this.hostAdaptiveText = '';
   }
 
   onHostStats(fps: number, kbps: number, width: number, height: number): void {
@@ -940,7 +1125,7 @@ struct Index {
         }
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
-        Button(this.hostRunning ? '停止' : '开始被控')
+        Button(this.hostRunning ? '停止被控' : (this.token.length > 0 ? '允许被控' : '开始被控'))
           .height(34).fontSize(13)
           .backgroundColor(this.hostRunning ? '#DA3633' : '#238636')
           .onClick(() => {
@@ -956,39 +1141,18 @@ struct Index {
       .backgroundColor('#161B22')
       .borderRadius(10)
 
-      Text('信令地址').fontSize(12).fontColor('#8B949E').width('100%')
-      TextInput({ text: this.hostSignal }).width('100%').height(40)
-        .backgroundColor('#161B22').fontColor('#E6EDF3').enabled(!this.hostRunning)
-        .onChange((v: string) => {
-          this.hostSignal = v;
-        })
-      Row({ space: 8 }) {
-        TextInput({ text: this.hostRoom }).width('48%').height(40).type(InputType.Number)
-          .backgroundColor('#161B22').fontColor('#E6EDF3').enabled(!this.hostRunning)
-          .onChange((v: string) => {
-            this.hostRoom = v;
-          })
-        TextInput({ text: this.hostPassword }).width('48%').height(40).type(InputType.Password)
-          .backgroundColor('#161B22').fontColor('#E6EDF3').enabled(!this.hostRunning)
-          .onChange((v: string) => {
-            this.hostPassword = v;
-          })
+      if (this.token.length > 0) {
+        Text('账号模式：开启后，同账号的 Windows/PICO 主控端可在设备列表里连接本机。')
+          .fontSize(12).fontColor('#8B949E').width('100%')
+        Text('能力声明 VIEW_ONLY（投屏/协助）：对端只能看屏，键鼠入口不显示。')
+          .fontSize(12).fontColor('#8B949E').width('100%')
+      } else {
+        Text('未登录账号：当前只能用下方「直连（调试）」手动连接。')
+          .fontSize(12).fontColor('#8B949E').width('100%')
       }
-      .width('100%')
-      Row({ space: 8 }) {
-        TextInput({ text: this.hostFps }).width('48%').height(40).type(InputType.Number)
-          .backgroundColor('#161B22').fontColor('#E6EDF3').enabled(!this.hostRunning)
-          .onChange((v: string) => {
-            this.hostFps = v;
-          })
-        TextInput({ text: this.hostQuality }).width('48%').height(40).type(InputType.Number)
-          .backgroundColor('#161B22').fontColor('#E6EDF3').enabled(!this.hostRunning)
-          .onChange((v: string) => {
-            this.hostQuality = v;
-          })
+      if (this.hostGrantText.length > 0) {
+        Text(this.hostGrantText).fontSize(12).fontColor('#58A6FF').width('100%')
       }
-      .width('100%')
-
       if (this.hostStatus.length > 0) {
         Text(this.hostStatus).fontSize(12).fontColor('#8B949E').width('100%')
       }
@@ -998,7 +1162,7 @@ struct Index {
       if (this.hostAdaptiveText.length > 0) {
         Text(this.hostAdaptiveText).fontSize(12).fontColor('#58A6FF').width('100%')
       }
-      if (this.hostInputText.length > 0) {
+      if (this.hostDebugOpen && this.hostInputText.length > 0) {
         Text('远端输入：' + this.hostInputText).fontSize(12).fontColor('#58A6FF').width('100%')
       }
       if (this.hostError.length > 0) {
@@ -1013,9 +1177,61 @@ struct Index {
         Text('块级差分 + zstd 无损（静止 0 字节，只传变化块）').fontSize(12).fontColor('#8B949E')
       }
       .width('100%')
-      Text(this.a11yHint())
-        .fontSize(11).fontColor(AccessibilityBridge.isReady() ? '#3FB950' : '#484F58').width('100%')
+
+      Row() {
+        Text(this.hostDebugOpen ? '▾ 直连（调试）' : '▸ 直连（调试）').fontSize(13).fontColor('#8B949E')
+      }
+      .width('100%')
+      .onClick(() => {
+        this.hostDebugOpen = !this.hostDebugOpen;
+      })
+      if (this.hostDebugOpen) {
+        Text('信令地址').fontSize(12).fontColor('#8B949E').width('100%')
+        TextInput({ text: this.hostSignal }).width('100%').height(40)
+          .backgroundColor('#161B22').fontColor('#E6EDF3').enabled(!this.hostRunning)
+          .onChange((v: string) => {
+            this.hostSignal = v;
+          })
+        Row({ space: 8 }) {
+          TextInput({ text: this.hostRoom }).width('48%').height(40).type(InputType.Number)
+            .backgroundColor('#161B22').fontColor('#E6EDF3').enabled(!this.hostRunning)
+            .onChange((v: string) => {
+              this.hostRoom = v;
+            })
+          TextInput({ text: this.hostPassword }).width('48%').height(40).type(InputType.Password)
+            .backgroundColor('#161B22').fontColor('#E6EDF3').enabled(!this.hostRunning)
+            .onChange((v: string) => {
+              this.hostPassword = v;
+            })
+        }
+        .width('100%')
+        Row({ space: 8 }) {
+          TextInput({ text: this.hostFps }).width('48%').height(40).type(InputType.Number)
+            .backgroundColor('#161B22').fontColor('#E6EDF3').enabled(!this.hostRunning)
+            .onChange((v: string) => {
+              this.hostFps = v;
+            })
+          TextInput({ text: this.hostQuality }).width('48%').height(40).type(InputType.Number)
+            .backgroundColor('#161B22').fontColor('#E6EDF3').enabled(!this.hostRunning)
+            .onChange((v: string) => {
+              this.hostQuality = v;
+            })
+        }
+        .width('100%')
+        Button('开始直连被控')
+          .width('100%').height(40).fontSize(13)
+          .backgroundColor('#1F6FEB')
+          .enabled(!this.hostRunning)
+          .onClick(() => {
+            this.startHostDirect();
+          })
+      }
+      Text(this.token.length > 0 ? '仅观看：账号模式已声明 VIEW_ONLY，远端输入会被客户端丢弃。' : this.a11yHint())
         .fontSize(11).fontColor('#484F58').width('100%')
+      if (this.hostDebugOpen) {
+        Text(this.a11yHint()).fontSize(11)
+          .fontColor(AccessibilityBridge.isReady() ? '#3FB950' : '#484F58').width('100%')
+      }
       Blank()
     }
     .width('100%')

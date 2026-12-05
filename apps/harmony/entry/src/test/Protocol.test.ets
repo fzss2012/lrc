@@ -9,6 +9,7 @@
  */
 import { describe, it, expect } from '@ohos/hypium';
 import { ByteReader, ByteWriter, ProtocolException } from '../main/ets/net/Wire';
+import { Caps, CodecBits, FeatureBits, Proto } from '../main/ets/net/Proto';
 import { UdpConst, UdpWire } from '../main/ets/net/UdpWire';
 import { RelayEnvelope } from '../main/ets/net/RelayEnvelope';
 import { BlockDiff } from '../main/ets/net/BlockDiff';
@@ -213,6 +214,46 @@ export default function protocolTest() {
       const bgra = BlockDiff.toBgraBlock(rgba, 2, 1, 1, 1, 1);
       expect(bgra[0]).assertEqual(3); // B
       expect(bgra[2]).assertEqual(1); // R
+    });
+  });
+
+  describe('能力协商（账号被控 VIEW_ONLY）', () => {
+    it('mobile_host_declares_view_only', 0, () => {
+      const caps = Caps.mobileHostViewOnly(30, 1280);
+      expect(caps.viewOnly()).assertTrue();
+      expect(caps.windowMode()).assertFalse();
+      expect(caps.audioOpus()).assertFalse();
+      expect(caps.preferredVideoCodec()).assertEqual(0);
+      expect(caps.codecMask).assertEqual(CodecBits.BLOCKS);
+      expect(caps.features).assertEqual(FeatureBits.VIEW_ONLY);
+    });
+
+    it('host_caps_roundtrip', 0, () => {
+      const caps = Caps.mobileHostViewOnly(15, 1280);
+      const msg = Proto.hostCaps(caps);
+      expect(msg[0]).assertEqual(0x09);
+      expect(msg.length).assertEqual(11);
+      const parsed = Proto.readCaps(msg);
+      expect(parsed === null).assertFalse();
+      const got = parsed as Caps;
+      expect(got.features).assertEqual(caps.features);
+      expect(got.maxFps).assertEqual(caps.maxFps);
+      expect(got.maxBlockSize).assertEqual(caps.maxBlockSize);
+      expect(got.codecMask).assertEqual(caps.codecMask);
+      expect(got.audioMask).assertEqual(caps.audioMask);
+      expect(got.viewOnly()).assertTrue();
+    });
+
+    it('read_caps_rejects_short_payload', 0, () => {
+      expect(Proto.readCaps(new Uint8Array([0x08])) === null).assertTrue();
+      expect(Proto.readCaps(new Uint8Array(0)) === null).assertTrue();
+    });
+
+    it('mobile_controller_has_no_view_only', 0, () => {
+      const caps = Caps.mobileController(60);
+      expect(caps.viewOnly()).assertFalse();
+      expect(caps.windowMode()).assertTrue();
+      expect(caps.supports(FeatureBits.FRAME_RATE_HINT)).assertTrue();
     });
   });
 }

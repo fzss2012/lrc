@@ -17,7 +17,7 @@ import { ByteReader, ByteWriter } from './Wire';
 import { Endpoint } from './PathSelector';
 import { LinkDeadException, NetAddr, UdpLink } from './UdpLink';
 import { Packet, RelayErrorKind, RelayException, RelayMsg, RelayType, UdpSession } from './RelayClient';
-import { BlockEntry, CodecTag, InputEvent, MsgType, Proto, ServerHello } from './Proto';
+import { BlockEntry, Caps, CodecBits, CodecTag, FeatureBits, InputEvent, MsgType, Proto, ServerHello } from './Proto';
 import { SessionAuth } from './SessionAuth';
 import { ScreenCapture } from './ScreenCapture';
 import { InputSink } from './InputInjector';
@@ -50,7 +50,8 @@ export class HostConfig {
 
 export interface HostListener {
   onStatus(text: string): void;
-  onPeerConnected(peer: string): void;
+  /** 主控端已通过鉴权；path = direct_udp / relay_udp（账号模式用来上报 active）。 */
+  onPeerConnected(peer: string, path: string): void;
   onPeerGone(reason: string): void;
   onFrameStats(fps: number, kbps: number, width: number, height: number): void;
   /** 自适应码率状态（"自动：8fps / q55 · 客户端 ~1200kbps"）。 */
@@ -141,6 +142,9 @@ export class LrcHost {
   private lastReportedFps: number = 0;
   private needFull: boolean = true;
   private targetFps: number = 15;
+  /** 客户端能力（CLIENT_CAPS）；收到后才回 HOST_CAPS（CAPABILITIES.md §1）。 */
+  private clientCaps: Caps | null = null;
+  private capsSent: boolean = false;
   /** 与 SERVER_HELLO 一致的实际帧空间（缩放后的采集尺寸），FRAME_RATE 变更时不能丢。 */
   private frameW: number = 0;
   private frameH: number = 0;
@@ -299,7 +303,7 @@ export class LrcHost {
       link.start();
       LrcLog.i('host: 链路就绪 punched=' + punched + ' peer=' + peer.key());
       this.listener.onStatus(punched ? '链路：UDP 直连' : '链路：UDP 中继');
-      await this.serve(link);
+      await this.serve(link, punched ? 'direct_udp' : 'relay_udp');
     } finally {
       if (this.session !== null) {
         this.session.closeQuietly();
@@ -335,7 +339,7 @@ export class LrcHost {
   // 服务端握手 + 推流
   // ------------------------------------------------------------------
 
-  private async serve(link: UdpLink): Promise<void> {
+  private async serve(link: UdpLink, path: string): Promise<void> {
     // 帧空间必须与 SERVER_HELLO 的宽高一致，否则客户端会按 CAPTURE_RECT/视口把整帧丢掉。
     // 采集带缩放，所以这里先探一帧拿**实际输出尺寸**，拿不到再按显示尺寸换算。
     const display = this.displaySize();
@@ -411,7 +415,9 @@ export class LrcHost {
       this.clientRxBytes = 0;
       this.lastClientRxBytes = 0;
       this.adaptAt = 0;
-      this.listener.onPeerConnected(peerLabel);
+      this.clientCaps = null;
+      this.capsSent = false;
+      this.listener.onPeerConnected(peerLabel, path);
       this.listener.onStatus('已被主控：' + screen[0] + '×' + screen[1]);
       this.queue.clear();
       this.startFrames(link, screen[0], screen[1]);
@@ -459,6 +465,17 @@ export class LrcHost {
       } else if (type === MsgType.REQUEST_FULL) {
         this.needFull = true;
         this.encoder.requestFull();
+      } else if (type === MsgType.CLIENT_CAPS) {
+        // 只在收到 ClientCaps 后回 HostCaps（老客户端不发，新被控端不主动发）。
+        const caps = Proto.readCaps(payload);
+        if (caps !== null && !this.capsSent) {
+          this.clientCaps = caps;
+          this.capsSent = true;
+          link.sendMessage(Proto.hostCaps(this.hostCaps()));
+          LrcLog.i('host: 收到 ClientCaps features=0x' + caps.features.toString(16) +
+            '，已回 HostCaps（VIEW_ONLY）');
+          this.listener.onStatus('主控端能力已协商（仅观看/协助）');
+        }
       } else if (type === MsgType.FRAME_RATE) {
         const r = new ByteReader(payload);
         r.u8();
@@ -476,6 +493,17 @@ export class LrcHost {
       }
       this.reportStats();
     }
+  }
+
+  /** 被控端能力声明：只投屏/协助（VIEW_ONLY），块编码，无视频/音频。 */
+  private hostCaps(): Caps {
+    return new Caps(
+      FeatureBits.VIEW_ONLY,
+      Math.max(1, Math.min(60, this.config.maxFps)),
+      Math.max(1, this.config.maxLongSide),
+      CodecBits.BLOCKS,
+      0,
+    );
   }
 
   private displaySize(): number[] {
