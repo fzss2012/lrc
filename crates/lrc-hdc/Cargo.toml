@@ -1,0 +1,31 @@
+[package]
+name = "lrc-hdc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "HDC 远控通道（Windows → HarmonyOS）：HdcBridge / VideoClient / InputClient"
+
+[[bin]]
+name = "lrc-hdc-viewer"
+path = "src/bin/lrc-hdc-viewer.rs"
+
+[[bin]]
+name = "lrc-hdc"
+path = "src/bin/lrc-hdc.rs"
+
+[dependencies]
+lrc-video.workspace = true
+lrc-render.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+log.workspace = true
+env_logger.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+md-5 = "0.10"
+h2 = "0.4"
+http = "1"
+bytes = "1"
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
+windows = { workspace = true }
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }

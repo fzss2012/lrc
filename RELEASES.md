@@ -4,6 +4,17 @@
 > 应用版本 desktop-v0.x / pico-v0.x / harmony-v0.x；构建产物走 GitHub Releases，不入库。
 > 打包命令：scripts/release.ps1（同时生成 VERSION.txt / SHA256SUMS / RELEASE-<ver>.md）。
 
+## 未发布（HDC 远控通道，2026-12-05）
+
+- 协议版本：不变（v1；HDC 远控独立于 lrc-proto，不新增消息、不改 PROTO_VERSION）
+- 影响：新增 crates/lrc-hdc（HdcBridge / VideoClient / InputClient）+ 面板「HDC 远控」入口
+- 真机链路验证：PLA-AL10 / HarmonyOS 7.0.0.111 / uitest 7.0.0.1 / 无线调试
+  - 视频：server 变体 libscrcpy_server_unix_6.8 起流，gRPC onStart → Annex-B → H.264 解码首帧 1316×2832 BGRA
+  - 输入：uitest agent 1.2.3（unix uitest_socket）touch JSON-RPC + uinput Home 生效
+  - 错误码/清理/重连/静态画面不误判已接入规范 §3/§4/§7
+- 华为 hosScrcpy/hdc 组件不随仓库分发（规范 §10，仅限个人研究）；运行时从本机组件目录/jar 发现
+- 实现与验收细节：docs/HDC-REMOTE-IMPLEMENTATION.md
+
 ## 0.2.0-rc.1（Phase 0 地基收口）
 
 - 协议版本：v1（PROTO_VERSION=1；ClientCaps 0x08 / HostCaps 0x09 是能力追加，不升版本）
