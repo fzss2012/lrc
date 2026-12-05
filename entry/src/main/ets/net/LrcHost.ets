@@ -36,6 +36,14 @@ export class HostConfig {
   useBlockDiff: boolean = true;
   /** zstd 压缩级别 1..19。 */
   zstdLevel: number = 3;
+  /** true = 按客户端 ACK 反馈自动调 fps/质量。 */
+  adaptive: boolean = true;
+  /** 自适应下 fps 的上下限。 */
+  minFps: number = 4;
+  maxFps: number = 30;
+  /** 自适应下 JPEG 质量的上下限（仅整帧 MJPEG 路径生效）。 */
+  minQuality: number = 40;
+  maxQuality: number = 80;
   /** 受管会话（账号模式）下由目录下发；非空即校验 controller 证词。 */
   secret: string | null = null;
 }
@@ -45,6 +53,8 @@ export interface HostListener {
   onPeerConnected(peer: string): void;
   onPeerGone(reason: string): void;
   onFrameStats(fps: number, kbps: number, width: number, height: number): void;
+  /** 自适应码率状态（"自动：8fps / q55 · 客户端 ~1200kbps"）。 */
+  onAdaptive(text: string): void;
   onInputText(text: string): void;
   onError(text: string): void;
 }
@@ -118,6 +128,14 @@ export class LrcHost {
   private frameCount: number = 0;
   private frameBytes: number = 0;
   private idleFrames: number = 0;
+  // ---- 自适应码率 ----
+  private clientRxBytes: number = 0;
+  private lastClientRxBytes: number = 0;
+  private lastClientRxAt: number = 0;
+  private clientRxBps: number = 0;
+  private adaptFps: number = 10;
+  private adaptQuality: number = 55;
+  private adaptAt: number = 0;
   private statsAt: number = 0;
   private lastReportedFps: number = 0;
   private needFull: boolean = true;
@@ -385,6 +403,12 @@ export class LrcHost {
 
       this.serving = true;
       this.encoder.reset();
+      this.adaptFps = this.targetFps;
+      this.adaptQuality = this.config.quality;
+      this.lastClientRxAt = 0;
+      this.clientRxBytes = 0;
+      this.lastClientRxBytes = 0;
+      this.adaptAt = 0;
       this.listener.onPeerConnected(peerLabel);
       this.listener.onStatus('已被主控：' + screen[0] + '×' + screen[1]);
       this.queue.clear();
@@ -440,7 +464,13 @@ export class LrcHost {
         this.targetFps = Math.max(1, Math.min(60, fps));
         this.restartFrameTimer();
       } else if (type === MsgType.VIDEO_ACK) {
-        // 客户端确认；块差分/自适应码率接入后在这里统计
+        // VIDEO_ACK(seq u32, recvBytes u64)：客户端累计收到的字节数，用来估下行速率
+        if (payload.length >= 13) {
+          const r = new ByteReader(payload);
+          r.u8();
+          r.u32();
+          this.clientRxBytes = r.u64();
+        }
       }
       this.reportStats();
     }
@@ -494,7 +524,7 @@ export class LrcHost {
         await this.sendDiffFrame(link, width, height);
         return;
       }
-      const frame = await this.capture.capture(this.config.quality, this.config.maxLongSide);
+      const frame = await this.capture.capture(this.adaptQuality, this.config.maxLongSide);
       if (frame === null) {
         this.listener.onError(this.capture.errorText());
         return;
@@ -562,6 +592,58 @@ export class LrcHost {
     this.frameBytes += msg.length;
   }
 
+  /**
+   * 自适应码率：按「客户端实际收到多少」而不是「我们发了多少」来调。
+   * 链路好 → 逐步升 fps（上限 maxFps）；客户端收得比我们发的少 → 降 fps/质量。
+   */
+  private adapt(sentKbps: number, now: number): void {
+    if (!this.config.adaptive) {
+      return;
+    }
+    // 客户端速率（2 秒窗口）
+    if (this.lastClientRxAt === 0) {
+      this.lastClientRxAt = now;
+      this.lastClientRxBytes = this.clientRxBytes;
+      this.adaptAt = now;
+      return;
+    }
+    const dt = now - this.lastClientRxAt;
+    if (dt >= 2000) {
+      this.clientRxBps = Math.round(((this.clientRxBytes - this.lastClientRxBytes) * 8) / dt);
+      this.lastClientRxBytes = this.clientRxBytes;
+      this.lastClientRxAt = now;
+    }
+    if (now - this.adaptAt < 3000) {
+      return;
+    }
+    this.adaptAt = now;
+    const sentBps = sentKbps * 1000;
+    let nextFps = this.adaptFps;
+    let nextQuality = this.adaptQuality;
+    const rxRatio = sentBps > 0 ? this.clientRxBps / sentBps : 1;
+    if (sentBps > 0 && rxRatio < 0.7) {
+      // 客户端只收到不到 70%：降
+      nextFps = Math.max(this.config.minFps, Math.round(this.adaptFps * 0.7));
+      nextQuality = Math.max(this.config.minQuality, this.adaptQuality - 8);
+    } else if (sentBps > 0 && rxRatio > 0.9 && this.adaptFps < this.config.maxFps) {
+      // 收得接近发得：升
+      nextFps = Math.min(this.config.maxFps, this.adaptFps + 2);
+      nextQuality = Math.min(this.config.maxQuality, this.adaptQuality + 2);
+    }
+    const fpsChanged = nextFps !== this.adaptFps;
+    this.adaptFps = nextFps;
+    this.adaptQuality = nextQuality;
+    if (fpsChanged) {
+      this.targetFps = nextFps;
+      this.restartFrameTimer();
+    }
+    const rxKbps = Math.round(this.clientRxBps / 1000);
+    LrcLog.i('host: 自适应 fps=' + this.adaptFps + ' quality=' + this.adaptQuality +
+      ' 发送=' + sentKbps + 'kbps 客户端收到≈' + rxKbps + 'kbps ratio=' + rxRatio.toFixed(2));
+    this.listener.onAdaptive('自动：' + this.adaptFps + 'fps / q' + this.adaptQuality +
+      ' · 客户端 ≈' + rxKbps + 'kbps');
+  }
+
   private reportStats(): void {
     const now = Date.now();
     if (now - this.statsAt < 1000) {
@@ -571,12 +653,14 @@ export class LrcHost {
     const fps = Math.round((this.frameCount * 1000) / elapsed);
     const kbps = Math.round((this.frameBytes * 8) / elapsed);
     this.lastReportedFps = fps;
+    const sentKbps = kbps;
     this.frameCount = 0;
     this.frameBytes = 0;
     this.idleFrames = 0;
     this.statsAt = now;
     const size = this.displaySize();
     this.listener.onFrameStats(fps, kbps, size[0], size[1]);
+    this.adapt(sentKbps, now);
   }
 
   private closeLink(): void {

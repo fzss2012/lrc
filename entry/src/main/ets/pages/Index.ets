@@ -19,9 +19,10 @@ import { InputEvent, ServerHello } from '../net/Proto';
 import { LrcSession, SessionListener } from '../net/LrcSession';
 import { ScreenBuffer } from '../net/ScreenBuffer';
 import { HostConfig, HostListener, LrcHost } from '../net/LrcHost';
-import { NullInputSink } from '../net/InputInjector';
+import { AccessibilityInputSink, NullInputSink } from '../net/InputInjector';
 import { abilityAccessCtrl, Permissions } from '@kit.AbilityKit';
 import { LrcLog } from '../net/LrcLog';
+import { AccessibilityBridge } from '../net/AccessibilityBridge';
 
 const HEARTBEAT_MS: number = 10000;
 
@@ -104,6 +105,10 @@ class PageHostListener implements HostListener {
     this.page.onHostStats(fps, kbps, width, height);
   }
 
+  onAdaptive(text: string): void {
+    this.page.onHostAdaptive(text);
+  }
+
   onInputText(text: string): void {
     this.page.onHostInput(text);
   }
@@ -148,6 +153,7 @@ struct Index {
   @State hostStatsText: string = '';
   @State hostInputText: string = '';
   @State hostError: string = '';
+  @State hostAdaptiveText: string = '';
   @State hostSignal: string = '118.24.79.47:7801';
   @State hostRoom: string = '1234';
   @State hostPassword: string = '1234';
@@ -157,7 +163,7 @@ struct Index {
   @State hostBlockDiff: boolean = true;
 
   private host: LrcHost | null = null;
-  private hostSink: NullInputSink = new NullInputSink();
+  private hostSink: AccessibilityInputSink = new AccessibilityInputSink();
   private hostListener: PageHostListener = new PageHostListener(this);
 
   private prefs: AccountPrefs | null = null;
@@ -533,6 +539,7 @@ struct Index {
     this.hostRunning = false;
     this.hostPeerText = '';
     this.hostStatsText = '';
+    this.hostAdaptiveText = '';
     this.hostStatus = '已停止被控';
     if (host !== null) {
       host.stop();
@@ -554,8 +561,20 @@ struct Index {
     this.hostStatsText = fps + ' fps · ' + kbps + ' kbps · 采集 ' + width + '×' + height;
   }
 
+  onHostAdaptive(text: string): void {
+    this.hostAdaptiveText = text;
+  }
+
   onHostInput(text: string): void {
     this.hostInputText = text;
+  }
+
+  /** 无障碍服务是否已启用（决定被控端能否真正操作本机）。 */
+  private a11yHint(): string {
+    if (AccessibilityBridge.isReady()) {
+      return '输入注入：已启用（无障碍服务）';
+    }
+    return '输入注入：未启用（在 设置 → 无障碍 中开启「lrc 远控输入」后生效；当前只回显）';
   }
 
   onHostError(text: string): void {
@@ -835,6 +854,9 @@ struct Index {
       if (this.hostStatsText.length > 0) {
         Text(this.hostStatsText).fontSize(12).fontColor('#3FB950').width('100%')
       }
+      if (this.hostAdaptiveText.length > 0) {
+        Text(this.hostAdaptiveText).fontSize(12).fontColor('#58A6FF').width('100%')
+      }
       if (this.hostInputText.length > 0) {
         Text('远端输入：' + this.hostInputText).fontSize(12).fontColor('#58A6FF').width('100%')
       }
@@ -850,8 +872,8 @@ struct Index {
         Text('块级差分 + zstd 无损（静止 0 字节，只传变化块）').fontSize(12).fontColor('#8B949E')
       }
       .width('100%')
-      Text('输入：可接收并回显；真正注入其他应用需要系统权限或无障碍扩展，见文档。')
-        .fontSize(11).fontColor('#484F58').width('100%')
+      Text(this.a11yHint())
+        .fontSize(11).fontColor(AccessibilityBridge.isReady() ? '#3FB950' : '#484F58').width('100%')
         .fontSize(11).fontColor('#484F58').width('100%')
       Blank()
     }

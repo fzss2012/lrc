@@ -369,6 +369,173 @@ napi_value CompressBlock(napi_env env, napi_callback_info info) {
     return view;
 }
 
+/** FNV-1a 32 位，块哈希用（只要同块同值、变块大概率变值即可）。 */
+inline uint32_t Fnv1a(const uint8_t* data, size_t len, uint32_t seed) {
+    uint32_t h = seed;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= data[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+/**
+ * 一次算出所有块的哈希：tileHashes(rgba, stride, width, height, blockSize) → Uint32Array(blocksX*blocksY)
+ * ArkTS 侧只需比较哈希数组，避免每帧在 JS 里逐字节比 3MB。
+ */
+napi_value TileHashes(napi_env env, napi_callback_info info) {
+    size_t argc = 5;
+    napi_value args[5] = {nullptr};
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok || argc < 5) {
+        napi_value empty;
+        napi_create_arraybuffer(env, 0, nullptr, &empty);
+        return empty;
+    }
+    uint8_t* src = nullptr;
+    size_t srcLen = 0;
+    int32_t stride = 0, width = 0, height = 0, blockSize = 0;
+    if (!GetBytes(env, args[0], &src, &srcLen) || !GetInt(env, args[1], &stride) || !GetInt(env, args[2], &width) ||
+        !GetInt(env, args[3], &height) || !GetInt(env, args[4], &blockSize)) {
+        napi_value empty;
+        napi_create_arraybuffer(env, 0, nullptr, &empty);
+        return empty;
+    }
+    if (width <= 0 || height <= 0 || blockSize <= 0 || stride < width ||
+        srcLen < static_cast<size_t>(stride) * static_cast<size_t>(height) * 4) {
+        napi_value empty;
+        napi_create_arraybuffer(env, 0, nullptr, &empty);
+        return empty;
+    }
+    int32_t bx = (width + blockSize - 1) / blockSize;
+    int32_t by = (height + blockSize - 1) / blockSize;
+    size_t count = static_cast<size_t>(bx) * static_cast<size_t>(by);
+    void* out = nullptr;
+    napi_value arrayBuffer = nullptr;
+    if (napi_create_arraybuffer(env, count * sizeof(uint32_t), &out, &arrayBuffer) != napi_ok || out == nullptr) {
+        napi_value empty;
+        napi_create_arraybuffer(env, 0, nullptr, &empty);
+        return empty;
+    }
+    auto* hashes = static_cast<uint32_t*>(out);
+    for (int32_t gy = 0; gy < by; ++gy) {
+        for (int32_t gx = 0; gx < bx; ++gx) {
+            int32_t x = gx * blockSize;
+            int32_t y = gy * blockSize;
+            int32_t bw = (x + blockSize <= width) ? blockSize : (width - x);
+            int32_t bh = (y + blockSize <= height) ? blockSize : (height - y);
+            uint32_t h = 2166136261u;
+            size_t rowBytes = static_cast<size_t>(bw) * 4;
+            for (int32_t row = 0; row < bh; ++row) {
+                const uint8_t* p = src + (static_cast<size_t>(y + row) * static_cast<size_t>(stride) +
+                                          static_cast<size_t>(x)) * 4;
+                h = Fnv1a(p, rowBytes, h);
+            }
+            hashes[static_cast<size_t>(gy) * static_cast<size_t>(bx) + static_cast<size_t>(gx)] = h;
+        }
+    }
+    napi_value view = nullptr;
+    if (napi_create_typedarray(env, napi_uint32_array, count, arrayBuffer, 0, &view) != napi_ok) {
+        napi_value empty;
+        napi_create_arraybuffer(env, 0, nullptr, &empty);
+        return empty;
+    }
+    return view;
+}
+
+/**
+ * 批量块编码：encodeTiles(rgba, stride, rects: Int32Array[4n], level) → Uint8Array[]
+ * 每块输出 [1][w u16le][h u16le][zstd(BGRA)]（LOSSLESS mode 1），省掉 ArkTS 的换序与逐块 NAPI 调用。
+ */
+napi_value EncodeTiles(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value args[4] = {nullptr};
+    napi_value result = nullptr;
+    napi_create_array(env, &result);
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok || argc < 4) {
+        return result;
+    }
+    uint8_t* src = nullptr;
+    size_t srcLen = 0;
+    int32_t stride = 0;
+    int32_t level = 3;
+    if (!GetBytes(env, args[0], &src, &srcLen) || !GetInt(env, args[1], &stride) ||
+        !GetInt(env, args[3], &level)) {
+        return result;
+    }
+    // rects: Int32Array
+    napi_typedarray_type type;
+    size_t rectCount = 0;
+    void* rectData = nullptr;
+    napi_value rectAb = nullptr;
+    size_t rectOff = 0;
+    if (napi_get_typedarray_info(env, args[2], &type, &rectCount, &rectData, &rectAb, &rectOff) != napi_ok ||
+        rectData == nullptr) {
+        return result;
+    }
+    if (level < 1) {
+        level = 1;
+    }
+    if (level > 19) {
+        level = 19;
+    }
+    const auto* rects = static_cast<const int32_t*>(rectData);
+    size_t tiles = rectCount / 4;
+    uint32_t idx = 0;
+    for (size_t t = 0; t < tiles; ++t) {
+        int32_t x = rects[t * 4 + 0];
+        int32_t y = rects[t * 4 + 1];
+        int32_t bw = rects[t * 4 + 2];
+        int32_t bh = rects[t * 4 + 3];
+        if (bw <= 0 || bh <= 0 || x < 0 || y < 0) {
+            continue;
+        }
+        size_t rawLen = static_cast<size_t>(bw) * static_cast<size_t>(bh) * 4;
+        if (srcLen < (static_cast<size_t>(y + bh - 1) * static_cast<size_t>(stride) +
+                      static_cast<size_t>(x + bw - 1) + 1) * 4) {
+            continue;
+        }
+        if (!EnsureScratch(rawLen)) {
+            break;
+        }
+        // RGBA → BGRA 换序
+        for (int32_t row = 0; row < bh; ++row) {
+            const uint8_t* s = src + (static_cast<size_t>(y + row) * static_cast<size_t>(stride) +
+                                      static_cast<size_t>(x)) * 4;
+            uint8_t* d = g_scratch + static_cast<size_t>(row) * static_cast<size_t>(bw) * 4;
+            for (int32_t col = 0; col < bw; ++col) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = s[3];
+                s += 4;
+                d += 4;
+            }
+        }
+        size_t bound = ZSTD_compressBound(rawLen);
+        void* out = nullptr;
+        napi_value ab = nullptr;
+        if (napi_create_arraybuffer(env, 5 + bound, &out, &ab) != napi_ok || out == nullptr) {
+            break;
+        }
+        auto* payload = static_cast<uint8_t*>(out);
+        size_t written = ZSTD_compress(payload + 5, bound, g_scratch, rawLen, level);
+        if (ZSTD_isError(written)) {
+            continue;
+        }
+        payload[0] = 1;  // mode 1 = 纯 zstd
+        payload[1] = static_cast<uint8_t>(bw & 0xFF);
+        payload[2] = static_cast<uint8_t>((bw >> 8) & 0xFF);
+        payload[3] = static_cast<uint8_t>(bh & 0xFF);
+        payload[4] = static_cast<uint8_t>((bh >> 8) & 0xFF);
+        napi_value view = nullptr;
+        if (napi_create_typedarray(env, napi_uint8_array, 5 + written, ab, 0, &view) == napi_ok) {
+            napi_set_element(env, result, idx, view);
+            idx += 1;
+        }
+    }
+    return result;
+}
+
 napi_value ZstdVersion(napi_env env, napi_callback_info info) {
     napi_value out;
     napi_create_string_utf8(env, ZSTD_versionString(), NAPI_AUTO_LENGTH, &out);
@@ -385,6 +552,8 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"blitRgba", nullptr, BlitRgba, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"zstdVersion", nullptr, ZstdVersion, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"compressBlock", nullptr, CompressBlock, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"tileHashes", nullptr, TileHashes, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"encodeTiles", nullptr, EncodeTiles, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
     return exports;

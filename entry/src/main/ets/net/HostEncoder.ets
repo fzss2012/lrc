@@ -7,10 +7,9 @@
  *   mode 1 = 纯 zstd 的 BGRA 原始像素（本编码器用这个）
  * 解码端（net/ScreenBuffer.ets + 原生 lrc_frame.cpp）按 mode 1 走「zstd 解压 → BGRA→RGBA 行拷贝」。
  *
- * 关键点：
- * - 像素统一 RGBA，但协议块是 BGRA，所以每块编码前换序（64×64 只有 16KB，成本可忽略）
- * - prev 直接接管上一帧的 Uint8Array（不拷贝），帧缓冲每帧本来就是新分配的
- * - 整块字节比较即可判定脏块；静止时返回 null，上层不发任何数据（0 B/s）
+ * 性能：脏块判定与块编码都在原生完成（各 1 次 NAPI 调用/帧），ArkTS 只做调度：
+ *   tileHashes(rgba) → 与上一帧哈希数组比较 → encodeTiles(变化的块)
+ * 这样每帧不需要在 JS 里逐字节比 3MB。
  */
 import nativeEntry from 'libentry.so';
 import { BlockEntry, CodecTag } from './Proto';
@@ -42,21 +41,26 @@ export class EncodedFrame {
 export class HostEncoder {
   static readonly BLOCK_SIZE: number = 64;
 
-  private prev: Uint8Array | null = null;
+  private prevHashes: Uint32Array | null = null;
   private prevW: number = 0;
   private prevH: number = 0;
   private forceFull: boolean = true;
+  /** 诊断：上一帧的脏块数。 */
+  private lastChanged: number = 0;
 
-  /** 下一帧强制整帧（客户端 REQUEST_FULL / 刚建立会话）。 */
   requestFull(): void {
     this.forceFull = true;
   }
 
   reset(): void {
-    this.prev = null;
+    this.prevHashes = null;
     this.prevW = 0;
     this.prevH = 0;
     this.forceFull = true;
+  }
+
+  lastChangedBlocks(): number {
+    return this.lastChanged;
   }
 
   /**
@@ -67,64 +71,67 @@ export class HostEncoder {
     const w = frame.width;
     const h = frame.height;
     const bs = HostEncoder.BLOCK_SIZE;
-    const bx = Math.ceil(w / bs);
-    const by = Math.ceil(h / bs);
-    const dimsChanged = w !== this.prevW || h !== this.prevH || this.prev === null;
+    const tiles = BlockDiff.tileCount(w, h, bs);
+    const bx = tiles[0];
+    const by = tiles[1];
+    const total = bx * by;
+    if (total === 0) {
+      return null;
+    }
+    const rgba = frame.rgba.buffer as ArrayBuffer;
+    const hashes = nativeEntry.tileHashes(rgba, w, w, h, bs);
+    if (hashes.length !== total) {
+      // 原生异常：退回整帧
+      this.forceFull = true;
+      return null;
+    }
+    const dimsChanged = w !== this.prevW || h !== this.prevH || this.prevHashes === null;
     const full = this.forceFull || dimsChanged;
-    const prev = dimsChanged ? null : this.prev;
+    const prev = dimsChanged ? null : this.prevHashes;
 
-    const entries: BlockEntry[] = [];
-    let rawBytes = 0;
-    let changed = 0;
-
-    for (let gy = 0; gy < by; gy++) {
-      for (let gx = 0; gx < bx; gx++) {
-        const x = gx * bs;
-        const y = gy * bs;
-        const bw = Math.min(bs, w - x);
-        const bh = Math.min(bs, h - y);
-        if (bw <= 0 || bh <= 0) {
-          continue;
-        }
-        const idx = gy * bx + gx;
-        if (!full && !BlockDiff.changed(frame.rgba, prev, w, x, y, bw, bh)) {
-          continue;
-        }
-        const payload = HostEncoder.encodeBlock(frame.rgba, w, x, y, bw, bh, zstdLevel);
-        if (payload === null) {
-          continue;
-        }
-        entries.push(new BlockEntry(idx, CodecTag.LOSSLESS, payload));
-        rawBytes += payload.length;
-        changed += 1;
+    // 收集变化的块矩形 [x, y, bw, bh]
+    const rects: number[] = [];
+    const rectIdx: number[] = [];
+    for (let i = 0; i < total; i++) {
+      if (!full && prev !== null && hashes[i] === prev[i]) {
+        continue;
       }
+      const r = BlockDiff.tileRect(i, bx, bs, w, h);
+      if (r[2] <= 0 || r[3] <= 0) {
+        continue;
+      }
+      rects.push(r[0]);
+      rects.push(r[1]);
+      rects.push(r[2]);
+      rects.push(r[3]);
+      rectIdx.push(i);
     }
 
-    this.prev = frame.rgba;
+    this.prevHashes = hashes;
     this.prevW = w;
     this.prevH = h;
     this.forceFull = false;
+    this.lastChanged = rectIdx.length;
 
-    if (entries.length === 0 && !full) {
-      return null;
+    if (rectIdx.length === 0) {
+      return full ? new EncodedFrame(bs, bx, by, [], true, 0, 0) : null;
     }
-    return new EncodedFrame(bs, bx, by, entries, full, rawBytes, changed);
-  }
 
-  /** 组一个 LOSSLESS(mode=1) 块：[1][w u16le][h u16le][zstd(BGRA)]。 */
-  private static encodeBlock(rgba: Uint8Array, stride: number, x: number, y: number,
-                             bw: number, bh: number, level: number): Uint8Array | null {
-    const bgra = BlockDiff.toBgraBlock(rgba, stride, x, y, bw, bh);
-    const compressed = nativeEntry.compressBlock(bgra.buffer as ArrayBuffer, level);
-    if (compressed.length === 0) {
-      return null;
+    const rectArray = new Int32Array(rects.length);
+    for (let i = 0; i < rects.length; i++) {
+      rectArray[i] = rects[i];
     }
-    const out = new Uint8Array(5 + compressed.length);
-    const view = new DataView(out.buffer as ArrayBuffer);
-    out[0] = 1; // mode 1 = 纯 zstd
-    view.setUint16(1, bw, true);
-    view.setUint16(3, bh, true);
-    out.set(compressed, 5);
-    return out;
+    const payloads = nativeEntry.encodeTiles(rgba, w, rectArray, zstdLevel);
+    const entries: BlockEntry[] = [];
+    let rawBytes = 0;
+    for (let i = 0; i < payloads.length && i < rectIdx.length; i++) {
+      const data = payloads[i];
+      if (data.length === 0) {
+        continue;
+      }
+      entries.push(new BlockEntry(rectIdx[i], CodecTag.LOSSLESS, data));
+      rawBytes += data.length;
+    }
+    return new EncodedFrame(bs, bx, by, entries, full, rawBytes, entries.length);
   }
 }

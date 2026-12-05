@@ -30,6 +30,22 @@
         }
       }
     ],
+    "extensionAbilities": [
+      {
+        "name": "LrcAccessibilityAbility",
+        "srcEntry": "./ets/accessibility/LrcAccessibilityAbility.ets",
+        "label": "$string:accessibility_label",
+        "description": "$string:accessibility_desc",
+        "type": "accessibility",
+        "exported": true,
+        "metadata": [
+          {
+            "name": "ohos.accessibleability",
+            "resource": "$profile:accessibility_config"
+          }
+        ]
+      }
+    ],
     "abilities": [
       {
         "name": "EntryAbility",
