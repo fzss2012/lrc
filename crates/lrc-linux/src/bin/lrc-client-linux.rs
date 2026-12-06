@@ -22,8 +22,9 @@ use std::time::{Duration, Instant};
 use hmac::{Hmac, Mac};
 use lrc_codec as codec;
 use lrc_proto::{
-    auth_reason, codec_tag, ClientHello, DisplayInfo, FrameAck, Grid, InputEvent, Message, Pong,
-    SelectDisplay, SessionRoute, VideoAu, VideoFrame, PROTO_VERSION,
+    auth_reason, codec_bits, codec_tag, feature_bits, legacy_peer_caps, Caps, ClientHello,
+    DisplayInfo, FrameAck, Grid, InputEvent, Message, NegotiatedCaps, Pong, SelectDisplay,
+    SessionRoute, VideoAu, VideoFrame, MSG_INPUT_EVENT, PROTO_VERSION,
 };
 use lrc_transport::link::{self, LinkReader, LinkWriter};
 use lrc_transport::account::{self, Role, ViewerGrant};
@@ -366,6 +367,8 @@ struct Shared {
     acks_sent: AtomicU64,
     /// 看门狗判定对端失联（半开连接 / 对端被挂起）
     stalled: AtomicBool,
+    /// 被控端声明 VIEW_ONLY：本端丢弃键鼠事件（只观看/协助）。
+    view_only: AtomicBool,
     /// 单调时钟起点（Ping 用）
     clock: Instant,
 }
@@ -406,6 +409,7 @@ impl Shared {
             ack_bytes: AtomicU64::new(0),
             acks_sent: AtomicU64::new(0),
             stalled: AtomicBool::new(false),
+            view_only: AtomicBool::new(false),
             clock: Instant::now(),
         }
     }
@@ -420,6 +424,16 @@ impl Shared {
         self.udp_drop.store(0, Ordering::Relaxed);
         self.udp_drop_bytes.store(0, Ordering::Relaxed);
         self.stalled.store(false, Ordering::Relaxed);
+        self.view_only.store(false, Ordering::Relaxed);
+    }
+
+    /// 记录能力协商结果（CAPABILITIES.md §3），每次新会话覆盖。
+    fn set_caps(&self, negotiated: NegotiatedCaps) {
+        self.view_only
+            .store(negotiated.view_only(), Ordering::Relaxed);
+        if negotiated.view_only() {
+            log::warn!("被控端声明 VIEW_ONLY：只观看/协助，本端不发键鼠事件");
+        }
     }
 
     /// 记录一条收到的消息：payload 字节计入 ack 统计，帧类消息更新 seq。
@@ -462,6 +476,10 @@ impl Shared {
 
     fn send(&self, payload: Vec<u8>) -> bool {
         if self.ended.load(Ordering::Acquire) {
+            return false;
+        }
+        // VIEW_ONLY：被控端只投屏/协助，本端在唯一的发送隘口丢弃键鼠事件。
+        if self.view_only.load(Ordering::Relaxed) && payload.first() == Some(&MSG_INPUT_EVENT) {
             return false;
         }
         let guard = lock(&self.out);
@@ -692,8 +710,8 @@ fn supervise(cfg: Config, shared: Arc<Shared>) {
                 writer.path()
             };
             let until = deadline.map(|end| end.min(Instant::now() + Duration::from_secs(7)));
-            match handshake(writer, reader, &cfg, path, until) {
-                Ok((writer, reader, server)) => {
+            match handshake(writer, reader, &cfg, path, until, &shared) {
+                Ok((writer, reader, server, pending)) => {
                     if shared.ended.load(Ordering::Acquire) {
                         return;
                     }
@@ -701,7 +719,7 @@ fn supervise(cfg: Config, shared: Arc<Shared>) {
                         break;
                     }
                     *lock(&shared.remote) = Some((server.width, server.height));
-                    opened = Some((writer, reader, path));
+                    opened = Some((writer, reader, path, pending));
                     preferred = kind;
                     break;
                 }
@@ -713,7 +731,7 @@ fn supervise(cfg: Config, shared: Arc<Shared>) {
                 Err(HandshakeError::Terminal(e) | HandshakeError::Transient(e)) => last_error = e,
             }
         }
-        let Some((writer, mut reader, path)) = opened else {
+        let Some((writer, mut reader, path, pending)) = opened else {
             attempt = attempt.saturating_add(1);
             if managed {
                 let status = if connected_once {
@@ -759,7 +777,7 @@ fn supervise(cfg: Config, shared: Arc<Shared>) {
         shared.send(Message::RequestFull.encode());
         spawn_control(shared.clone());
 
-        let end = session_loop(&mut reader, &shared, &tx, managed);
+        let end = session_loop(&mut reader, &shared, &tx, managed, pending);
         *lock(&shared.out) = None;
         drop(tx);
         match end {
@@ -961,7 +979,8 @@ fn handshake(
     cfg: &Config,
     path: &str,
     deadline: Option<Instant>,
-) -> Result<(LinkWriter, LinkReader, lrc_proto::ServerHello), HandshakeError> {
+    shared: &Arc<Shared>,
+) -> Result<(LinkWriter, LinkReader, lrc_proto::ServerHello, Vec<Vec<u8>>), HandshakeError> {
     let nonce = || random_id().map_err(|e| HandshakeError::Transient(e.to_string()));
     let hello = ClientHello {
         version: PROTO_VERSION,
@@ -1056,7 +1075,92 @@ fn handshake(
         Err(e) => return Err(e),
     }
     log::info!("认证通过");
-    Ok((writer, reader, server))
+
+    // ---- 能力协商（CAPABILITIES.md §3）----
+    // 鉴权成功后客户端先发 ClientCaps；300ms 内没等到 HostCaps 就按 legacy 处理，
+    // 窗口内到达的其他消息按原顺序留给会话循环（不能丢，否则首帧同步会晚一拍）。
+    let ours = local_caps();
+    if let Err(e) = send_link(&mut writer, &Message::ClientCaps(ours).encode()) {
+        let why = match e {
+            HandshakeError::Terminal(m) | HandshakeError::Transient(m) => m,
+        };
+        log::warn!("发送 ClientCaps 失败（按 legacy 继续）：{why}");
+        return Ok((writer, reader, server, Vec::new()));
+    }
+    let mut pending: Vec<Vec<u8>> = Vec::new();
+    let host = await_host_caps(&mut reader, &mut buf, remaining(), &mut pending)?;
+    let peer = host.unwrap_or_else(legacy_peer_caps);
+    let caps = NegotiatedCaps::intersect(ours, peer);
+    shared.set_caps(caps);
+    log::info!(
+        "能力协商：本端 features=0x{:x} 对端 features=0x{:x} → 多屏={} 窗口={} 视频={} 音频={} 仅观看={}",
+        ours.features,
+        peer.features,
+        caps.supports(feature_bits::MULTI_DISPLAY),
+        caps.window_mode(),
+        caps.preferred_video_codec(),
+        caps.audio_opus(),
+        caps.view_only()
+    );
+    Ok((writer, reader, server, pending))
+}
+
+/// 本端（Linux 桌面主控端）能力声明（CAPABILITIES.md §2）。
+///
+/// - 块模式永远声明（LOSSLESS + JPEG + RAW 是兜底）；
+/// - 视频：Linux 端用 ffmpeg 解码，H.264/HEVC 都能收；
+/// - 窗口模式 v1 在主控端 UI 尚未实现，不声明 WINDOW_MODE；
+/// - 音频未接，不声明 AUDIO_OPUS。
+fn local_caps() -> Caps {
+    Caps {
+        features: feature_bits::MULTI_DISPLAY
+            | feature_bits::KEYBOARD
+            | feature_bits::IME
+            | feature_bits::FRAME_RATE_HINT
+            | feature_bits::VIDEO_H264
+            | feature_bits::VIDEO_HEVC,
+        max_fps: 120,
+        max_block_size: 128,
+        codec_mask: codec_bits::BLOCKS | codec_bits::H264 | codec_bits::HEVC,
+        audio_mask: 0,
+    }
+}
+
+/// 能力协商窗口上限（CAPABILITIES.md §3：300ms 内没等到 HostCaps 就回退 legacy）。
+const HOST_CAPS_WAIT: Duration = Duration::from_millis(300);
+
+/// 等 HostCaps；窗口内到达的其他消息按原顺序塞进 pending。
+fn await_host_caps(
+    reader: &mut LinkReader,
+    buf: &mut Vec<u8>,
+    idle: Duration,
+    pending: &mut Vec<Vec<u8>>,
+) -> Result<Option<Caps>, HandshakeError> {
+    let until = Instant::now() + HOST_CAPS_WAIT.min(idle);
+    loop {
+        if Instant::now() >= until {
+            return Ok(None);
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        match recv_link_msg(reader, buf, left) {
+            Ok(Some(Message::HostCaps(caps))) => return Ok(Some(caps)),
+            Ok(Some(other)) => {
+                log::debug!(
+                    "能力协商窗口内收到 type=0x{:02x}，暂存给会话线程",
+                    other.msg_type()
+                );
+                pending.push(buf.clone());
+            }
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                let why = match e {
+                    HandshakeError::Terminal(m) | HandshakeError::Transient(m) => m,
+                };
+                log::debug!("能力协商窗口内读失败（按 legacy 继续）：{why}");
+                return Ok(None);
+            }
+        }
+    }
 }
 
 fn auth_reason_text(reason: u8) -> &'static str {
@@ -1161,8 +1265,11 @@ fn session_loop(
     shared: &Arc<Shared>,
     tx: &Sender<Vec<u8>>,
     managed: bool,
+    pending: Vec<Vec<u8>>,
 ) -> SessionEnd {
     let mut buf: Vec<u8> = Vec::with_capacity(128 * 1024);
+    // 能力协商窗口里攒下的消息先按原顺序处理（CAPABILITIES.md §3）。
+    let mut pending: std::collections::VecDeque<Vec<u8>> = pending.into();
     let mut decoder: Option<(u8, FfmpegDecoder)> = None;
     let mut seen_key = false;
     let mut frame_geometry = display_geometry::FrameGeometry::default();
@@ -1198,23 +1305,12 @@ fn session_loop(
             reader.set_drop_stalled(want_drop);
             drop_stalled = want_drop;
         }
-        // recv_timeout 在 TCP 上报告 EOF，在 UDP 上报告传输层失联。
-        let n = match reader.recv_timeout(&mut buf, READ_POLL) {
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                if shared.quit.load(Ordering::Relaxed) {
-                    return SessionEnd::Quit;
-                }
-                return SessionEnd::Disconnected(format!("收包失败: {e}"));
-            }
-        };
-        if let Some(stats) = reader.udp_stats() {
-            shared.set_udp_stats(stats);
-        }
-        let message = if let Some(n) = n {
-            shared.recv_bytes.fetch_add(n as u64, Ordering::Relaxed);
-            shared.note_recv(n, None);
+        let message = if let Some(raw) = pending.pop_front() {
+            shared.recv_bytes.fetch_add(raw.len() as u64, Ordering::Relaxed);
+            shared.note_recv(raw.len(), None);
+            // 解码结果借用缓冲区，先把待处理消息拷回 buf 再解析。
+            buf.clear();
+            buf.extend_from_slice(&raw);
             match Message::decode(&buf) {
                 Ok(message) => Some(message),
                 Err(e) => {
@@ -1223,7 +1319,33 @@ fn session_loop(
                 }
             }
         } else {
-            None
+            // recv_timeout 在 TCP 上报告 EOF，在 UDP 上报告传输层失联。
+            let n = match reader.recv_timeout(&mut buf, READ_POLL) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    if shared.quit.load(Ordering::Relaxed) {
+                        return SessionEnd::Quit;
+                    }
+                    return SessionEnd::Disconnected(format!("收包失败: {e}"));
+                }
+            };
+            if let Some(stats) = reader.udp_stats() {
+                shared.set_udp_stats(stats);
+            }
+            if let Some(n) = n {
+                shared.recv_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                shared.note_recv(n, None);
+                match Message::decode(&buf[..n]) {
+                    Ok(message) => Some(message),
+                    Err(e) => {
+                        log::warn!("消息解码失败，丢弃: {e}");
+                        None
+                    }
+                }
+            } else {
+                None
+            }
         };
         let Some(message) = message else {
             if last_message.elapsed() >= message_timeout {
@@ -1273,6 +1395,12 @@ fn session_loop(
                     &mut seen_key,
                     &mut last_key_request,
                 );
+            }
+            Message::HostCaps(host) => {
+                // 协商窗口外又收到 HostCaps（重连/对端重发）：按最新值覆盖。
+                let caps = NegotiatedCaps::intersect(local_caps(), host);
+                shared.set_caps(caps);
+                log::debug!("收到 HostCaps features=0x{:08x}", host.features);
             }
             Message::Ping(ping) => {
                 let _ = tx.send(Message::Pong(Pong { ts_ms: ping.ts_ms }).encode());
@@ -2435,6 +2563,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn view_only_drops_input_at_the_send_choke_point() {
+        let shared = Shared::new("test".into());
+        let (tx, _rx) = channel();
+        assert!(shared.open_session(tx, 1));
+
+        let host = Caps {
+            features: feature_bits::VIEW_ONLY,
+            ..Caps::default()
+        };
+        shared.set_caps(NegotiatedCaps::intersect(local_caps(), host));
+        assert!(!shared.send(vec![MSG_INPUT_EVENT, 0]), "VIEW_ONLY 必须丢弃输入");
+        assert!(shared.send(Message::RequestFull.encode()), "非输入消息照常发送");
+
+        // 没有 VIEW_ONLY 时输入正常放行。
+        let plain = Shared::new("test".into());
+        let (tx, _rx) = channel();
+        assert!(plain.open_session(tx, 1));
+        plain.set_caps(NegotiatedCaps::intersect(local_caps(), Caps::default()));
+        assert!(plain.send(vec![MSG_INPUT_EVENT, 0]));
+    }
+
+    #[test]
+    fn client_declares_h264_and_hevc_but_not_window_or_audio() {
+        let caps = local_caps();
+        assert_eq!(caps.codec_mask & codec_bits::H264, codec_bits::H264);
+        assert_eq!(caps.codec_mask & codec_bits::HEVC, codec_bits::HEVC);
+        assert!(!caps.supports(feature_bits::WINDOW_MODE));
+        assert!(!caps.supports(feature_bits::AUDIO_OPUS));
+    }
+
+    #[test]
     fn managed_display_selection_requires_current_advertisement() {
         let shared = Shared::new("test".into());
         let display = DisplayInfo {
@@ -2526,7 +2685,7 @@ mod tests {
         spawn_writer(writer, rx);
         spawn_control(shared.clone());
         let viewer = std::thread::spawn(move || {
-            let result = session_loop(&mut reader, &shared, &tx, true);
+            let result = session_loop(&mut reader, &shared, &tx, true, Vec::new());
             *lock(&shared.out) = None;
             result
         });

@@ -589,6 +589,31 @@ systemd 冒烟那一项只把 `HOME`/`XDG_CONFIG_HOME` 指到临时目录，`XDG
 截图（`/tmp/lrc-panel-verify/`，不提交仓库）：`panel_start.png`、`paused.png`、`running.png`、
 `viewer.png`、`single_instance.png`、`wake.png`、`hidden_wake.png`、`systemd_mode.png`。
 
+## 能力协商（CAPABILITIES v1）
+
+Linux 被控端/主控端已接入 `spec/CAPABILITIES.md` 的 `CLIENT_CAPS(0x08)` / `HOST_CAPS(0x09)`
+协商：鉴权成功后客户端先发 ClientCaps，被控端 300ms 内回 HostCaps；任何一端不发，
+双方按 legacy 默认值（块模式 + 多屏，无窗口/音视频）继续，**不会断链、不触发重连**。
+
+| 能力 | Linux 被控端 | Linux 主控端 |
+|---|---|---|
+| 块模式（LOSSLESS/JPEG/RAW） | ✅ 恒声明 | ✅ 恒声明 |
+| 多显示器 / 切屏 | ✅ | ✅ |
+| 键盘 / 输入法 | ✅（XKB 物理键位 + IBus 守卫） | ✅ |
+| FRAME_RATE(0x36) 提示 | ✅ | ✅ |
+| 窗口模式 v1（C1–C7） | ❌ 未实现 | ❌ 未实现 |
+| 音频 Opus | ❌ 未接 | ❌ 未接 |
+| 视频 H.264 / HEVC | ✅ 按 `--video` 声明 | ✅ ffmpeg 解码 |
+| VIEW_ONLY | ❌ 本端不声明 | 收到即丢弃键鼠事件 |
+
+要点：
+
+- **视频通道按交集启动**：客户端没声明可解码的编码时，被控端不创建编码器；
+  老客户端因此自动退回块模式，不再需要额外加 `--video off`。
+- `DisplayList` 已挪到能力协商之后发送（此前它在 `AuthResult` 之前，
+  老客户端会在握手阶段报“期望 AuthResult”）。
+- 协商结果只降级能力，不会因为 300ms 没等到对端消息就把会话判失败。
+
 ## 链路语义契约：EOF ≠ 读超时（P0，必须两端都重新编译）
 
 `lrc-transport` 的 `LinkReader::recv_timeout` 从这次修复起严格区分两种"没拿到消息"：

@@ -22,8 +22,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use hmac::{Hmac, Mac};
 use lrc_codec::frame::{pixel_offset, BlockEncoder, BlockFrame};
 use lrc_proto::{
-    auth_reason, frame_flags, AuthResult, BlockEntry, ClientHello, DisplayInfo as ProtoDisplay,
-    Grid, InputEvent, Message, Pong, ServerHello, SessionRoute, VideoFrame, PROTO_VERSION,
+    auth_reason, codec_bits, feature_bits, frame_flags, legacy_peer_caps, AuthResult, BlockEntry,
+    Caps, ClientHello, DisplayInfo as ProtoDisplay, Grid, InputEvent, Message, NegotiatedCaps, Pong,
+    ServerHello, SessionRoute, VideoFrame, PROTO_VERSION,
 };
 use lrc_transport::link::{self, LinkReader, LinkWriter};
 use lrc_transport::account::{self, Role};
@@ -958,28 +959,6 @@ fn run(link: AcquiredLink, args: &Args, control: Option<&Managed>) -> Result<(),
         log::warn!("设置写超时失败：{e}");
     }
 
-    // 3.1) 显示输出列表：客户端据此出"切屏"菜单（之后回 SelectDisplay）
-    let displays = display_list(&info);
-    let summary = displays
-        .iter()
-        .map(|d| {
-            format!(
-                "#{} {}x{}+{}+{}{}",
-                d.index,
-                d.width,
-                d.height,
-                d.origin_x,
-                d.origin_y,
-                if d.primary { "(primary)" } else { "" }
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("，");
-    log::info!("显示输出 {} 路：{summary}", displays.len());
-    if let Err(e) = writer.send(&Message::DisplayList(displays).encode()) {
-        log::warn!("发送显示输出列表失败：{e}");
-    }
-
     // 输入法守卫：IBus 中文引擎会把注入的按键当成拼音组合吃掉（docs/LINUX.md 已验证）。
     // 会话期间切到 ASCII 引擎，run() 退出时 Drop 还原。
     let _ime_guard = match args.ime_guard {
@@ -1000,12 +979,97 @@ fn run(link: AcquiredLink, args: &Args, control: Option<&Managed>) -> Result<(),
     result
 }
 
+/// 能力协商窗口（CAPABILITIES.md §3：300ms 内没收到 ClientCaps 就按 legacy 处理）。
+const CAPS_WAIT: Duration = Duration::from_millis(300);
+
+/// 本端（Linux 被控端）能力声明。
+///
+/// 窗口模式 v1 在 Linux 端尚未实现（没有 WindowList / CaptureRect），所以不声明
+/// WINDOW_MODE；音频也没接。视频按 `--video` 与 ffmpeg 可用编码声明，最终还要与
+/// 客户端交集。
+fn local_caps(args: &Args) -> Caps {
+    let mut features = feature_bits::MULTI_DISPLAY
+        | feature_bits::KEYBOARD
+        | feature_bits::IME
+        | feature_bits::FRAME_RATE_HINT;
+    let mut codec_mask = codec_bits::BLOCKS;
+    match args.video {
+        VidChoice::Off => {}
+        VidChoice::H264 => {
+            features |= feature_bits::VIDEO_H264;
+            codec_mask |= codec_bits::H264;
+        }
+        VidChoice::Auto => {
+            features |= feature_bits::VIDEO_H264 | feature_bits::VIDEO_HEVC;
+            codec_mask |= codec_bits::H264 | codec_bits::HEVC;
+        }
+    }
+    Caps {
+        features,
+        max_fps: u16::try_from(args.fps.min(120)).unwrap_or(120),
+        max_block_size: BLOCK_SIZE,
+        codec_mask,
+        audio_mask: 0,
+    }
+}
+
+/// 等 ClientCaps；窗口内到达的其他消息（老客户端的 RequestFull 等）按原顺序交给读线程。
+fn await_client_caps(reader: &mut LinkReader, wait: Duration) -> (Option<Caps>, Vec<Vec<u8>>) {
+    let until = Instant::now() + wait;
+    let mut pending: Vec<Vec<u8>> = Vec::new();
+    let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024);
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return (None, pending);
+        }
+        match reader.recv_timeout(&mut buf, left) {
+            Ok(Some(n)) => match Message::decode(&buf[..n]) {
+                Ok(Message::ClientCaps(caps)) => return (Some(caps), pending),
+                Ok(other) => {
+                    log::debug!(
+                        "能力协商窗口内收到 type=0x{:02x}，暂存给读线程",
+                        other.msg_type()
+                    );
+                    pending.push(buf[..n].to_vec());
+                }
+                Err(e) => log::warn!("能力协商窗口内消息解码失败（丢弃）：{e}"),
+            },
+            Ok(None) => {}
+            Err(e) => {
+                log::debug!("能力协商窗口内读失败（按 legacy 继续）：{e}");
+                return (None, pending);
+            }
+        }
+    }
+}
+
+/// 协商结果摘要（一行，进日志方便排障）。
+fn caps_summary(local: Caps, peer: Option<Caps>, n: NegotiatedCaps) -> String {
+    let peer = peer.unwrap_or_else(legacy_peer_caps);
+    format!(
+        "能力协商：features=0x{:x}/0x{:x}→0x{:x}（多屏={} 视频={} 音频={} VIEW_ONLY={}）\
+         fps上限={} 块边长={} codec=0x{:x} audio=0x{:x}",
+        local.features,
+        peer.features,
+        n.features,
+        n.supports(feature_bits::MULTI_DISPLAY),
+        n.preferred_video_codec(),
+        n.audio_opus(),
+        n.view_only(),
+        n.max_fps,
+        n.max_block_size,
+        n.codec_mask,
+        n.audio_mask
+    )
+}
+
 fn stream_authenticated(
     args: &Args,
     info: lrc_linux::DisplayInfo,
     region: Option<lrc_linux::Region>,
     path: &'static str,
-    reader: LinkReader,
+    mut reader: LinkReader,
     shared: Arc<Shared>,
 ) -> Result<(), String> {
     if shared.stop() {
@@ -1020,10 +1084,49 @@ fn stream_authenticated(
             .encode(),
         )
         .map_err(|e| e.to_string())?;
+
+    // ---- 能力协商（CAPABILITIES.md §3）----
+    // AuthResult 之后客户端才发 ClientCaps；300ms 内没收到按 legacy 处理。
+    let outbound = local_caps(args);
+    let (client_caps, pending) = await_client_caps(&mut reader, CAPS_WAIT);
+    let caps = NegotiatedCaps::intersect(outbound, client_caps.unwrap_or_else(legacy_peer_caps));
+    if client_caps.is_some() {
+        if shared.stop() {
+            return Ok(());
+        }
+        if let Err(e) = shared.send(&Message::HostCaps(outbound).encode()) {
+            log::warn!("发送 HostCaps 失败：{e}");
+            return Ok(());
+        }
+    }
+    log::info!("{}", caps_summary(outbound, client_caps, caps));
+
+    // 3.1) 显示输出列表：鉴权与协商之后下发，客户端据此出"切屏"菜单（回 SelectDisplay）
+    let displays = display_list(&info);
+    let summary = displays
+        .iter()
+        .map(|d| {
+            format!(
+                "#{} {}x{}+{}+{}{}",
+                d.index,
+                d.width,
+                d.height,
+                d.origin_x,
+                d.origin_y,
+                if d.primary { "(primary)" } else { "" }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("，");
+    log::info!("显示输出 {} 路：{summary}", displays.len());
+    if let Err(e) = shared.send(&Message::DisplayList(displays).encode()) {
+        log::warn!("发送显示输出列表失败：{e}");
+    }
+
     let reader_shared = Arc::clone(&shared);
     let reader_handle = match std::thread::Builder::new()
         .name("lrc-host-linux-reader".to_string())
-        .spawn(move || reader_loop(reader, reader_shared))
+        .spawn(move || reader_loop(reader, reader_shared, pending))
     {
         Ok(h) => h,
         Err(e) => {
@@ -1032,7 +1135,7 @@ fn stream_authenticated(
         }
     };
 
-    let result = capture_loop(args, info, region, Arc::clone(&shared), path);
+    let result = capture_loop(args, info, region, Arc::clone(&shared), path, caps);
 
     shared.stop_now();
     shared.shutdown();
@@ -1118,8 +1221,12 @@ fn await_auth(
     Ok(())
 }
 
-fn reader_loop(mut reader: LinkReader, shared: Arc<Shared>) {
+fn reader_loop(mut reader: LinkReader, shared: Arc<Shared>, pending: Vec<Vec<u8>>) {
     let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024);
+    // 能力协商窗口里攒下的消息（老客户端的 RequestFull 等）按原顺序先处理。
+    for payload in pending {
+        handle_incoming(&payload, &shared);
+    }
     loop {
         if shared.stop() {
             break;
@@ -1877,15 +1984,28 @@ fn start_video(
     width: u32,
     height: u32,
     shared: Arc<Shared>,
+    caps: &NegotiatedCaps,
 ) -> Option<VideoPipe> {
     if args.video == VidChoice::Off {
         log::info!("视频通道：--video off，只用块模式");
         return None;
     }
-    // auto：优先 hevc_nvenc（同画质码率更低），不可用再试 h264_nvenc
+    // 视频通道同样受能力协商门控（CAPABILITIES.md §3）：客户端没声明可解码就不启动编码器。
+    // auto：优先 hevc_nvenc（同画质码率更低），不可用再试 h264_nvenc。
+    let hevc = caps.supports_codec(codec_bits::HEVC);
+    let h264 = caps.supports_codec(codec_bits::H264);
     let candidates: &[&str] = match args.video {
-        VidChoice::H264 => &["h264_nvenc"],
-        _ => &["hevc_nvenc", "h264_nvenc"],
+        VidChoice::H264 if h264 => &["h264_nvenc"],
+        VidChoice::Auto if hevc && h264 => &["hevc_nvenc", "h264_nvenc"],
+        VidChoice::Auto if hevc => &["hevc_nvenc"],
+        VidChoice::Auto if h264 => &["h264_nvenc"],
+        _ => {
+            log::info!(
+                "视频通道按能力协商关闭（--video {}，客户端可解码 h264={h264} hevc={hevc}），块模式兜底",
+                args.video.label()
+            );
+            return None;
+        }
     };
     let fps = args.video_max_fps.max(1);
     let mut created: Option<(FfmpegEncoder, String, u8)> = None;
@@ -2051,6 +2171,7 @@ fn capture_loop(
     region: Option<lrc_linux::Region>,
     shared: Arc<Shared>,
     path: &'static str,
+    caps: NegotiatedCaps,
 ) -> Result<(), String> {
     let mut capturer = lrc_linux::X11Capturer::new_with_region(info, region)
         .map_err(|e| format!("创建 X11 采集器失败：{e}"))?;
@@ -2071,7 +2192,7 @@ fn capture_loop(
         ..lrc_codec::Options::default()
     };
     // 视频通道（NVENC）：全屏运动内容走它，否则块模式 intra-only 会把链路打爆
-    let mut video = start_video(args, out_w, out_h, Arc::clone(&shared));
+    let mut video = start_video(args, out_w, out_h, Arc::clone(&shared), &caps);
     let mut mode_switch = ModeSwitch::new(video.is_some());
     let mut total_video_dropped: u64 = 0;
     match video.as_ref() {
@@ -2597,6 +2718,43 @@ mod tests {
 
     fn argv(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn local_caps_gate_video_and_never_claim_window_mode() {
+        let auto = parse_args(argv(&["--password", "1"])).expect("parse");
+        let caps = local_caps(&auto);
+        assert!(caps.supports(feature_bits::VIDEO_H264));
+        assert!(caps.supports(feature_bits::VIDEO_HEVC));
+        // Linux 端没有窗口模式 v1，也没有音频。
+        assert!(!caps.supports(feature_bits::WINDOW_MODE));
+        assert!(!caps.supports(feature_bits::AUDIO_OPUS));
+
+        let off = parse_args(argv(&["--password", "1", "--video", "off"])).expect("parse");
+        assert_eq!(local_caps(&off).codec_mask & codec_bits::H264, 0);
+
+        // 客户端只声明 H.264：交集里没有 HEVC，编码器回落到 H.264。
+        let peer = Caps {
+            features: feature_bits::VIDEO_H264,
+            codec_mask: codec_bits::H264,
+            ..Caps::default()
+        };
+        let n = NegotiatedCaps::intersect(local_caps(&auto), peer);
+        assert!(n.supports_codec(codec_bits::H264));
+        assert!(!n.supports_codec(codec_bits::HEVC));
+
+        // 老客户端不发 ClientCaps：按 legacy 交集，视频必须关闭。
+        let legacy = NegotiatedCaps::intersect(local_caps(&auto), legacy_peer_caps());
+        assert_eq!(legacy.preferred_video_codec(), 0);
+    }
+
+    #[test]
+    fn legacy_peer_still_gets_blocks_and_keyboard() {
+        let args = parse_args(argv(&["--password", "1"])).expect("parse");
+        let n = NegotiatedCaps::intersect(local_caps(&args), legacy_peer_caps());
+        assert!(n.block_mode());
+        assert!(n.supports(feature_bits::KEYBOARD));
+        assert!(!n.window_mode());
     }
 
     #[test]
