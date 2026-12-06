@@ -26,7 +26,7 @@ use crate::cli::Args;
 use crate::input;
 use crate::stats::{self, Stats};
 use crate::video::{Mode, ModeEvent, ModeSwitch, VideoCounters, VideoPipeline, VideoStartup};
-use crate::window::{crop_bgra, map_dirty_rects, RectI, WindowHost, WindowTick};
+use crate::window::{crop_bgra, map_dirty_rects, RectI, WindowHost, WindowTick, Win32Source};
 
 /// 块边长（DESIGN §0：64×64 块）。
 const BLOCK_SIZE: u16 = 64;
@@ -658,7 +658,7 @@ pub fn run(
 
     // 窗口模式（C1：鉴权后 1 秒内先下发一次 WindowList，客户端据此判定支持）
     let mut window_host = if caps.window_mode() {
-        let mut host = WindowHost::new(display_rect(&info));
+        let mut host = WindowHost::new(display_rect(&info), Win32Source);
         let tick = host.tick(Instant::now());
         if let Some(list) = tick.list {
             let n = list.len();
@@ -1703,7 +1703,7 @@ fn capture_loop(
     mut video_startup: Option<VideoStartup>,
     path: &'static str,
     integrity: crate::integrity::Integrity,
-    window: Option<WindowHost>,
+    window: Option<WindowHost<Win32Source>>,
 ) -> Result<(), String> {
     let mut track = Track::new(info.width, info.height)
         .ok_or_else(|| format!("采集尺寸非法 {}x{}", info.width, info.height))?;
@@ -1839,7 +1839,7 @@ fn capture_loop(
                         cursor.set_mapping(mapping, 1.0);
                         shared.set_origin(mapping.origin);
                         if let Some(host) = window.as_mut() {
-                            let mut fresh = WindowHost::new(display_rect(&fresh_info));
+                            let mut fresh = WindowHost::new(display_rect(&fresh_info), Win32Source);
                             fresh.announce_desktop();
                             *host = fresh;
                             window_viewport = None;
@@ -1880,7 +1880,7 @@ fn capture_loop(
                     cursor.set_mapping(mapping, 1.0);
                     shared.set_origin(mapping.origin);
                     if let Some(host) = window.as_mut() {
-                        let mut fresh = WindowHost::new(display_rect(&fresh_info));
+                        let mut fresh = WindowHost::new(display_rect(&fresh_info), Win32Source);
                         fresh.announce_desktop();
                         *host = fresh;
                         window_viewport = None;
@@ -1942,7 +1942,7 @@ fn capture_loop(
                         force_full = true;
                         // 窗口枚举是按显示输出做的：切屏后重建窗口运行时，并显式回桌面视口
                         if let Some(host) = window.as_mut() {
-                            let mut fresh = WindowHost::new(display_rect(&fresh_info));
+                            let mut fresh = WindowHost::new(display_rect(&fresh_info), Win32Source);
                             fresh.announce_desktop();
                             *host = fresh;
                             window_viewport = None;

@@ -21,6 +21,7 @@ members = [
     "crates/lrc-conformance",
     "crates/lrc-hdc",
     "crates/lrc-panel-linux",
+    "crates/lrc-window",
 ]
 
 [workspace.package]
@@ -47,6 +48,7 @@ lrc-directory = { path = "crates/lrc-directory" }
 lrc-conformance = { path = "crates/lrc-conformance" }
 lrc-hdc = { path = "crates/lrc-hdc" }
 lrc-panel-linux = { path = "crates/lrc-panel-linux" }
+lrc-window = { path = "crates/lrc-window" }
 
 anyhow = "1"
 thiserror = "2"

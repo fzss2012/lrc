@@ -27,6 +27,7 @@ use lrc_proto::{
     ServerHello, SessionRoute, VideoFrame, PROTO_VERSION,
 };
 use lrc_transport::link::{self, LinkReader, LinkWriter};
+use lrc_window::{RectI, WindowHost};
 use lrc_transport::account::{self, Role};
 use lrc_transport::managed::{self, Managed};
 use lrc_video::{FfmpegEncoder, VideoEncoder};
@@ -706,6 +707,12 @@ struct Shared {
     /// UDP 链路的 RTT（毫秒 ×10）与丢包（千分比），由读线程发布
     udp_rtt_x10: AtomicU32,
     udp_loss_permille: AtomicU32,
+    /// 本次会话是否协商开启窗口模式（决定读线程是否接受 SelectWindow）
+    window_mode: AtomicBool,
+    /// 客户端请求选择的窗口 id（0=桌面，0xFFFFFFFF=刷新）；采集线程取走后清空
+    select_window: Mutex<Option<u32>>,
+    /// 客户端请求刷新窗口列表
+    window_refresh: AtomicBool,
 }
 
 impl Shared {
@@ -722,6 +729,9 @@ impl Shared {
             select_display: AtomicI32::new(-1),
             udp_rtt_x10: AtomicU32::new(0),
             udp_loss_permille: AtomicU32::new(0),
+            window_mode: AtomicBool::new(false),
+            select_window: Mutex::new(None),
+            window_refresh: AtomicBool::new(false),
         }
     }
 
@@ -793,6 +803,38 @@ impl Shared {
         } else {
             u8::try_from(v).ok()
         }
+    }
+
+    fn set_window_mode(&self, enabled: bool) {
+        self.window_mode.store(enabled, Ordering::Relaxed);
+    }
+
+    fn window_mode(&self) -> bool {
+        self.window_mode.load(Ordering::Relaxed)
+    }
+
+    fn request_window(&self, id: u32) {
+        let mut slot = self
+            .select_window
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *slot = Some(id);
+    }
+
+    /// 采集线程取走窗口选择请求。
+    fn take_window_request(&self) -> Option<u32> {
+        self.select_window
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take()
+    }
+
+    fn request_window_refresh(&self) {
+        self.window_refresh.store(true, Ordering::Relaxed);
+    }
+
+    fn take_window_refresh(&self) -> bool {
+        self.window_refresh.swap(false, Ordering::Relaxed)
     }
 
     fn note_ack(&self, seq: u32, recv_bytes: u64) {
@@ -988,7 +1030,8 @@ const CAPS_WAIT: Duration = Duration::from_millis(300);
 /// WINDOW_MODE；音频也没接。视频按 `--video` 与 ffmpeg 可用编码声明，最终还要与
 /// 客户端交集。
 fn local_caps(args: &Args) -> Caps {
-    let mut features = feature_bits::MULTI_DISPLAY
+    let mut features = feature_bits::WINDOW_MODE
+        | feature_bits::MULTI_DISPLAY
         | feature_bits::KEYBOARD
         | feature_bits::IME
         | feature_bits::FRAME_RATE_HINT;
@@ -1101,6 +1144,31 @@ fn stream_authenticated(
     }
     log::info!("{}", caps_summary(outbound, client_caps, caps));
 
+    // C1：鉴权 + 协商后 1 秒内先下发一次 WindowList（客户端据此打开窗口入口）。
+    let window_host = if caps.window_mode() {
+        match lrc_linux::X11Source::connect() {
+            Ok(source) => {
+                let mut host = WindowHost::new(display_rect(&info), source);
+                let tick = host.tick(Instant::now());
+                if let Some(list) = tick.list {
+                    let n = list.len();
+                    match shared.send(&Message::WindowList(list).encode()) {
+                        Ok(()) => log::info!("已下发 WindowList（{n} 个窗口）"),
+                        Err(e) => log::warn!("发送 WindowList 失败：{e}"),
+                    }
+                }
+                shared.set_window_mode(true);
+                Some(host)
+            }
+            Err(e) => {
+                log::warn!("窗口模式不可用（X11 枚举失败）：{e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     // 3.1) 显示输出列表：鉴权与协商之后下发，客户端据此出"切屏"菜单（回 SelectDisplay）
     let displays = display_list(&info);
     let summary = displays
@@ -1135,7 +1203,7 @@ fn stream_authenticated(
         }
     };
 
-    let result = capture_loop(args, info, region, Arc::clone(&shared), path, caps);
+    let result = capture_loop(args, info, region, Arc::clone(&shared), path, caps, window_host);
 
     shared.stop_now();
     shared.shutdown();
@@ -1287,6 +1355,21 @@ fn handle_incoming(payload: &[u8], shared: &Shared) {
         Message::SelectDisplay(sel) => {
             log::info!("客户端请求切换显示输出 → #{}", sel.index);
             shared.request_display(sel.index);
+        }
+        Message::SelectWindow(sel) => {
+            if shared.window_mode() {
+                log::info!(
+                    "客户端请求选择窗口 id={}（0=整桌面，0xFFFFFFFF=刷新列表）",
+                    sel.id
+                );
+                if sel.id == lrc_proto::WINDOW_REFRESH {
+                    shared.request_window_refresh();
+                } else {
+                    shared.request_window(sel.id);
+                }
+            } else {
+                log::debug!("忽略 SelectWindow（本次会话未协商窗口模式）");
+            }
         }
         other => log::debug!("忽略消息 {other:?}"),
     }
@@ -1665,6 +1748,11 @@ fn sorted_monitors() -> Result<Vec<lrc_linux::MonitorInfo>, String> {
 ///
 /// X11 双屏被合成一张 root 时"整屏"本身也是一路有意义的输出（默认就是它），
 /// 所以固定排 0；单台显示器序号从 1 开始，随时可以切回整屏。
+/// 桌面在虚拟桌面里的矩形。X11 的 root 原点就是 (0, 0)。
+fn display_rect(info: &lrc_linux::DisplayInfo) -> RectI {
+    RectI::new(0, 0, info.width, info.height)
+}
+
 fn display_list(info: &lrc_linux::DisplayInfo) -> Vec<ProtoDisplay> {
     match sorted_monitors() {
         Ok(monitors) => display_list_from(info, &monitors),
@@ -1829,6 +1917,13 @@ impl ModeSwitch {
             return;
         }
         self.mode = VidMode::Video;
+        self.high = 0;
+        self.low = 0;
+    }
+
+    /// 强制回块模式（窗口模式 v1 不支持视频通道）。
+    fn force_blocks(&mut self) {
+        self.mode = VidMode::Blocks;
         self.high = 0;
         self.low = 0;
     }
@@ -2172,6 +2267,7 @@ fn capture_loop(
     shared: Arc<Shared>,
     path: &'static str,
     caps: NegotiatedCaps,
+    mut window: Option<WindowHost<lrc_linux::X11Source>>,
 ) -> Result<(), String> {
     let mut capturer = lrc_linux::X11Capturer::new_with_region(info, region)
         .map_err(|e| format!("创建 X11 采集器失败：{e}"))?;
@@ -2281,11 +2377,85 @@ fn capture_loop(
                         have_prev = false;
                         mode_switch.reset_streaks();
                         next_grab_at = Instant::now();
+                        if let Some(host) = window.as_mut() {
+                            // 切屏后窗口坐标仍以 root 为基准，视口先回整桌面重新枚举。
+                            host.announce_desktop();
+                        }
                     }
                     Err(e) => log::warn!("切换显示输出 #{index} 失败，保持当前画面：{e}"),
                 },
                 Err(e) => log::warn!("忽略显示输出切换请求 #{index}：{e}"),
             }
+        }
+
+        // ---------- 窗口模式：列表/视口推进（C1/C2/C5/C6/C7）----------
+        let mut window_active = false;
+        if let Some(host) = window.as_mut() {
+            if let Some(id) = shared.take_window_request() {
+                host.request(id);
+            }
+            if shared.take_window_refresh() {
+                host.request(lrc_proto::WINDOW_REFRESH);
+            }
+            let tick = host.tick(Instant::now());
+            if let Some(list) = tick.list {
+                let n = list.len();
+                if let Err(e) = shared.send(&Message::WindowList(list).encode()) {
+                    log::warn!("发送 WindowList 失败：{e}");
+                    break;
+                }
+                log::info!("已下发 WindowList（{n} 个窗口）");
+            }
+            if let Some(rect) = tick.rect {
+                // C2：先发 CaptureRect，紧跟着的下一帧必须是 FULL（下面 force_full）。
+                if let Err(e) = shared.send(&Message::CaptureRect(rect).encode()) {
+                    log::warn!("发送 CaptureRect 失败：{e}");
+                    break;
+                }
+                let vp = host.capture_rect();
+                match lrc_linux::Region::new(vp.x, vp.y, vp.w, vp.h) {
+                    Some(region) => {
+                        match lrc_linux::X11Capturer::new_with_region(info, Some(region)) {
+                            Ok(fresh) => {
+                                capturer = fresh;
+                                let (ox, oy) = capturer.origin();
+                                origin_x = ox;
+                                origin_y = oy;
+                                lrc_linux::set_pointer_origin(ox, oy);
+                                let (w, h) = capturer.size();
+                                out_w = w;
+                                out_h = h;
+                                force_full = true;
+                                have_prev = false;
+                                // 窗口模式 v1 只用块模式（VideoAu 是整帧语义，没有 viewport）。
+                                mode_switch.disable();
+                                video = None;
+                                log::info!(
+                                    "视口变更 → {w}x{h}+{ox}+{oy} reason={}；CaptureRect 已发，紧跟 FULL",
+                                    rect.reason
+                                );
+                            }
+                            Err(e) => log::warn!("切换窗口视口失败，保持当前画面：{e}"),
+                        }
+                    }
+                    None => log::warn!(
+                        "窗口视口非法 {}x{}+{}+{}，保持当前画面",
+                        vp.w, vp.h, vp.x, vp.y
+                    ),
+                }
+                next_grab_at = Instant::now();
+            }
+            if tick.paused {
+                // C5：选中窗口最小化 → 暂停发帧，恢复后自动续播。
+                std::thread::sleep(Duration::from_millis(100));
+                next_grab_at = Instant::now();
+                continue;
+            }
+            window_active = host.is_window();
+        }
+        if window_active && mode_switch.mode() == VidMode::Video {
+            mode_switch.force_blocks();
+            force_full = true;
         }
 
         // 统计行（每秒一行）。注意：判定/统计都必须跑，--stats 只控制打印，
@@ -2726,8 +2896,8 @@ mod tests {
         let caps = local_caps(&auto);
         assert!(caps.supports(feature_bits::VIDEO_H264));
         assert!(caps.supports(feature_bits::VIDEO_HEVC));
-        // Linux 端没有窗口模式 v1，也没有音频。
-        assert!(!caps.supports(feature_bits::WINDOW_MODE));
+        // 窗口模式已实现；音频仍未接。
+        assert!(caps.supports(feature_bits::WINDOW_MODE));
         assert!(!caps.supports(feature_bits::AUDIO_OPUS));
 
         let off = parse_args(argv(&["--password", "1", "--video", "off"])).expect("parse");

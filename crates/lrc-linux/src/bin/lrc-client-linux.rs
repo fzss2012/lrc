@@ -23,8 +23,9 @@ use hmac::{Hmac, Mac};
 use lrc_codec as codec;
 use lrc_proto::{
     auth_reason, codec_bits, codec_tag, feature_bits, legacy_peer_caps, Caps, ClientHello,
-    DisplayInfo, FrameAck, Grid, InputEvent, Message, NegotiatedCaps, Pong, SelectDisplay,
-    SessionRoute, VideoAu, VideoFrame, MSG_INPUT_EVENT, PROTO_VERSION,
+    DisplayInfo, FrameAck, FrameRate, Grid, InputEvent, Message, NegotiatedCaps, Pong, SelectDisplay,
+    SelectWindow, SessionRoute, VideoAu, VideoFrame, WindowInfo, MSG_INPUT_EVENT, PROTO_VERSION,
+    WINDOW_DESKTOP, WINDOW_REFRESH,
 };
 use lrc_transport::link::{self, LinkReader, LinkWriter};
 use lrc_transport::account::{self, Role, ViewerGrant};
@@ -326,6 +327,7 @@ struct SessionOutput {
     tx: Sender<Vec<u8>>,
     generation: u64,
     displays: Vec<u8>,
+    windows: Vec<u32>,
 }
 
 struct Shared {
@@ -470,6 +472,7 @@ impl Shared {
             tx,
             generation,
             displays: Vec::new(),
+            windows: Vec::new(),
         });
         true
     }
@@ -494,6 +497,31 @@ impl Shared {
         let out = guard.as_mut()?;
         out.displays = list.iter().map(|display| display.index).collect();
         Some(out.generation)
+    }
+
+    fn set_window_list(&self, list: &[WindowInfo]) -> Option<u64> {
+        let mut guard = lock(&self.out);
+        if self.ended.load(Ordering::Acquire) || self.quit.load(Ordering::Acquire) {
+            return None;
+        }
+        let out = guard.as_mut()?;
+        out.windows = list.iter().map(|window| window.id).collect();
+        Some(out.generation)
+    }
+
+    fn select_window(&self, generation: u64, id: u32) -> bool {
+        let guard = lock(&self.out);
+        if self.ended.load(Ordering::Acquire) || self.quit.load(Ordering::Acquire) {
+            return false;
+        }
+        guard.as_ref().is_some_and(|out| {
+            out.generation == generation
+                && (id == WINDOW_DESKTOP || id == WINDOW_REFRESH || out.windows.contains(&id))
+                && out
+                    .tx
+                    .send(Message::SelectWindow(SelectWindow { id }).encode())
+                    .is_ok()
+        })
     }
 
     fn select_display(&self, generation: u64, index: u8) -> bool {
@@ -775,6 +803,8 @@ fn supervise(cfg: Config, shared: Arc<Shared>) {
         spawn_writer(writer, rx);
         log::info!("已连接（{path}），开始接收");
         shared.send(Message::RequestFull.encode());
+        // 会话建立后发一次帧率提示（PROTOCOL §5.4）；被控端按自身 --fps 钳制。
+        let _ = tx.send(Message::FrameRate(FrameRate { fps: 60 }).encode());
         spawn_control(shared.clone());
 
         let end = session_loop(&mut reader, &shared, &tx, managed, pending);
@@ -1117,6 +1147,7 @@ fn local_caps() -> Caps {
             | feature_bits::KEYBOARD
             | feature_bits::IME
             | feature_bits::FRAME_RATE_HINT
+            | feature_bits::WINDOW_MODE
             | feature_bits::VIDEO_H264
             | feature_bits::VIDEO_HEVC,
         max_fps: 120,
@@ -1419,6 +1450,61 @@ fn session_loop(
                 if changed {
                     log::info!("被控端尺寸变化: {}x{}", hello.width, hello.height);
                     let _ = tx.send(Message::RequestFull.encode());
+                }
+            }
+            Message::WindowList(list) => {
+                let summary: Vec<String> = list
+                    .iter()
+                    .map(|w| format!("{}:{}x{}", w.id, w.width, w.height))
+                    .collect();
+                log::info!("可用窗口 {} 个：{}", list.len(), summary.join("，"));
+                if managed {
+                    if let Some(generation) = shared.set_window_list(&list) {
+                        let items: String = list
+                            .iter()
+                            .map(|w| {
+                                let title: String = w
+                                    .title
+                                    .chars()
+                                    .map(|c| if c.is_whitespace() { '_' } else { c })
+                                    .take(40)
+                                    .collect();
+                                format!(" {}:{}x{}:{}", w.id, w.width, w.height, title)
+                            })
+                            .collect();
+                        println!("windows {generation}{items}");
+                    }
+                }
+            }
+            Message::CaptureRect(rect) => {
+                let valid = rect.width > 0
+                    && rect.height > 0
+                    && rect.width <= 16384
+                    && rect.height <= 16384;
+                if !valid {
+                    log::warn!(
+                        "忽略非法 CaptureRect {}x{}+{}+{}",
+                        rect.width, rect.height, rect.origin_x, rect.origin_y
+                    );
+                } else {
+                    let changed = {
+                        let mut remote = lock(&shared.remote);
+                        let size = Some((rect.width, rect.height));
+                        if *remote != size {
+                            *remote = size;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        frame_geometry = display_geometry::FrameGeometry::default();
+                        log::info!(
+                            "帧空间变更 → {}x{} origin=({}, {}) reason={}",
+                            rect.width, rect.height, rect.origin_x, rect.origin_y, rect.reason
+                        );
+                        let _ = tx.send(Message::RequestFull.encode());
+                    }
                 }
             }
             // 本版不自绘光标：X11 窗口有自己的指针，避免画两遍
@@ -2501,6 +2587,16 @@ fn handle_managed_control(shared: &Shared, title: &str, line: &str) {
         if let (Ok(generation), Ok(index)) = (generation.parse(), index.parse()) {
             shared.select_display(generation, index);
         }
+        return;
+    }
+
+    let mut fields = line.split_ascii_whitespace();
+    if let (Some("select-window"), Some(generation), Some(id), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    {
+        if let (Ok(generation), Ok(id)) = (generation.parse(), id.parse()) {
+            shared.select_window(generation, id);
+        }
     }
 }
 
@@ -2563,6 +2659,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn select_window_only_accepts_advertised_ids() {
+        let shared = Shared::new("test".into());
+        let (tx, rx) = channel();
+        assert!(shared.open_session(tx, 1));
+        let list = vec![WindowInfo {
+            id: 7,
+            x: 10,
+            y: 20,
+            width: 800,
+            height: 600,
+            flags: 0,
+            title: "编辑器".into(),
+        }];
+        assert_eq!(shared.set_window_list(&list), Some(1));
+        assert!(!shared.select_window(1, 8), "列表里没有的 id 必须拒绝");
+        assert!(!shared.select_window(2, 7), "generation 不匹配必须拒绝");
+        assert!(shared.select_window(1, 7));
+        assert!(matches!(
+            Message::decode(&rx.try_recv().unwrap()),
+            Ok(Message::SelectWindow(_))
+        ));
+        // 回桌面与刷新哨兵总是允许
+        assert!(shared.select_window(1, WINDOW_DESKTOP));
+        assert!(shared.select_window(1, WINDOW_REFRESH));
+    }
+
+    #[test]
     fn view_only_drops_input_at_the_send_choke_point() {
         let shared = Shared::new("test".into());
         let (tx, _rx) = channel();
@@ -2589,7 +2712,7 @@ mod tests {
         let caps = local_caps();
         assert_eq!(caps.codec_mask & codec_bits::H264, codec_bits::H264);
         assert_eq!(caps.codec_mask & codec_bits::HEVC, codec_bits::HEVC);
-        assert!(!caps.supports(feature_bits::WINDOW_MODE));
+        assert!(caps.supports(feature_bits::WINDOW_MODE));
         assert!(!caps.supports(feature_bits::AUDIO_OPUS));
     }
 

@@ -648,6 +648,7 @@ dependencies = [
  "lrc-transport",
  "lrc-udp",
  "lrc-video",
+ "lrc-window",
  "sha2",
  "windows",
 ]
@@ -667,6 +668,7 @@ dependencies = [
  "lrc-transport",
  "lrc-udp",
  "lrc-video",
+ "lrc-window",
  "sha2",
  "thiserror",
  "x11rb",
@@ -763,6 +765,14 @@ version = "0.2.0-rc.1"
 dependencies = [
  "anyhow",
  "env_logger",
+ "log",
+ "lrc-proto",
+]
+
+[[package]]
+name = "lrc-window"
+version = "0.2.0-rc.1"
+dependencies = [
  "log",
  "lrc-proto",
 ]

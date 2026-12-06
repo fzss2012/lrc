@@ -200,6 +200,10 @@ count=0 表示无可用窗口。标题按 UTF-8 字符边界截断。id=0 保留
 > PICO/Harmony 客户端侧窗口 UI 已实现，真机联调待做。
 > 引入 FEATURE_WINDOW_MODE 后，C1 的 1 秒探测只保留给老端兼容；新端以 HostCaps 的 WINDOW_MODE 为准。
 >
+> 2026-12-06（Linux）：`lrc-linux` 被控端/主控端补齐 C1–C7（X11 EWMH 枚举 + 裁剪式视口），
+> 两端在 CAPABILITIES 中声明 WINDOW_MODE；窗口模式仍只用块模式。
+> 纯逻辑（注册表/视口/节流）抽到 `crates/lrc-window`，Windows 与 Linux 共用。
+>
 > 实现要点：视口切换先发 CAPTURE_RECT，然后用 GDI 同步抓一帧新视口补 FULL（不依赖 DXGI
 > 在静止桌面是否有新帧）；窗口模式 v1 只用块模式（VideoAu 是整帧语义，没有 viewport）。
 

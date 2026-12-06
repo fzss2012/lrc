@@ -1,0 +1,9 @@
+[package]
+name = "lrc-window"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lrc-proto.workspace = true
+log.workspace = true

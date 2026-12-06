@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 lrc-proto.workspace = true
+lrc-window.workspace = true
 lrc-codec.workspace = true
 lrc-capture.workspace = true
 lrc-transport.workspace = true

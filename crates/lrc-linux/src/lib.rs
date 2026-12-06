@@ -14,6 +14,7 @@
 pub mod capture;
 pub mod cursor;
 pub mod display;
+pub mod window_source;
 pub mod ime;
 pub mod input;
 mod physical_keys;
@@ -21,6 +22,7 @@ mod physical_keys;
 pub use capture::{Frame, X11Capturer};
 pub use cursor::{CursorPoll, CursorShape, CursorState, CursorWatcher, CursorWatcherStats};
 pub use display::{monitors, pick_monitor, DisplayInfo, MonitorInfo, Region};
+pub use window_source::X11Source;
 pub use input::{
     send_key, send_mouse_button, send_mouse_move, send_scancode, send_wheel, set_pointer_origin,
 };

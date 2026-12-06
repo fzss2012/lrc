@@ -18,6 +18,7 @@ path = "src/bin/x11-probe.rs"
 
 [dependencies]
 lrc-proto.workspace = true
+lrc-window.workspace = true
 lrc-codec.workspace = true
 lrc-transport.workspace = true
 lrc-udp.workspace = true

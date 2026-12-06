@@ -601,7 +601,7 @@ Linux 被控端/主控端已接入 `spec/CAPABILITIES.md` 的 `CLIENT_CAPS(0x08)
 | 多显示器 / 切屏 | ✅ | ✅ |
 | 键盘 / 输入法 | ✅（XKB 物理键位 + IBus 守卫） | ✅ |
 | FRAME_RATE(0x36) 提示 | ✅ | ✅ |
-| 窗口模式 v1（C1–C7） | ❌ 未实现 | ❌ 未实现 |
+| 窗口模式 v1（C1–C7） | ✅（X11 EWMH 枚举 + 裁剪式） | ✅（managed 选择） |
 | 音频 Opus | ❌ 未接 | ❌ 未接 |
 | 视频 H.264 / HEVC | ✅ 按 `--video` 声明 | ✅ ffmpeg 解码 |
 | VIEW_ONLY | ❌ 本端不声明 | 收到即丢弃键鼠事件 |
@@ -613,6 +613,35 @@ Linux 被控端/主控端已接入 `spec/CAPABILITIES.md` 的 `CLIENT_CAPS(0x08)
 - `DisplayList` 已挪到能力协商之后发送（此前它在 `AuthResult` 之前，
   老客户端会在握手阶段报“期望 AuthResult”）。
 - 协商结果只降级能力，不会因为 300ms 没等到对端消息就把会话判失败。
+
+## 窗口模式 v1（C1–C7）
+
+被控端用 X11 EWMH 枚举可投送窗口（`_NET_CLIENT_LIST_STACKING`，标题取 `_NET_WM_NAME`），
+跳过 dock/desktop/menu/tooltip 等外壳窗口；主控端在 managed 模式下输出窗口列表并接受选择。
+
+| 契约 | 实现 |
+|---|---|
+| C1 | 鉴权 + 能力协商后立刻发 WindowList（新端不再走 1 秒探测） |
+| C2 | 视口变更先发 CaptureRect，随后重建 X11 采集区域并强制下一帧 FULL |
+| C3 | 帧空间 = 视口矩形，块坐标以视口左上角为原点（裁剪式抓取） |
+| C4 | 输入注入原点 = 视口原点（`set_pointer_origin`），光标坐标同口径 |
+| C5 | 窗口关闭/最小化由 `WindowHost::tick` 检测：回桌面或暂停发帧并刷新列表 |
+| C6 | CaptureRect 节流 100ms（`lrc-window` 内部合并拖动/缩放） |
+| C7 | 会话内 id 由窗口句柄单调分配，不复用 |
+
+managed 协议（供 `lrc-panel-linux` 等上层调用）：
+
+    被控端 → 客户端：windows <generation> <id>:<w>x<h>:<title> ...
+    客户端 → 被控端：select-window <generation> <id>   # 0 = 整桌面，4294967295 = 刷新
+
+`<generation>` 与 displays 一致：重连后旧命令会被丢弃。标题里的空白替换成 `_`，最多 40 字符。
+
+限制（v1）：
+
+- **裁剪式抓取**：被其他窗口遮挡时看到的是遮挡内容（截屏语义，与 Windows 版一致）。
+- 窗口视口下**只用块模式**：切进窗口会丢弃视频编码器，本会话不再恢复。
+- 仅 X11；Wayland 不在范围。
+- 主控端非 managed 模式没有窗口选择 UI（能力位仍声明，列表只进日志）。
 
 ## 链路语义契约：EOF ≠ 读超时（P0，必须两端都重新编译）
 
