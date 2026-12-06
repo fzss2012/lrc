@@ -3,8 +3,14 @@ use std::io::{self, BufRead, Write};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use crate::session::Shared;
-use lrc_transport::account;
+use crate::link::{LinkReader, LinkWriter};
+use crate::{account, link, Conn};
+use lrc_udp::UdpConn;
+use std::net::{SocketAddr, TcpListener};
+
+pub trait ManagedSession: Send + Sync {
+    fn end_by_user(&self);
+}
 
 #[derive(Default)]
 enum State {
@@ -18,7 +24,7 @@ enum State {
     },
     Active {
         id: String,
-        connection: Weak<Shared>,
+        connection: Weak<dyn ManagedSession>,
     },
 }
 
@@ -113,7 +119,12 @@ impl Managed {
         }
     }
 
-    pub fn activate(&self, id: &str, path: &str, session: &Arc<Shared>) -> bool {
+    pub fn activate<S: ManagedSession + 'static>(
+        &self,
+        id: &str,
+        path: &str,
+        session: &Arc<S>,
+    ) -> bool {
         let mut state = self.state.lock().unwrap();
         if !matches!(&*state, State::Granted { id: got, deadline, .. } if got == id && *deadline > Instant::now())
         {
@@ -121,7 +132,7 @@ impl Managed {
         }
         *state = State::Active {
             id: id.to_owned(),
-            connection: Arc::downgrade(session),
+            connection: Arc::downgrade(session) as Weak<dyn ManagedSession>,
         };
         event(&format!("connected {id} {path}"));
         true
@@ -134,6 +145,97 @@ impl Managed {
             event(&format!("disconnected {id}"));
         }
     }
+}
+
+/// 一条已经就绪的链路。
+pub struct AcquiredLink {
+    pub writer: LinkWriter,
+    pub reader: LinkReader,
+    /// 进 --stats 的 path= 字段（tcp / direct_udp / relay_udp）
+    pub path: &'static str,
+    /// UDP 路径时带上（读 rtt/loss 给 stats 与自适应控制器）
+    pub udp: Option<Arc<UdpConn>>,
+}
+
+// Holding this sender until the session returns prevents the UDP worker from
+// re-registering the room and replacing the relay tag of the active link.
+pub type ManagedLink = (AcquiredLink, Option<std::sync::mpsc::Sender<()>>);
+
+pub fn managed_links(
+    listener: Option<&TcpListener>,
+    signal: Option<SocketAddr>,
+    room: u32,
+    peer_wait: Duration,
+    punch_timeout: Duration,
+    direct_only: bool,
+) -> Result<std::sync::mpsc::Receiver<ManagedLink>, String> {
+    let (links, incoming) = std::sync::mpsc::sync_channel(0);
+    if let Some(listener) = listener {
+        let tcp = listener.try_clone().map_err(|e| e.to_string())?;
+        event("tcp_ready");
+        let links = links.clone();
+        std::thread::spawn(move || loop {
+            match Conn::accept(&tcp).and_then(link::from_tcp) {
+                Ok((writer, reader)) => {
+                    let link = AcquiredLink {
+                        writer,
+                        reader,
+                        path: link::PATH_TCP,
+                        udp: None,
+                    };
+                    let _ = links.try_send((link, None));
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(200)),
+            }
+        });
+    }
+    if let Some(relay) = signal {
+        std::thread::spawn(move || loop {
+            let mut host = match lrc_relay::HostSession::register(relay, room, None) {
+                Ok(host) => host,
+                Err(e) => {
+                    event("preparing");
+                    log::warn!("登记设备房间失败：{e}");
+                    std::thread::sleep(Duration::from_secs(1));
+                    continue;
+                }
+            };
+            event("ready");
+            // Periodic re-registration also recovers from a relay restart.
+            let Ok(Some(peer)) = host.wait_peer(peer_wait) else {
+                continue;
+            };
+            let mode = match host.punch(peer, punch_timeout) {
+                Ok(lrc_relay::PunchResult::Direct(_)) => lrc_udp::PeerMode::Direct,
+                Ok(lrc_relay::PunchResult::Failed) if !direct_only => lrc_udp::PeerMode::Relay {
+                    relay,
+                    src_tag: host.tag(),
+                    dst_tag: lrc_relay::RELAY_DST_TAG_ROOM,
+                },
+                _ => continue,
+            };
+            let path = mode.kind();
+            let destination = match mode {
+                lrc_udp::PeerMode::Direct => peer,
+                _ => relay,
+            };
+            let Ok(conn) = UdpConn::new(host.take_socket(), destination, mode) else {
+                continue;
+            };
+            let udp = Arc::new(conn);
+            let link = AcquiredLink {
+                writer: LinkWriter::Udp(udp.clone()),
+                reader: LinkReader::Udp(udp.clone()),
+                path,
+                udp: Some(udp),
+            };
+            let (slot, done) = std::sync::mpsc::channel();
+            if links.try_send((link, Some(slot))).is_ok() {
+                let _ = done.recv();
+            }
+        });
+    }
+    Ok(incoming)
 }
 
 #[cfg(test)]
@@ -149,7 +251,10 @@ mod tests {
         control.command(&format!("grant session-a {key} 0"));
         assert!(matches!(*control.state.lock().unwrap(), State::Lookup(_)));
         control.command(&format!("grant session-a {key} 20"));
-        assert!(matches!(*control.state.lock().unwrap(), State::Granted { .. }));
+        assert!(matches!(
+            *control.state.lock().unwrap(),
+            State::Granted { .. }
+        ));
         control.command("revoke session-a");
         control.command(&format!("grant session-a {key} 30"));
         assert!(matches!(*control.state.lock().unwrap(), State::Idle));

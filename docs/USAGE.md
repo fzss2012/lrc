@@ -17,7 +17,8 @@ lrc 是一个**单流点对点**的 Windows 远控：被控端 `lrc-host` 采集
 ### 个人账号面板
 
 1. 在服务器上配置个人账号、可信 HTTPS 证书和 UDP 中继。客户端使用构建时的发行配置。[部署说明](PERSONAL-DIRECTORY-DEPLOY.md)
-2. 每台 Windows 电脑使用同一版本的 `lrc-panel.exe`、`lrc-client.exe` 和 `lrc-host.exe`。双击面板并登录同一账号。仅用于操作其他电脑的设备，可在登录前取消勾选「允许本机被控」。
+2. Linux（X11）用户使用 `lrc-panel-linux` 登录同一账号。[Linux 构建、依赖与迁移](LINUX.md#个人账号登录)
+   每台 Windows 电脑使用同一版本的 `lrc-panel.exe`、`lrc-client.exe` 和 `lrc-host.exe`。双击面板并登录同一账号。仅用于操作其他电脑的设备，可在登录前取消勾选「允许本机被控」。
 3. 在「我的其他电脑」选中设备并点「连接」。选中同名设备时可核对名称旁的短标识。设备可改名，离线后仍会显示最后在线时间。目录连接中断时，面板显示上次更新时间，已有画面可以继续使用。
 4. 关闭面板窗口会缩到托盘。成功登录后，后台在该 Windows 用户下次登录桌面时恢复运行。被控方可点「结束当前会话」断开对方，或关闭「允许本机被控」停止所有入站连接。「连接详情」显示传输路径、画面服务和独立的 SSH 隧道开关。
 
@@ -39,7 +40,7 @@ lrc 是一个**单流点对点**的 Windows 远控：被控端 `lrc-host` 采集
 | 功能 | 依赖 ffmpeg | 没有 ffmpeg / 没有 NVENC 时的行为 |
 |---|---|---|
 | 块模式（默认路径） | 不依赖 | 正常工作（纯 Rust：zstd + jpeg-encoder） |
-| 视频通道（`--video auto/hevc/h264`） | 依赖 | 会话建立时**探测失败 → 打一次告警 → 永久块模式**，本会话不重试 |
+| 视频通道（`--video auto/hevc/h264`） | 依赖 | 会话建立时探测可用的编码器，全部失败则本会话使用块模式 |
 | 音频通道（`--audio on`，默认开） | 依赖（Opus 编解码走 ffmpeg 子进程） | 告警一次并**本会话永久关闭音频**，视频/块模式不受影响；见 §6.2 |
 | 验收脚本 | 依赖（`ffplay` 放测试画面） | 视频相关项会失败或被跳过 |
 
@@ -318,10 +319,10 @@ fps=30 recv_kbps=1204.5 decoded_blocks=510 rtt_ms=12.300 mode=blocks video_fps=0
 
 ### 6.1 没有 NVENC / 视频通道起不来
 
-- 现象：host 日志 `视频通道不可用（永久使用块模式）：...`，`--stats` 里 `mode` 永远是 `blocks`。
-- `--video auto` 与 `--video hevc` **都只探测 `hevc_nvenc`**，失败**不会自动回退 h264**；想试 h264 必须显式 `--video h264`。
+- 现象：host 日志显示 `视频通道不可用（永久使用块模式）`，`--stats` 里 `mode` 持续为 `blocks`。
+- `--video auto` 依次探测 `hevc_nvenc` 和 `h264_nvenc`。显式指定 `--video hevc` 或 `--video h264` 时只探测对应编码器。
 - 探测是**会话建立时真跑一次最短编码**，不是查注册表；以实际为准。
-- 失败一次后**本会话内永久块模式**，不重试；重连或重启 host 才会重新探测。
+- 编码器探测全部失败，或推流期间编码器失效时，本会话使用块模式。重连时重新探测。
 - 完全没有 N 卡时用 `--video off`，省掉探测告警。
 
 ### 6.2 没有音频 / 没声音
@@ -426,7 +427,7 @@ cargo run --release -p lrc-bench -- --frames 120                      # 离线�
 
 1. **音频**：host `--audio on`（默认）已接 WASAPI 回环 → Opus 32 kbps → `AudioFrame`；实测 140 包/14 s ≈ 38 kbps（含 Ogg 页头开销），静音时 0 字节。设备不可用则本会话永久关闭。
 2. **切屏**：host 已支持 `DisplayList` + `SelectDisplay`（重建采集器 + 换 origin + 整帧重同步）；切到与视频编码器创建尺寸不同的输出时，本会话禁用视频通道（否则整帧尺寸对不上）。
-3. **`--video auto/hevc` 不回退 h264**：hevc_nvenc 探测失败即整条视频通道关闭。
+3. **视频编码依赖 NVENC**：显卡或驱动无法使用 NVENC 时，画面通过块模式传输。
 4. **视频通道失败是永久性的**（本会话内），不会自动重试。
 5. **`--budget-bps` 会覆盖 `--fps`/`--quality`/`--video-bitrate` 的固定值**（fps 不超过 `--fps`），开了预算就别指望固定画质。
 6. **client 的密码只能走命令行**（无环境变量），会出现在 `tasklist`/进程命令行里；host 可用 `LRC_PASSWORD` 规避。

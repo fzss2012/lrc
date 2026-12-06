@@ -38,7 +38,7 @@
 
 ## 快速开始
 
-Windows 面板支持用一个个人账号连接自己的多台电脑。先部署账号与设备目录，再把同一次构建生成的 `lrc-panel.exe`、`lrc-host.exe`、`lrc-client.exe` 放到每台电脑的同一目录。在两端打开面板并登录，从「我的其他电脑」选中对方，点击「连接」。[账号与目录部署](docs/PERSONAL-DIRECTORY-DEPLOY.md) · [面板使用说明](docs/USAGE.md#个人账号面板)
+Windows 和 Linux（X11）面板支持用同一个账号连接自己的多台电脑。先部署账号与设备目录，每台电脑将本平台同一次构建生成的面板、被控端和控制端放在同一目录。在两端打开面板并登录，从「我的其他电脑」选中对方，点击「连接」。[账号与目录部署](docs/PERSONAL-DIRECTORY-DEPLOY.md) · [面板使用说明](docs/USAGE.md#个人账号面板)
 
 ```powershell
 cargo build --release --locked -p lrc-panel -p lrc-host -p lrc-client
@@ -55,12 +55,12 @@ target\release\lrc-host.exe --listen 0.0.0.0:7800 --password 1234 --display 0 --
 target\release\lrc-client.exe --connect 127.0.0.1:7800 --password 1234 --stats
 ```
 
-Linux（X11）图形控制面板：构建三个二进制后直接运行（面板要找得到同目录的 host/client）：
+Linux（X11）在桌面终端构建三个程序并打开面板。使用与 Windows 相同的账号和密码登录，从「我的其他电脑」选择目标。Linux 使用系统钥匙环保存设备凭据。[Linux 依赖与旧版迁移](docs/LINUX.md#个人账号登录)
 
 ```bash
 cargo build --release -p lrc-linux --bin lrc-host-linux --bin lrc-client-linux \
                       -p lrc-panel-linux --bin lrc-panel-linux
-DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority target/release/lrc-panel-linux
+target/release/lrc-panel-linux
 ```
 
 也可以从 Windows 一键构建+安装（含桌面菜单入口）：

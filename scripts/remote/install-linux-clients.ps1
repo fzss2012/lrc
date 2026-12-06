@@ -5,10 +5,10 @@
   1) 同步源码并在 yanfa2 上构建 lrc-host-linux / lrc-client-linux / lrc-panel-linux
   2) 二进制装到 ~/lrc/bin/
   3) 写桌面入口 ~/.local/share/applications/lrc-panel.desktop（应用菜单里可搜到）
-  4) 写 systemd 用户服务（host 常驻，x11vnc 可选；面板默认接管这个 host 服务）
+  4) 默认启动个人账号面板。-Legacy 安装旧密码面板和 systemd 用户服务。
 .EXAMPLE
   powershell -NoProfile -File scripts\remote\install-linux-clients.ps1
-  powershell -NoProfile -File scripts\remote\install-linux-clients.ps1 -Password 1234 -Signal 118.24.79.47:7801 -Room 1
+  powershell -NoProfile -File scripts\remote\install-linux-clients.ps1 -Legacy -Password 1234 -Signal 118.24.79.47:7801 -Room 1
   powershell -NoProfile -File scripts\remote\install-linux-clients.ps1 -SkipBuild
 #>
 param(
@@ -26,6 +26,7 @@ param(
     # P2P（UDP 直连/中继）：两端要填同一个信令服务器和房间号。留空 = 只走 TCP。
     [string]$P2p      = 'auto',
     [int]$PeerWait    = 3,
+    [switch]$Legacy,
     [switch]$SkipBuild
 )
 $ErrorActionPreference = 'Stop'
@@ -41,7 +42,7 @@ $prev = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
 
 function Run-Remote([string]$cmd) {
-    & ssh @sshOpts $target $cmd
+    & ssh @sshOpts $target $cmd | Out-Host
     if ($LASTEXITCODE -ne 0) { Write-Host ('远程命令失败: ' + $cmd) -ForegroundColor Red; return $false }
     return $true
 }
@@ -53,26 +54,62 @@ if (-not $SkipBuild) {
 }
 
 Write-Host '=== [2/6] 安装二进制到 ~/lrc/bin ===' -ForegroundColor Cyan
-Run-Remote 'mkdir -p ~/lrc/bin && cp ~/lrc-build/target/release/lrc-host-linux ~/lrc-build/target/release/lrc-client-linux ~/lrc-build/target/release/lrc-panel-linux ~/lrc/bin/ && ls -la ~/lrc/bin/' | Out-Null
+if (-not (Run-Remote 'mkdir -p ~/lrc/bin && for f in lrc-client-linux lrc-host-linux lrc-panel-linux; do install -m 755 ~/lrc-build/target/release/$f ~/lrc/bin/$f.new && mv -f ~/lrc/bin/$f.new ~/lrc/bin/$f || exit 1; done')) { throw '安装二进制失败' }
 
-Write-Host '=== [3/6] 面板配置（P2P 参数写进 config.txt）===' -ForegroundColor Cyan
-# 面板的默认配置模板由二进制自己提供（--print-default-config），首次安装落盘；
-# 之后按参数把 P2P 段的 signal/room/p2p/peer_wait 改成这次安装要用的值。
-$cfgCmd = 'mkdir -p ~/.config/lrc && chmod 700 ~/.config/lrc && if [ ! -f ~/.config/lrc/config.txt ]; then ~/lrc/bin/lrc-panel-linux --print-default-config > ~/.config/lrc/config.txt; fi'
-if ($Signal) {
-    $cfgCmd = $cfgCmd + ' && sed -i "s|^signal=.*|signal=' + $Signal + '|; s|^room=.*|room=' + $Room + '|; s|^p2p=.*|p2p=' + $P2p + '|; s|^peer_wait=.*|peer_wait=' + $PeerWait + '|" ~/.config/lrc/config.txt'
+Write-Host '=== [3/6] 面板配置 ===' -ForegroundColor Cyan
+$settings = @{}
+$keys = @{ Display='display'; Monitor='monitor'; Video='video'; VideoBitrate='video_bitrate'; VideoMaxFps='video_max_fps'; P2p='p2p' }
+foreach ($parameter in $keys.Keys) {
+    if ($PSBoundParameters.ContainsKey($parameter)) {
+        $settings[$keys[$parameter]] = [string]$PSBoundParameters[$parameter]
+    }
 }
-$cfgCmd = $cfgCmd + ' && chmod 600 ~/.config/lrc/config.txt && grep -E "^(password|signal|room|p2p|peer_wait|systemd_unit)=" ~/.config/lrc/config.txt'
-Run-Remote $cfgCmd | Out-Null
+if ($Legacy -and $Signal) {
+    $settings['signal'] = $Signal
+    $settings['room'] = [string]$Room
+    $settings['p2p'] = $P2p
+    $settings['peer_wait'] = [string]$PeerWait
+}
+$configData = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json $settings -Compress)))
+$cfgCmd = @'
+set -eu
+umask 077
+mkdir -p ~/.config/lrc
+if [ ! -f ~/.config/lrc/config.txt ]; then
+    ~/lrc/bin/lrc-panel-linux --print-default-config > ~/.config/lrc/config.txt
+fi
+python3 - '__DATA__' <<'PYCONFIG'
+import base64, json, os, sys
+from pathlib import Path
+path = Path.home() / ".config/lrc/config.txt"
+updates = json.loads(base64.b64decode(sys.argv[1]))
+if updates:
+    if any("\n" in value or "\r" in value for value in updates.values()):
+        raise ValueError("invalid multiline config value")
+    lines = path.read_text().splitlines()
+    for i, line in enumerate(lines):
+        key = line.partition("=")[0].strip()
+        if key in updates:
+            lines[i] = key + "=" + updates[key]
+    existing = {line.partition("=")[0].strip() for line in lines}
+    lines.extend(k + "=" + v for k, v in updates.items() if k not in existing)
+    temp = path.with_suffix(".install")
+    temp.write_text("\n".join(lines) + "\n")
+    os.replace(temp, path)
+path.chmod(0o600)
+PYCONFIG
+'@
+if (-not (Run-Remote ($cfgCmd.Replace('__DATA__', $configData).Replace("`r`n", "`n")))) { throw '写入配置失败' }
 
 Write-Host '=== [4/6] 写桌面入口 ===' -ForegroundColor Cyan
 # .desktop 必须是 UTF-8 无 BOM（Windows PowerShell 的 -Encoding utf8 会带 BOM，桌面环境会把整个文件当坏的）
+$panelMode = if ($Legacy) { ' --legacy' } else { '' }
 $desktop = @"
 [Desktop Entry]
 Type=Application
 Name=远程控制服务
 Comment=lrc 控制面板（Linux X11）
-Exec=__PANEL__
+Exec=__PANEL__$panelMode
 Terminal=false
 Icon=utilities-terminal
 Categories=Utility;
@@ -80,7 +117,15 @@ Categories=Utility;
 $desktopFile = Join-Path $env:TEMP 'lrc-panel.desktop'
 [System.IO.File]::WriteAllText($desktopFile, ($desktop -replace "`r`n", "`n"), [System.Text.UTF8Encoding]::new($false))
 & scp @scpOpts $desktopFile ($target + ':/tmp/lrc-panel.desktop')
-Run-Remote 'mkdir -p ~/.local/share/applications && sed "s|__PANEL__|$HOME/lrc/bin/lrc-panel-linux|" /tmp/lrc-panel.desktop > ~/.local/share/applications/lrc-panel.desktop && chmod 644 ~/.local/share/applications/lrc-panel.desktop && (update-desktop-database ~/.local/share/applications 2>/dev/null || true) && head -5 ~/.local/share/applications/lrc-panel.desktop' | Out-Null
+if ($LASTEXITCODE -ne 0) { throw '复制桌面入口失败' }
+if (-not (Run-Remote 'mkdir -p ~/.local/share/applications && sed "s|__PANEL__|$HOME/lrc/bin/lrc-panel-linux|" /tmp/lrc-panel.desktop > ~/.local/share/applications/lrc-panel.desktop && chmod 644 ~/.local/share/applications/lrc-panel.desktop && (update-desktop-database ~/.local/share/applications 2>/dev/null || true) && head -5 ~/.local/share/applications/lrc-panel.desktop')) { throw '安装桌面入口失败' }
+
+if (-not $Legacy) {
+    Run-Remote 'if systemctl --user is-active --quiet lrc-host-linux; then echo "旧密码服务仍在运行。切换为账号被控时，请先运行 systemctl --user disable --now lrc-host-linux"; fi' | Out-Null
+    $ErrorActionPreference = $prev
+    Write-Host '桌面应用菜单里打开「远程控制服务」，使用 Windows 端的同一账号登录。' -ForegroundColor Green
+    return
+}
 
 Write-Host '=== [5/6] 写 systemd 用户服务 ===' -ForegroundColor Cyan
 $monitorArg = if ($Monitor) { ' --monitor ' + $Monitor } else { '' }

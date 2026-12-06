@@ -44,7 +44,7 @@ impl P2pMode {
 /// 视频通道选择。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoChoice {
-    /// 探测到 NVENC 就用 hevc，否则永久块模式
+    /// 按顺序探测 HEVC 和 H.264 NVENC
     Auto,
     /// 完全不用视频通道
     Off,
@@ -62,9 +62,13 @@ impl VideoChoice {
         }
     }
 
-    /// 显式关了视频就不该去探测/起编码器。
-    pub fn is_off(self) -> bool {
-        matches!(self, VideoChoice::Off)
+    pub fn encoders(self) -> &'static [&'static str] {
+        match self {
+            VideoChoice::Auto => &["hevc_nvenc", "h264_nvenc"],
+            VideoChoice::Off => &[],
+            VideoChoice::Hevc => &["hevc_nvenc"],
+            VideoChoice::H264 => &["h264_nvenc"],
+        }
     }
 }
 
@@ -85,7 +89,7 @@ lrc-host — lrc 被控端（单流点对点）
   --fps <N>           块模式发送帧率上限 1..=240，默认 30
   --quality <N>       JPEG 质量 1..=100，默认 85
   --stats             每秒往 stdout 打一行统计
-  --video <MODE>      视频通道 auto|off|hevc|h264，默认 auto（探测到 NVENC 就用 hevc）
+  --video <MODE>      视频通道 auto|off|hevc|h264，默认 auto（依次探测 HEVC / H.264 NVENC）
   --video-bitrate <B> 视频码率 bit/s，默认 4000000
   --video-max-fps <N> 视频模式帧率上限 1..=240，默认 30
   --budget-bps <B>    链路预算 bit/s；>0 时启用自适应控制器（降帧率/抬QP/降分辨率/调码率），
@@ -493,7 +497,10 @@ mod tests {
     fn video_flags() {
         let a = run(&["--password", "1", "--video", "off"]);
         assert_eq!(a.video, VideoChoice::Off);
-        assert!(a.video.is_off());
+        assert!(a.video.encoders().is_empty());
+        assert_eq!(VideoChoice::Auto.encoders(), &["hevc_nvenc", "h264_nvenc"]);
+        assert_eq!(VideoChoice::Hevc.encoders(), &["hevc_nvenc"]);
+        assert_eq!(VideoChoice::H264.encoders(), &["h264_nvenc"]);
         let a = run(&["--password", "1", "--video=h264", "--video-bitrate", "8000000", "--video-max-fps", "60"]);
         assert_eq!(a.video, VideoChoice::H264);
         assert_eq!(a.video_bitrate, 8_000_000);

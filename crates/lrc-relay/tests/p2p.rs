@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use lrc_relay::server::{Server, ServerConfig};
-use lrc_relay::{establish, ClientSession, HostSession, PunchResult, RelayError, RelayMsg};
+use lrc_relay::{establish, ClientSession, HostSession, PunchResult, RelayError, RelayMsg, PUNCH_BYTE};
 
 fn start_server(ttl: Duration) -> (SocketAddr, Arc<AtomicBool>, thread::JoinHandle<()>) {
     let cfg = ServerConfig {
@@ -133,8 +133,14 @@ fn punch_success_gives_direct_path() {
     // 用 relay 告诉我们的 host 观测地址（host 绑的是 0.0.0.0，local_addr 不能直接发）
     csock.send_to(b"direct-ping", peer).expect("send");
     let mut buf = [0u8; 64];
-    let (n, _) = hsock.recv_from(&mut buf).expect("host 应收到直连包");
-    assert_eq!(&buf[..n], b"direct-ping");
+    loop {
+        let (n, _) = hsock.recv_from(&mut buf).expect("host 应收到直连包");
+        // The connection normally hands this socket to UdpConn, which ignores probes.
+        if buf[..n] != [PUNCH_BYTE] {
+            assert_eq!(&buf[..n], b"direct-ping");
+            break;
+        }
+    }
 
     stop.store(true, Ordering::Relaxed);
     let _ = h.join();

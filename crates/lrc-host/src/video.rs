@@ -8,22 +8,22 @@
 //! - 编码器任何一次失败 → 打印一次告警并永久回块模式，不重试。
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Instant;
 
 use lrc_capture::Frame;
 use lrc_proto::{Message, VideoAu};
 use lrc_video::{EncoderConfig, FfmpegEncoder, VideoEncoder};
 
-use crate::cli::{Args, VideoChoice};
+use crate::cli::Args;
 use crate::session::Shared;
 
 /// 进视频模式：变化块比例 > ENTER_RATIO 连续 ENTER_FRAMES 帧
 const ENTER_RATIO: f32 = 0.45;
 const ENTER_FRAMES: u32 = 3;
-/// 回块模式：变化块比例 < EXIT_RATIO 连续 EXIT_FRAMES 帧
+/// 回块模式：变化块比例 < EXIT_RATIO 约一秒
 const EXIT_RATIO: f32 = 0.10;
-const EXIT_FRAMES: u32 = 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -56,15 +56,17 @@ pub struct ModeSwitch {
     mode: Mode,
     high_streak: u32,
     low_streak: u32,
+    exit_frames: u32,
 }
 
 impl ModeSwitch {
-    pub fn new(video_available: bool) -> Self {
+    pub fn new(video_available: bool, video_fps: u32) -> Self {
         Self {
             video_available,
             mode: Mode::Blocks,
             high_streak: 0,
             low_streak: 0,
+            exit_frames: video_fps.max(1),
         }
     }
 
@@ -128,7 +130,7 @@ impl ModeSwitch {
                 self.low_streak = 0;
                 ModeEvent::EnterVideo
             }
-            Mode::Video if self.low_streak >= EXIT_FRAMES => {
+            Mode::Video if self.low_streak >= self.exit_frames => {
                 self.mode = Mode::Blocks;
                 self.high_streak = 0;
                 self.low_streak = 0;
@@ -266,9 +268,13 @@ impl VideoPipeline {
     }
 
     pub fn stop(&mut self) {
-        self.pipe.stop.store(true, Ordering::Relaxed);
-        self.pipe.cv.notify_all();
         if let Some(handle) = self.handle.take() {
+            // The worker checks this predicate before waiting under the same lock.
+            {
+                let _slot = self.pipe.lock_slot();
+                self.pipe.stop.store(true, Ordering::Relaxed);
+            }
+            self.pipe.cv.notify_all();
             if handle.join().is_err() {
                 log::warn!("视频编码线程 panic");
             }
@@ -282,50 +288,106 @@ impl Drop for VideoPipeline {
     }
 }
 
-/// 会话建立时调用：创建编码器 + 预热探测 + 启动编码线程。
-///
-/// 返回 None 表示视频通道不可用（调用方应当永久留在块模式，不要重试）。
-pub fn start(args: &Args, width: u32, height: u32, shared: Arc<Shared>) -> Option<VideoPipeline> {
-    if args.video.is_off() {
+/// The capture loop can stream blocks while the encoder is being probed.
+pub struct VideoStartup {
+    ready: Receiver<VideoPipeline>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl VideoStartup {
+    fn spawn(
+        initialize: impl FnOnce(Arc<AtomicBool>) -> Option<VideoPipeline> + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let (tx, ready) = mpsc::sync_channel(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        std::thread::Builder::new()
+            .name("lrc-host-video-init".into())
+            .spawn(move || {
+                if let Some(pipeline) = initialize(worker_cancelled) {
+                    let _ = tx.send(pipeline);
+                }
+            })?;
+        Ok(Self { ready, cancelled })
+    }
+
+    pub fn poll(&self) -> Result<VideoPipeline, TryRecvError> {
+        self.ready.try_recv()
+    }
+}
+
+impl Drop for VideoStartup {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+pub fn start(args: &Args, width: u32, height: u32, shared: Weak<Shared>) -> Option<VideoStartup> {
+    let candidates = args.video.encoders();
+    if candidates.is_empty() {
         return None;
     }
-    let ffmpeg_codec = match args.video {
-        VideoChoice::H264 => "h264_nvenc",
-        // auto / hevc 都先用 hevc_nvenc；探测失败就整条通道不可用（不会退回 h264）
-        _ => "hevc_nvenc",
-    };
-    let Some(tag) = lrc_video::codec_tag_of(ffmpeg_codec) else {
-        log::warn!("视频通道不可用（未知编码器 {ffmpeg_codec}），永久使用块模式");
+    let fps = args.video_max_fps.max(1);
+    let bitrate = args.video_bitrate;
+    match VideoStartup::spawn(move |cancelled| {
+        initialize(candidates, (width, height), fps, bitrate, shared, &cancelled)
+    }) {
+        Ok(startup) => Some(startup),
+        Err(e) => {
+            log::warn!("视频通道不可用（启动探测线程失败）：{e}");
+            None
+        }
+    }
+}
+
+fn initialize(
+    candidates: &[&str],
+    (width, height): (u32, u32),
+    fps: u32,
+    bitrate: u32,
+    shared: Weak<Shared>,
+    cancelled: &AtomicBool,
+) -> Option<VideoPipeline> {
+    let t = Instant::now();
+    let selected = candidates
+        .iter()
+        .copied()
+        .take_while(|_| !cancelled.load(Ordering::Acquire))
+        .find_map(|codec| {
+            let tag = lrc_video::codec_tag_of(codec)?;
+            let cfg = EncoderConfig {
+                width,
+                height,
+                bitrate_bps: bitrate,
+                // 两秒一个 IDR
+                gop: fps.saturating_mul(2),
+                fps,
+                codec: codec.to_owned(),
+                ffmpeg_path: None,
+            };
+            match FfmpegEncoder::new(cfg) {
+                Ok(encoder) => Some((encoder, codec, tag)),
+                Err(e) => {
+                    log::warn!("视频编码器 {codec} 初始化失败：{e}");
+                    None
+                }
+            }
+        });
+    if cancelled.load(Ordering::Acquire) {
+        return None;
+    }
+    let Some((encoder, ffmpeg_codec, tag)) = selected else {
+        log::warn!("视频通道不可用（永久使用块模式）");
         return None;
     };
-    let fps = args.video_max_fps.max(1);
-    let cfg = EncoderConfig {
-        width,
-        height,
-        bitrate_bps: args.video_bitrate,
-        // 2 秒一个 IDR：既保证可恢复，又不会吃掉太多码率
-        gop: fps.saturating_mul(2).max(1),
-        fps,
-        codec: ffmpeg_codec.to_string(),
-        ffmpeg_path: None,
-    };
-
-    // new() 内部会先 probe（真跑一次最短编码）：不可用时返回 Unsupported，这里一次性告警后永久块模式
-    let t = Instant::now();
-    let encoder = match FfmpegEncoder::new(cfg) {
-        Ok(e) => e,
-        Err(e) => {
-            log::warn!("视频通道不可用（永久使用块模式）：{e}");
-            return None;
-        }
-    };
+    let shared = shared.upgrade()?;
     log::info!(
         "视频通道就绪：{} {}x{} @{}fps {}kbps（探测+启动 {} ms）",
         ffmpeg_codec,
         width,
         height,
         fps,
-        args.video_bitrate / 1000,
+        bitrate / 1000,
         t.elapsed().as_millis()
     );
 
@@ -345,7 +407,6 @@ pub fn start(args: &Args, width: u32, height: u32, shared: Arc<Shared>) -> Optio
 
     let spawned = {
         let pipe = Arc::clone(&pipe);
-        let shared = Arc::clone(&shared);
         std::thread::Builder::new()
             .name("lrc-host-video".to_string())
             .spawn(move || encode_loop(encoder, pipe, shared, tag))
@@ -373,7 +434,6 @@ fn encode_loop(mut encoder: FfmpegEncoder, pipe: Arc<Pipe>, shared: Arc<Shared>,
             let mut slot = pipe.lock_slot();
             loop {
                 if pipe.stop.load(Ordering::Relaxed) {
-                    encoder.shutdown();
                     return;
                 }
                 if let Some(job) = slot.take() {
@@ -457,6 +517,28 @@ fn encode_loop(mut encoder: FfmpegEncoder, pipe: Arc<Pipe>, shared: Arc<Shared>,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn video_probe_does_not_block_capture_or_session_exit() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let (cancelled_tx, cancelled_rx) = mpsc::channel();
+        let timeout = Duration::from_secs(3);
+        let startup = VideoStartup::spawn(move |cancelled| {
+            started_tx.send(()).unwrap();
+            resume_rx.recv_timeout(timeout).unwrap();
+            cancelled_tx.send(cancelled.load(Ordering::Acquire)).unwrap();
+            None
+        })
+        .unwrap();
+
+        started_rx.recv_timeout(timeout).unwrap();
+        assert!(matches!(startup.poll(), Err(TryRecvError::Empty)));
+        drop(startup);
+        resume_tx.send(()).unwrap();
+        assert!(cancelled_rx.recv_timeout(timeout).unwrap());
+    }
 
     fn total() -> usize {
         510
@@ -464,7 +546,7 @@ mod tests {
 
     #[test]
     fn enters_video_after_three_high_frames() {
-        let mut sw = ModeSwitch::new(true);
+        let mut sw = ModeSwitch::new(true, 30);
         assert_eq!(sw.mode(), Mode::Blocks);
         assert_eq!(sw.observe(400, total()), ModeEvent::None);
         assert_eq!(sw.observe(400, total()), ModeEvent::None);
@@ -475,7 +557,7 @@ mod tests {
 
     #[test]
     fn high_streak_broken_by_middle_frame() {
-        let mut sw = ModeSwitch::new(true);
+        let mut sw = ModeSwitch::new(true, 30);
         sw.observe(400, total());
         sw.observe(400, total());
         // 中间地带（10%~45%）打断连续
@@ -485,23 +567,22 @@ mod tests {
     }
 
     #[test]
-    fn exits_video_after_thirty_low_frames() {
-        let mut sw = ModeSwitch::new(true);
-        for _ in 0..3 {
-            sw.observe(400, total());
+    fn exits_video_after_one_second_of_low_frames() {
+        for fps in [30, 60] {
+            let mut sw = ModeSwitch::new(true, fps);
+            sw.force_video();
+            for _ in 0..fps - 1 {
+                assert_eq!(sw.observe(0, total()), ModeEvent::None);
+            }
+            assert_eq!(sw.mode(), Mode::Video);
+            assert_eq!(sw.observe(0, total()), ModeEvent::ExitToBlocks);
+            assert_eq!(sw.mode(), Mode::Blocks);
         }
-        assert_eq!(sw.mode(), Mode::Video);
-        for _ in 0..29 {
-            assert_eq!(sw.observe(0, total()), ModeEvent::None);
-        }
-        assert_eq!(sw.mode(), Mode::Video);
-        assert_eq!(sw.observe(0, total()), ModeEvent::ExitToBlocks);
-        assert_eq!(sw.mode(), Mode::Blocks);
     }
 
     #[test]
     fn low_streak_broken_by_big_frame() {
-        let mut sw = ModeSwitch::new(true);
+        let mut sw = ModeSwitch::new(true, 30);
         for _ in 0..3 {
             sw.observe(400, total());
         }
@@ -517,7 +598,7 @@ mod tests {
 
     #[test]
     fn unavailable_video_never_enters() {
-        let mut sw = ModeSwitch::new(false);
+        let mut sw = ModeSwitch::new(false, 30);
         for _ in 0..100 {
             assert_eq!(sw.observe(500, total()), ModeEvent::None);
         }
@@ -526,7 +607,7 @@ mod tests {
 
     #[test]
     fn disable_video_forces_blocks_and_stops_events() {
-        let mut sw = ModeSwitch::new(true);
+        let mut sw = ModeSwitch::new(true, 30);
         for _ in 0..3 {
             sw.observe(400, total());
         }
@@ -541,7 +622,7 @@ mod tests {
 
     #[test]
     fn re_entry_after_exit_needs_three_again() {
-        let mut sw = ModeSwitch::new(true);
+        let mut sw = ModeSwitch::new(true, 30);
         for _ in 0..3 {
             sw.observe(400, total());
         }
@@ -556,7 +637,7 @@ mod tests {
 
     #[test]
     fn zero_total_is_ignored() {
-        let mut sw = ModeSwitch::new(true);
+        let mut sw = ModeSwitch::new(true, 30);
         for _ in 0..10 {
             assert_eq!(sw.observe(0, 0), ModeEvent::None);
         }
@@ -566,13 +647,13 @@ mod tests {
     #[test]
     fn ratio_boundaries() {
         // 恰好 45% 不算「> 45%」
-        let mut sw = ModeSwitch::new(true);
+        let mut sw = ModeSwitch::new(true, 30);
         for _ in 0..3 {
             sw.observe(229, 510); // 0.4490
         }
         assert_eq!(sw.mode(), Mode::Blocks);
         // 46% 算
-        let mut sw = ModeSwitch::new(true);
+        let mut sw = ModeSwitch::new(true, 30);
         for _ in 0..3 {
             sw.observe(235, 510); // 0.4608
         }

@@ -14,7 +14,7 @@ mod auth;
 mod cli;
 mod integrity;
 mod input;
-mod managed;
+use lrc_transport::managed;
 mod path;
 mod session;
 mod stats;
@@ -125,11 +125,13 @@ fn serve(args: &Args) -> Result<(), String> {
 
     let managed = args.managed.then(managed::Managed::start);
     let managed_links = if managed.is_some() {
-        Some(path::managed_links(
+        Some(managed::managed_links(
             listener.as_ref(),
-            args.signal,
+            args.signal.filter(|_| args.p2p != cli::P2pMode::Off),
             args.room,
-            args.p2p,
+            path::PEER_WAIT,
+            path::punch_timeout(args.p2p),
+            args.p2p == cli::P2pMode::Direct,
         )?)
     } else {
         None

@@ -1,4 +1,4 @@
-"""Three-device managed-session smoke test on a Windows desktop (local sockets only).
+"""Three-device managed-session smoke test on Windows or Linux/X11 (local sockets only).
 
 First build lrc-host, lrc-client and lrc-relay in the selected --bin-dir.
 """
@@ -29,12 +29,15 @@ def decode(line):
 
 
 def start_child(stack, exe, args, source, events):
-    startup = subprocess.STARTUPINFO()
-    startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-    startup.wShowWindow = subprocess.SW_HIDE
+    options = {}
+    if os.name == "nt":
+        startup = subprocess.STARTUPINFO()
+        startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startup.wShowWindow = subprocess.SW_HIDE
+        options = dict(startupinfo=startup, creationflags=subprocess.CREATE_NO_WINDOW)
     proc = subprocess.Popen([exe, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
-                            startupinfo=startup, creationflags=subprocess.CREATE_NO_WINDOW)
+                            **options)
 
     def reader(stream, channel):
         for line in stream:
@@ -101,17 +104,21 @@ def run(bins, display):
             tokens[label], rooms[label] = decode(result)
         assert len(set(rooms.values())) == 3
 
-        start_child(stack, bins / "lrc-relay.exe", ["--udp", signal], "relay", events)
+        start_child(stack, bins / ("lrc-relay.exe" if os.name == "nt" else "lrc-relay"), ["--udp", signal], "relay", events)
         hosts, viewers = {}, {}
         ready, ended = set(), set()
         active, paths, frame_counts, attempts = {}, {}, {}, {"B": 0, "C": 0}
         expected, connections, disconnected = {}, {"B": 0, "C": 0}, set()
+        expected_paths = {"B": "direct_udp", "C": "relay_udp"}
+        viewer_received = set()
+        render_fps = {}
         next_beat = 0
 
         def launch_host(label):
             mode = "relay" if label == "C" else "auto"
-            hosts[label] = start_child(stack, bins / "lrc-host.exe", [
-                "--managed", "--listen", "127.0.0.1:0", "--display", str(display), "--audio", "off",
+            hosts[label] = start_child(stack, bins / ("lrc-host.exe" if os.name == "nt" else "lrc-host-linux"), [
+                "--managed", "--listen", "127.0.0.1:0", "--display", str(display),
+                *(["--audio", "off"] if os.name == "nt" else []),
                 "--video", "off", "--stats", "--p2p", mode, "--signal", signal, "--room", rooms[label]
             ], label, events)
 
@@ -153,6 +160,7 @@ def run(bins, display):
                 elif parts[:1] == ["connected"]:
                     _, sid, path = parts
                     assert sid == expected[label]
+                    assert path == expected_paths[label], f"host {label} chose {path}"
                     api("active", token=tokens[label], session=sid, path=path)
                     active[label], paths[label] = sid, path
                 elif parts[:1] == ["disconnected"]:
@@ -164,13 +172,27 @@ def run(bins, display):
                 if line.startswith("connected "):
                     if target in ended:
                         raise AssertionError("viewer reconnected after intentional termination")
+                    _, path = line.split()
+                    assert path == expected_paths[target], f"viewer for {target} chose {path}"
                     connections[target] += 1
                 elif line == "disconnected":
                     disconnected.add(target)
+                    viewer_received.discard(target)
+                    render_fps.pop(target, None)
                 elif line == "ended":
                     ended.add(target)
                 elif line.startswith("failed ") or line == "closed":
                     raise RuntimeError(f"{label}: {line}")
+                elif line.startswith("fps="):
+                    stats = dict(field.split("=", 1) for field in line.split() if "=" in field)
+                    if stats.get("path") == expected_paths[target]:
+                        assert stats["mode"] == "blocks"
+                        assert float(stats["udp_rtt"]) >= 0 and 0 <= int(stats["udp_loss"]) <= 1000
+                        if int(stats["fps"]) > 0:
+                            viewer_received.add(target)
+                        fps = int(stats["render_fps"])
+                        if fps > 0:
+                            render_fps[target] = fps
 
         def until(condition, seconds, description):
             deadline = time.monotonic() + seconds
@@ -190,16 +212,15 @@ def run(bins, display):
             assert (target, name, relay, room) == (ids[label], "同名电脑", signal, rooms[label])
             assert not tcp and not tunnel
             expected[label] = sid
-            viewer = start_child(stack, bins / "lrc-client.exe", ["--managed", "--title", name],
+            viewer = start_child(stack, bins / ("lrc-client.exe" if os.name == "nt" else "lrc-client-linux"), ["--managed", "--title", name],
                                  "viewer-" + label, events)
             viewers[label] = viewer
             write(viewer, f"{sid} {key} {relay} {room} - -")
             until(lambda: active.get(label) == sid and connections[label] == 1, 30, f"{label} mutual handshake")
-            until(lambda: frame_counts.get(label, 0) > 0, 15, f"{label} captured frame")
-            if label == "C":
-                assert paths[label] == "relay_udp"
-            print(f"{label} selected room {room}, authenticated path={paths[label]}, "
-                  f"sent_frames={frame_counts[label]}", flush=True)
+            until(lambda: frame_counts.get(label, 0) > 0 and label in viewer_received and label in render_fps, 15,
+                  f"{label} captured and presented a frame")
+            print(f"{label} selected room {room}, both peers authenticated via {paths[label]}, "
+                  f"sent_frames={frame_counts[label]}, render_fps={render_fps[label]}", flush=True)
             if label == "B":
                 # Simulate loss of the transport. The original viewport stays open,
                 # and the replacement host asks its supervisor for the same grant.
@@ -214,6 +235,7 @@ def run(bins, display):
                 launch_host(label)
                 until(lambda: active.get(label) == sid and connections[label] == 2, 30, "B reconnect")
                 assert label in disconnected and viewer.poll() is None
+                until(lambda: label in viewer_received and label in render_fps, 15, "B presented a frame after reconnect")
                 print(f"B restored original authorization in {time.monotonic() - lost_at:.1f}s; "
                       "C observed busy", flush=True)
             api("end", token=tokens[label], session=sid)
@@ -232,8 +254,6 @@ def run(bins, display):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, default=Path(__file__).resolve().parents[1] / "target" / "debug")
-    parser.add_argument("--display", type=int, default=0)
+    parser.add_argument("--display", default="0" if os.name == "nt" else os.environ.get("DISPLAY", ":0"))
     args = parser.parse_args()
-    if os.name != "nt":
-        parser.error("the managed viewport requires Windows")
     run(args.bin_dir.resolve(), args.display)

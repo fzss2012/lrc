@@ -9,5 +9,6 @@ hmac.workspace = true
 sha2.workspace = true
 lrc-proto.workspace = true
 lrc-udp.workspace = true
+lrc-relay.workspace = true
 log.workspace = true
 thiserror.workspace = true

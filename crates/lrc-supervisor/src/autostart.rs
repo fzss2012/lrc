@@ -158,8 +158,13 @@ fn autostart_path_from(
 /// 纯函数：生成 .desktop 文件内容（不碰文件系统，便于单测）。
 #[cfg(not(windows))]
 pub fn desktop_entry(exe: &Path) -> String {
+    desktop_entry_with_args(exe, "--hidden")
+}
+
+#[cfg(not(windows))]
+fn desktop_entry_with_args(exe: &Path, args: &str) -> String {
     format!(
-        "[Desktop Entry]\nType=Application\nName={name}\nComment=lrc 远程控制服务（登录后自动在后台启动）\nExec={cmd} --hidden\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+        "[Desktop Entry]\nType=Application\nName={name}\nComment=lrc 远程控制服务（登录后自动在后台启动）\nExec={cmd} {args}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
         name = LINUX_DISPLAY_NAME,
         cmd = exec_command(exe),
     )
@@ -221,12 +226,22 @@ fn linux_query() -> Autostart {
 /// 登记自启动（Linux：写 .desktop 文件）。
 #[cfg(not(windows))]
 pub fn enable(exe: &Path, _config: &Path) -> Result<(), String> {
+    install_desktop_entry(desktop_entry(exe))
+}
+
+#[cfg(not(windows))]
+pub fn enable_legacy(exe: &Path) -> Result<(), String> {
+    install_desktop_entry(desktop_entry_with_args(exe, "--hidden --legacy"))
+}
+
+#[cfg(not(windows))]
+fn install_desktop_entry(entry: String) -> Result<(), String> {
     let path = autostart_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("创建自启动目录 {} 失败: {e}", parent.display()))?;
     }
-    std::fs::write(&path, desktop_entry(exe))
+    std::fs::write(&path, entry)
         .map_err(|e| format!("写自启动文件 {} 失败: {e}", path.display()))
 }
 

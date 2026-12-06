@@ -197,6 +197,10 @@ pub struct UdpStats {
     pub inflight: u32,
     /// 收到但乱序等待中的消息数
     pub pending: u32,
+    /// 开启“卡住即丢”后被跳过的消息数（仅视频等可丢场景非零）
+    pub dropped_stalled: u64,
+    /// 被跳过消息的估算 payload 字节数（客户端应补进 ack 基准）
+    pub dropped_stalled_bytes: u64,
     /// 线上发出的总字节（含重传、ACK、PING；放大率分子用）
     pub sent_bytes: u64,
     /// 应用层 payload 字节（放大率分母用）
@@ -250,6 +254,7 @@ struct SendMsg {
 
 /// 接收中的一条消息。
 struct RecvMsg {
+    conn_id: u32,
     frags: Vec<Option<Vec<u8>>>,
     got: u32,
     total: u32,
@@ -263,8 +268,9 @@ struct RecvMsg {
 }
 
 impl RecvMsg {
-    fn new(total: u32, now: Instant) -> Self {
+    fn new(conn_id: u32, total: u32, now: Instant) -> Self {
         Self {
+            conn_id,
             frags: vec![None; total as usize],
             got: 0,
             total,
@@ -305,6 +311,12 @@ impl RecvMsg {
     }
 }
 
+struct ReadyMsg {
+    conn_id: u32,
+    seq: u32,
+    payload: Vec<u8>,
+}
+
 /// 内部状态（全部由外层 Mutex 保护）。
 struct Inner {
     socket: UdpSocket,
@@ -326,9 +338,20 @@ struct Inner {
     // ---- 接收侧 ----
     expect_seq: u32,
     recv_msgs: HashMap<u32, RecvMsg>,
-    ready: VecDeque<Vec<u8>>,
+    ready: VecDeque<ReadyMsg>,
+    last_delivered: Option<(u32, u32)>,
+    confirmed_peer: Option<u32>,
     recv_frags: u64,
     nack_missing: u64,
+    /// 视频等可丢场景的“卡住即丢”阈值（None = 关闭，必须严格有序交付）
+    drop_stalled: Option<Duration>,
+    /// 因卡住被跳过的消息数（诊断/统计）
+    dropped_stalled: u64,
+    /// 被跳过消息的估算字节数：客户端要把这部分补进 ack 基准，否则 host 的
+    /// “在途字节 = 已发送 - 已确认”会长期虚高，最终触发 8MB 流控丢帧。
+    dropped_stalled_bytes: u64,
+    /// 已交付消息的平均 payload 大小（估算“整条没到”被跳过的消息用）
+    avg_msg_bytes: f64,
     sent_bytes: u64,
     data_bytes: u64,
     rto_retrans: u64,
@@ -445,10 +468,14 @@ impl Inner {
         if inner.len() < CTRL_LEN {
             return;
         }
+        let conn_id = read_u32(&inner[1..5]);
+        if self.confirmed_peer.is_some_and(|peer| conn_id != peer) {
+            return;
+        }
         let now = Instant::now();
         self.last_recv_any = now;
         match inner[0] {
-            TYPE_DATA => self.on_data(inner, now),
+            TYPE_DATA => self.on_data(inner, conn_id, now),
             TYPE_ACK => self.on_ack(inner, now),
             TYPE_PING => {
                 let nonce = read_u32(&inner[5..9]);
@@ -508,7 +535,7 @@ impl Inner {
         base.max(MIN_RTO).min(MAX_RTO)
     }
 
-    fn on_data(&mut self, p: &[u8], now: Instant) {
+    fn on_data(&mut self, p: &[u8], conn_id: u32, now: Instant) {
         if p.len() < DATA_HDR {
             return;
         }
@@ -525,7 +552,10 @@ impl Inner {
             let entry = self
                 .recv_msgs
                 .entry(seq)
-                .or_insert_with(|| RecvMsg::new(fcnt as u32, now));
+                .or_insert_with(|| RecvMsg::new(conn_id, fcnt as u32, now));
+            if entry.conn_id != conn_id {
+                return;
+            }
             entry.max_frag = entry.max_frag.max(frag + 1);
             if entry.total as usize == fcnt && entry.frags[frag].is_none() {
                 entry.frags[frag] = Some(p[DATA_HDR..DATA_HDR + len].to_vec());
@@ -539,35 +569,97 @@ impl Inner {
             self.recv_frags += 1;
         }
         let before = self.expect_seq;
-        self.deliver_ready();
+        self.deliver_ready(now);
         // 有消息完成交付时立刻回 ACK（跳过限流），让发送端马上释放 inflight
         let advanced = self.expect_seq != before;
         self.send_ack(advanced);
     }
 
     /// 按 seq 顺序把完整消息搬进 ready 队列。
-    fn deliver_ready(&mut self) {
+    ///
+    /// `drop_stalled` 开启时（仅视频等允许丢帧的场景）：队头消息超过阈值仍未完整、
+    /// 或队头整条还没到而后面已有消息在等时，直接跳过它继续交付。否则一次丢片/
+    /// 丢消息会把后续所有帧卡到 NACK/RTO 超时（1.5×SRTT + 重传 ≈ 85–330 ms，
+    /// 实测最长可达 1 s）。被跳过的消息由上层用帧序号缺口发现并请求整帧重同步。
+    ///
+    /// 返回本次是否有消息被跳过（调用方据此补发 ACK 释放发送端在途窗口）。
+    fn deliver_ready(&mut self, now: Instant) -> bool {
+        let dropped_before = self.dropped_stalled;
         loop {
             let Some(msg) = self.recv_msgs.get(&self.expect_seq) else {
-                return;
+                if let Some(limit) = self.drop_stalled {
+                    // 队头整条消息没到：后面已有消息等了超过阈值才跳，避免误跳
+                    // “刚发出、还在路上”的消息。
+                    let oldest_waiting = self
+                        .recv_msgs
+                        .iter()
+                        .filter(|(seq, _)| !seq_lt(**seq, self.expect_seq))
+                        .map(|(_, msg)| msg.first_seen)
+                        .min();
+                    if oldest_waiting
+                        .is_some_and(|seen| now.saturating_duration_since(seen) >= limit)
+                    {
+                        self.drop_head();
+                        continue;
+                    }
+                }
+                return self.dropped_stalled != dropped_before;
             };
             if !msg.complete() {
-                return;
+                if let Some(limit) = self.drop_stalled {
+                    if now.saturating_duration_since(msg.first_seen) >= limit {
+                        self.drop_head();
+                        continue;
+                    }
+                }
+                return self.dropped_stalled != dropped_before;
             }
             let Some(mut msg) = self.recv_msgs.remove(&self.expect_seq) else {
-                return;
+                return self.dropped_stalled != dropped_before;
             };
             let total: usize = msg.frags.iter().map(|f| f.as_ref().map_or(0, Vec::len)).sum();
+            self.avg_msg_bytes = if self.avg_msg_bytes <= 0.0 {
+                total as f64
+            } else {
+                self.avg_msg_bytes * 0.875 + total as f64 * 0.125
+            };
             let mut assembled = Vec::with_capacity(total);
             for f in msg.frags.iter_mut() {
                 if let Some(part) = f.take() {
                     assembled.extend_from_slice(&part);
                 }
             }
-            self.ready.push_back(assembled);
+            self.ready.push_back(ReadyMsg {
+                conn_id: msg.conn_id,
+                seq: self.expect_seq,
+                payload: assembled,
+            });
             self.nack_times.remove(&self.expect_seq);
             self.expect_seq = self.expect_seq.wrapping_add(1);
         }
+    }
+
+    /// 跳过队头一条消息（完整消息不进 ready；只推进序号并计数）。
+    ///
+    /// 同时估算这条消息的 payload 字节数，供上层补进 ack 基准：被跳过的消息
+    /// 不会再经过 `note_recv`，不补的话 host 的“在途字节”会单调漂移。
+    fn drop_head(&mut self) {
+        let seq = self.expect_seq;
+        let estimate = match self.recv_msgs.get(&seq) {
+            Some(msg) => {
+                let known: usize = msg.frags.iter().flatten().map(Vec::len).sum();
+                let missing = (msg.total as usize).saturating_sub(msg.got as usize);
+                // 缺片按 MTU 估（上界；最后一片可能更小，略高估是安全方向）
+                (known + missing * MTU_PAYLOAD) as u64
+            }
+            // 整条没到：用已交付消息的平均大小上浮 25% 兜底，避免低估。
+            None => (self.avg_msg_bytes * 1.25).ceil().max(2048.0) as u64,
+        };
+        self.recv_msgs.remove(&seq);
+        self.nack_times.remove(&seq);
+        self.dropped_stalled = self.dropped_stalled.saturating_add(1);
+        self.dropped_stalled_bytes = self.dropped_stalled_bytes.saturating_add(estimate);
+        self.expect_seq = self.expect_seq.wrapping_add(1);
     }
 
     /// 这条消息现在允许 NACK 吗？
@@ -964,9 +1056,31 @@ fn tune_socket_buffers(socket: &UdpSocket) {
     }
 }
 
-/// Linux/其他平台：std 没有暴露 setsockopt，保持系统默认缓冲（Linux 默认 rcvbuf 约 208 KB，
-/// relay 只转发控制流与中继包，够用；真要调就改 `net.core.rmem_max` + `net.core.rmem_default`）。
-#[cfg(not(windows))]
+/// Allow the kernel to absorb a frame burst while the viewer is decoding blocks.
+#[cfg(target_os = "linux")]
+fn tune_socket_buffers(socket: &UdpSocket) {
+    use rustix::net::sockopt::{set_socket_recv_buffer_size, socket_recv_buffer_size};
+
+    let requested = SOCKET_BUFFER as usize;
+    if socket_recv_buffer_size(socket).is_ok_and(|current| current >= requested) {
+        return;
+    }
+    if let Err(err) = set_socket_recv_buffer_size(socket, requested) {
+        log::warn!("lrc-udp: 设置 SO_RCVBUF 失败（{err}），沿用当前缓冲");
+    }
+    if let Ok(actual) = socket_recv_buffer_size(socket) {
+        if actual < requested {
+            log::warn!(
+                "lrc-udp: SO_RCVBUF 请求 {requested} 字节，内核只给 {actual} 字节；\
+                 大帧/视频突发可能被内核丢掉，可调大 net.core.rmem_max（需 root）后用 --stats 复查"
+            );
+        } else {
+            log::info!("lrc-udp: SO_RCVBUF 请求 {requested} 字节，内核报告 {actual} 字节");
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn tune_socket_buffers(_socket: &UdpSocket) {}
 
 /// 序号环形比较：a 是否在 b 之前。
@@ -992,8 +1106,6 @@ impl UdpConn {
     /// 注意：内部会把 socket 设为非阻塞。
     pub fn new(socket: UdpSocket, peer: SocketAddr, mode: PeerMode) -> io::Result<Self> {
         socket.set_nonblocking(true)?;
-        // std 的 UdpSocket 没有 set_recv/send_buffer_size（那是 TcpStream 的），
-        // 走 setsockopt 把缓冲调大：大帧突发时内核接收缓冲太小会直接丢包。
         tune_socket_buffers(&socket);
         let now = Instant::now();
         let conn_id = now.elapsed().subsec_nanos()
@@ -1013,8 +1125,14 @@ impl UdpConn {
             expect_seq: 0,
             recv_msgs: HashMap::new(),
             ready: VecDeque::new(),
+            last_delivered: None,
+            confirmed_peer: None,
             recv_frags: 0,
             nack_missing: 0,
+            drop_stalled: None,
+            dropped_stalled: 0,
+            dropped_stalled_bytes: 0,
+            avg_msg_bytes: 0.0,
             sent_bytes: 0,
             data_bytes: 0,
             rto_retrans: 0,
@@ -1131,12 +1249,20 @@ impl UdpConn {
                 let mut g = self.lock();
                 g.pump();
                 g.drive();
-                (g.ready.pop_front(), g.dead)
+                if g.deliver_ready(Instant::now()) {
+                    // 有消息被跳帧丢弃：立刻 ACK 一次，别让发送端在途窗口白占。
+                    g.send_ack(true);
+                }
+                let msg = g.ready.pop_front();
+                if let Some(msg) = &msg {
+                    g.last_delivered = Some((msg.conn_id, msg.seq));
+                }
+                (msg, g.dead)
             };
             if let Some(m) = msg {
-                let n = m.len();
+                let n = m.payload.len();
                 out.clear();
-                out.extend_from_slice(&m);
+                out.extend_from_slice(&m.payload);
                 return Ok(Some(n));
             }
             if dead {
@@ -1153,12 +1279,46 @@ impl UdpConn {
         }
     }
 
+    /// Bind incoming packets to the sender of the last message delivered to the caller.
+    /// Call once after that message has passed application authentication. A newly
+    /// registered relay client must not prolong this connection or acknowledge its data.
+    pub fn confirm_peer(&self) {
+        let mut g = self.lock();
+        if g.confirmed_peer.is_some() {
+            return;
+        }
+        let Some((conn_id, seq)) = g.last_delivered else {
+            return;
+        };
+        let now = Instant::now();
+        g.confirmed_peer = Some(conn_id);
+        g.last_recv_any = now;
+        g.recv_msgs.retain(|_, msg| msg.conn_id == conn_id);
+        g.nack_times.clear();
+        // Rebuild the ready queue without packets from other senders. Keep
+        // completed messages from this peer even behind a gap: they may already
+        // have been acknowledged while gathering the authentication message.
+        while let Some(msg) = g.ready.pop_front() {
+            if msg.conn_id == conn_id {
+                let mut received = RecvMsg::new(conn_id, 1, now);
+                received.frags[0] = Some(msg.payload);
+                received.got = 1;
+                g.recv_msgs.insert(msg.seq, received);
+            }
+        }
+        g.expect_seq = seq.wrapping_add(1);
+        g.deliver_ready(now);
+    }
+
     /// 驱动内部状态机（重传/保活/收包）。上层每 10–50 ms 调一次，
     /// 或者用 recv_timeout 内部自动驱动（实现里二选一，但要保证**不发数据也不会掉线**）。
     pub fn tick(&self) -> io::Result<()> {
         let mut g = self.lock();
         g.pump();
         g.drive();
+        if g.deliver_ready(Instant::now()) {
+            g.send_ack(true);
+        }
         Ok(())
     }
 
@@ -1178,6 +1338,8 @@ impl UdpConn {
             retransmits: g.retransmits,
             inflight: g.unacked.len() as u32,
             pending: g.recv_msgs.len() as u32,
+            dropped_stalled: g.dropped_stalled,
+            dropped_stalled_bytes: g.dropped_stalled_bytes,
             sent_bytes: g.sent_bytes,
             data_bytes: g.data_bytes,
             rto_retrans: g.rto_retrans,
@@ -1189,6 +1351,13 @@ impl UdpConn {
     }
 
     /// 本端因发包队列溢出丢了多少包（被 RTO 补回，仅诊断用）。
+    /// 设置“卡住即丢”阈值（None/0 = 关闭）。仅建议在视频等允许丢帧的场景开启：
+    /// 队头消息超过阈值仍未完整时直接跳过，避免有序交付被一次丢片阻塞数百毫秒。
+    /// 块模式等需要像素正确性的场景必须保持关闭（由调用方按模式切换）。
+    pub fn set_drop_stalled(&self, after: Option<Duration>) {
+        self.lock().drop_stalled = after.filter(|d| !d.is_zero());
+    }
+
     pub fn queue_dropped(&self) -> u64 {
         self.lock().queue_dropped
     }
@@ -1221,6 +1390,26 @@ mod tests {
 
     fn bind() -> UdpSocket {
         UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind 127.0.0.1:0")
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn connection_expands_a_small_receive_buffer_up_to_the_kernel_limit() {
+        use rustix::net::sockopt::{set_socket_recv_buffer_size, socket_recv_buffer_size};
+
+        let reference = bind();
+        set_socket_recv_buffer_size(&reference, SOCKET_BUFFER as usize).unwrap();
+        let permitted = socket_recv_buffer_size(&reference).unwrap();
+
+        let socket = bind();
+        set_socket_recv_buffer_size(&socket, 8192).unwrap();
+        let _conn = UdpConn::new(
+            socket.try_clone().unwrap(),
+            reference.local_addr().unwrap(),
+            PeerMode::Direct,
+        )
+        .unwrap();
+        assert_eq!(socket_recv_buffer_size(&socket).unwrap(), permitted);
     }
 
     /// 一对直连的 UdpConn（回环）。
@@ -1701,7 +1890,7 @@ mod tests {
         let payload = make_msg(9, 40);
         let mut inner = Vec::new();
         inner.push(TYPE_DATA);
-        inner.extend_from_slice(&0x1234_5678u32.to_be_bytes()); // conn_id（接收端不校验）
+        inner.extend_from_slice(&0x1234_5678u32.to_be_bytes()); // conn_id
         inner.extend_from_slice(&0u32.to_be_bytes()); // seq 0
         inner.extend_from_slice(&0u16.to_be_bytes()); // frag 0
         inner.extend_from_slice(&1u16.to_be_bytes()); // fcnt 1
@@ -1724,6 +1913,72 @@ mod tests {
             "[7 relay dst_tag=0] 信封按 0 原样发出；入站 0x90+src_tag 剥壳后正常交付 {} 字节",
             n
         );
+    }
+
+    #[test]
+    fn confirmed_host_ignores_packets_from_a_replacement_relay_peer() {
+        const CONTROLLER: u32 = 0x1234;
+        const REPLACEMENT: u32 = 0x5678;
+        let socket = bind();
+        let host = socket.local_addr().unwrap();
+        let relay = bind();
+        let conn = UdpConn::new(
+            socket,
+            host,
+            PeerMode::Relay { relay: relay.local_addr().unwrap(), src_tag: 1, dst_tag: 0 },
+        )
+        .unwrap();
+        let forward = |conn_id: u32, ty: u8, body: &[u8]| {
+            let mut packet = vec![RELAY_IN];
+            packet.extend_from_slice(&conn_id.to_le_bytes());
+            packet.push(ty);
+            packet.extend_from_slice(&conn_id.to_be_bytes());
+            packet.extend_from_slice(body);
+            relay.send_to(&packet, host).unwrap();
+        };
+        let data = |conn_id: u32, seq: u32, payload: &[u8]| {
+            let mut body = seq.to_be_bytes().to_vec();
+            body.extend_from_slice(&0u16.to_be_bytes()); // frag
+            body.extend_from_slice(&1u16.to_be_bytes()); // fcnt
+            body.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            body.extend_from_slice(payload);
+            forward(conn_id, TYPE_DATA, &body);
+        };
+
+        // A stray keepalive before auth and queued data from a different sender
+        // must not override the ID on the message handed to the application.
+        forward(REPLACEMENT, TYPE_PING, &0u32.to_be_bytes());
+        data(CONTROLLER, 0, b"controller proof");
+        data(REPLACEMENT, 1, b"wrong sender");
+        data(CONTROLLER, 2, b"already assembled");
+        let mut out = Vec::new();
+        let timeout = Duration::from_millis(500);
+        assert_eq!(conn.recv_timeout(&mut out, timeout).unwrap(), Some(16));
+        assert_eq!(out, b"controller proof");
+        conn.confirm_peer();
+        assert_eq!(conn.lock().confirmed_peer, Some(CONTROLLER));
+        assert_eq!(conn.recv_timeout(&mut out, Duration::ZERO).unwrap(), None);
+
+        conn.send(b"needs original peer ACK").unwrap();
+        let before = conn.lock().last_recv_any;
+        forward(REPLACEMENT, TYPE_PING, &1u32.to_be_bytes());
+        let ack = { conn.lock().ack_packet(0, 0, &[]) };
+        let mut body = ack[5..].to_vec();
+        body[..4].copy_from_slice(&1u32.to_be_bytes());
+        forward(REPLACEMENT, TYPE_ACK, &body);
+        data(REPLACEMENT, 1, b"wrong sender again");
+        conn.tick().unwrap();
+        assert_eq!(conn.lock().last_recv_any, before);
+        assert_eq!(conn.stats().inflight, 1);
+
+        forward(CONTROLLER, TYPE_ACK, &body);
+        data(CONTROLLER, 1, b"next expected");
+        assert_eq!(conn.recv_timeout(&mut out, timeout).unwrap(), Some(13));
+        assert_eq!(out, b"next expected");
+        assert_eq!(conn.recv_timeout(&mut out, timeout).unwrap(), Some(17));
+        assert_eq!(out, b"already assembled");
+        assert!(conn.lock().last_recv_any > before);
+        assert_eq!(conn.stats().inflight, 0);
     }
 
     // ---------------------------------------------------------------- 8) 判死时长
@@ -1934,5 +2189,125 @@ mod tests {
     fn wan_like_amplification_stays_low() {
         wan_case("0% 丢包", 0, 300);
         wan_case("~3% 丢包", 34, 300);
+    }
+
+    // ---- “卡住即丢”（视频等可丢场景）----
+
+    /// 造一个只用于接收侧断言的连接（不发包、不跑线程）。
+    fn recv_side_conn(drop_after: Option<Duration>) -> UdpConn {
+        let socket = bind();
+        let peer = bind();
+        let conn = UdpConn::new(
+            socket,
+            peer.local_addr().expect("peer addr"),
+            PeerMode::Direct,
+        )
+        .expect("conn");
+        conn.set_drop_stalled(drop_after);
+        conn
+    }
+
+    /// 往接收缓冲插一条消息（只给前 got 片，模拟缺片/完整两种状态）。
+    fn insert_msg(conn: &UdpConn, seq: u32, first_seen: Instant, total: u32, got: u32) {
+        let mut g = conn.lock();
+        let conn_id = g.conn_id;
+        let mut msg = RecvMsg::new(conn_id, total, first_seen);
+        for i in 0..got as usize {
+            msg.frags[i] = Some(vec![i as u8]);
+            msg.got += 1;
+        }
+        msg.max_frag = got as usize;
+        g.recv_msgs.insert(seq, msg);
+    }
+
+    fn set_expect(conn: &UdpConn, seq: u32) {
+        conn.lock().expect_seq = seq;
+    }
+
+    #[test]
+    fn drop_stalled_skips_missing_head_when_later_message_waits() {
+        let conn = recv_side_conn(Some(Duration::from_millis(200)));
+        let now = Instant::now();
+        set_expect(&conn, 7);
+        // 队头 7 整条没到；8 已完整但已经等了 300ms。
+        insert_msg(&conn, 8, now - Duration::from_millis(300), 1, 1);
+
+        let mut g = conn.lock();
+        let dropped = g.deliver_ready(now);
+        assert!(dropped, "应判定有消息被跳过");
+        assert_eq!(g.expect_seq, 9, "队头 7 应被跳过并把 8 交付");
+        assert_eq!(g.ready.len(), 1);
+        assert_eq!(g.ready[0].payload, vec![0u8]);
+        assert_eq!(g.dropped_stalled, 1);
+        // 整条没到的消息按平均大小兜底（最低 2KB），要给 ack 基准补字节。
+        assert!(g.dropped_stalled_bytes >= 2048);
+    }
+
+    #[test]
+    fn drop_stalled_is_off_by_default() {
+        let conn = recv_side_conn(None);
+        let now = Instant::now();
+        set_expect(&conn, 7);
+        insert_msg(&conn, 8, now - Duration::from_millis(3000), 1, 1);
+
+        let mut g = conn.lock();
+        let dropped = g.deliver_ready(now);
+        assert!(!dropped, "默认关闭时不能跳帧");
+        assert_eq!(g.expect_seq, 7);
+        assert!(g.ready.is_empty());
+        assert_eq!(g.dropped_stalled, 0);
+    }
+
+    #[test]
+    fn drop_stalled_waits_for_threshold() {
+        let conn = recv_side_conn(Some(Duration::from_secs(1)));
+        let now = Instant::now();
+        set_expect(&conn, 3);
+        insert_msg(&conn, 4, now, 1, 1); // 刚到，不能跳
+
+        let mut g = conn.lock();
+        assert!(!g.deliver_ready(now));
+        assert_eq!(g.expect_seq, 3);
+        assert!(g.ready.is_empty());
+    }
+
+    #[test]
+    fn drop_stalled_skips_incomplete_head_after_threshold() {
+        let conn = recv_side_conn(Some(Duration::from_millis(200)));
+        let now = Instant::now();
+        set_expect(&conn, 20);
+        // 队头 20 缺一片，且已经等了 300ms：直接跳过。
+        insert_msg(&conn, 20, now - Duration::from_millis(300), 2, 1);
+
+        let mut g = conn.lock();
+        assert!(g.deliver_ready(now));
+        assert_eq!(g.expect_seq, 21);
+        assert!(g.ready.is_empty());
+        assert_eq!(g.dropped_stalled, 1);
+        // 已知 1 字节 + 缺 1 片（按 MTU 估）。
+        assert_eq!(g.dropped_stalled_bytes, 1 + MTU_PAYLOAD as u64);
+    }
+
+    #[test]
+    fn drop_stalled_keeps_complete_messages_in_order() {
+        let conn = recv_side_conn(Some(Duration::from_millis(200)));
+        let now = Instant::now();
+        set_expect(&conn, 0);
+        insert_msg(&conn, 0, now - Duration::from_millis(1000), 1, 1);
+        insert_msg(&conn, 1, now - Duration::from_millis(1000), 1, 1);
+
+        let mut g = conn.lock();
+        assert!(!g.deliver_ready(now), "完整消息不应触发跳帧");
+        assert_eq!(g.expect_seq, 2);
+        assert_eq!(g.ready.len(), 2);
+        assert_eq!(g.ready[0].seq, 0);
+        assert_eq!(g.ready[1].seq, 1);
+        assert_eq!(g.dropped_stalled, 0);
+    }
+
+    #[test]
+    fn drop_stalled_zero_disables() {
+        let conn = recv_side_conn(Some(Duration::ZERO));
+        assert!(conn.lock().drop_stalled.is_none(), "0 应等价于关闭");
     }
 }

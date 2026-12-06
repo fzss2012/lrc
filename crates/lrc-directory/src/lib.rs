@@ -82,6 +82,31 @@ pub struct Device {
     pub room: u32,
 }
 
+pub fn display_name(id: &str, name: &str, devices: &[Device]) -> String {
+    let mut others = devices
+        .iter()
+        .filter(|d| d.name == name && d.id != id)
+        .peekable();
+    if others.peek().is_none() {
+        return name.into();
+    }
+    // Use the shortest unambiguous suffix (at least six characters). Device IDs
+    // are ASCII, but char iteration also handles names/IDs from older caches.
+    let reversed: Vec<char> = id.chars().rev().collect();
+    let common = others
+        .map(|d| {
+            d.id.chars()
+                .rev()
+                .zip(reversed.iter())
+                .take_while(|(a, b)| a == *b)
+                .count()
+        })
+        .max()
+        .unwrap_or(0);
+    let suffix: String = reversed.iter().take((common + 1).max(6)).rev().collect();
+    format!("{name} · {suffix}")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
     pub id: String,

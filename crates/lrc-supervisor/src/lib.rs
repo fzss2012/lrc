@@ -24,11 +24,13 @@ pub mod config_file;
 pub mod daemon;
 pub mod exe;
 pub mod ipc;
+pub mod panel_status;
 pub mod personal;
 mod personal_store;
 pub mod probe;
 pub mod status;
 pub mod sys;
+pub mod viewer;
 
 pub use config::Config;
 pub use daemon::Daemon;

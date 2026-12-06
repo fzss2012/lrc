@@ -58,7 +58,7 @@ pub const DEFAULT_TEMPLATE: &str = concat!(
     "\n",
     "# 目录为每台设备分配信令房间；auto 优先尝试 UDP 直连与中继",
     "\n",
-    "# off 使用配置的 TCP 或 SSH 入口，direct 使用 UDP 直连，relay 使用 UDP 中继",
+    "# off 使用配置的 TCP 或 SSH 入口；direct 只走 UDP 直连（打洞失败会重试，不回退中继）；relay 走 UDP 中继",
     "\n",
     "p2p=auto",
     "\n",
@@ -67,6 +67,10 @@ pub const DEFAULT_TEMPLATE: &str = concat!(
     "# 画面编码：auto=有 N 卡就用硬编 / off=只用普通模式（最省事，兼容性最好）",
     "\n",
     "video=auto",
+    "\n",
+    "# 可选：同时设置分块和视频的上限（账号模式默认 60 FPS）",
+    "\n",
+    "# fps=60",
     "\n",
     "",
     "\n",
@@ -109,7 +113,7 @@ pub const DEFAULT_TEMPLATE: &str = concat!(
     "\n",
     "",
     "\n",
-    "# 连接密码：对方连你时要输入它",
+    "# 独立密码模式（--legacy）使用的设备密码",
     "\n",
     "# 建议改成自己记得住的，不要一直用默认的 1234",
     "\n",
@@ -123,9 +127,9 @@ pub const DEFAULT_TEMPLATE: &str = concat!(
     "\n",
     "",
     "\n",
-    "# X11 显示（图形界面的编号），一般桌面是 :0，多屏/远程登录可能是 :1",
+    "# X11 显示：auto 跟随启动面板的桌面，也可以指定 :0 或 :1",
     "\n",
-    "display=:1",
+    "display=auto",
     "\n",
     "",
     "\n",
@@ -157,11 +161,15 @@ pub const DEFAULT_TEMPLATE: &str = concat!(
     "\n",
     "video_max_fps=30",
     "\n",
+    "# 可选：同时设置分块和视频的上限（账号模式默认 60 FPS）",
+    "\n",
+    "# fps=60",
+    "\n",
     "",
     "\n",
     "# 远程中转服务器的 SSH 主机名（反向隧道的目标，和 Windows 版一样）",
     "\n",
-    "# 不需要远程连接就留空（留空 = 不开反向隧道）",
+    "# 填了就随面板启动自动建立反向隧道；不需要远程接入就留空（留空 = 不开隧道）",
     "\n",
     "ssh_host=",
     "\n",
@@ -186,6 +194,8 @@ pub const DEFAULT_TEMPLATE: &str = concat!(
     "signal=",
     "\n",
     "room=1",
+    "\n",
+    "# p2p=direct 时只允许 UDP 直连：打洞失败会重试，绝不回退中继/TCP",
     "\n",
     "p2p=auto",
     "\n",
@@ -302,7 +312,11 @@ fn set_display(cfg: &mut Config, v: &str, line_no: usize) -> Result<(), String> 
     #[cfg(not(windows))]
     {
         let _ = line_no;
-        cfg.display_name = v.to_string();
+        cfg.display_name = if v == "auto" {
+            std::env::var("DISPLAY").unwrap_or_else(|_| ":0".into())
+        } else {
+            v.to_string()
+        };
     }
     Ok(())
 }
@@ -322,7 +336,6 @@ pub fn parse(text: &str) -> Result<Config, String> {
     let mut p2p = String::from("auto");
     let mut video = String::from("auto");
     let mut video_bitrate = crate::config::DEFAULT_VIDEO_BITRATE;
-    let mut video_max_fps = 30;
     let mut audio = true;
     let mut budget_bps: u32 = 0;
 
@@ -403,17 +416,18 @@ pub fn parse(text: &str) -> Result<Config, String> {
                 }
                 video_bitrate = n;
             }
-            "video_max_fps" => {
+            "fps" | "video_max_fps" => {
                 let n: u32 = v
                     .parse()
-                    .map_err(|_| format!("第 {} 行 video_max_fps 非法", i + 1))?;
-                if n == 0 || n > 240 {
-                    return Err(format!(
-                        "第 {} 行 video_max_fps 非法（应在 1..=240）",
-                        i + 1
-                    ));
+                    .map_err(|_| format!("第 {} 行 {k} 非法", i + 1))?;
+                if !(1..=240).contains(&n) {
+                    return Err(format!("第 {} 行 {k} 非法（应在 1..=240）", i + 1));
                 }
-                video_max_fps = n;
+                if k == "fps" {
+                    cfg.fps = Some(n);
+                } else {
+                    cfg.video_max_fps = n;
+                }
             }
             "systemd_unit" => cfg.systemd_unit = v.to_string(),
             "audio" => {
@@ -437,7 +451,6 @@ pub fn parse(text: &str) -> Result<Config, String> {
     cfg.p2p = p2p;
     cfg.video = video;
     cfg.video_bitrate = video_bitrate;
-    cfg.video_max_fps = video_max_fps;
     cfg.audio = audio;
     cfg.budget_bps = budget_bps;
 
@@ -496,7 +509,10 @@ mod tests {
         {
             assert_eq!(cfg.password, "1234");
             assert_eq!(cfg.listen, "127.0.0.1:7800");
-            assert_eq!(cfg.display_name, ":1");
+            assert_eq!(
+                cfg.display_name,
+                std::env::var("DISPLAY").unwrap_or_else(|_| ":0".into())
+            );
             assert_eq!(cfg.systemd_unit, "lrc-host-linux");
             assert!(cfg.tunnel.is_none(), "Linux 模板默认不开隧道");
             assert!(cfg.monitor.is_empty());
@@ -615,6 +631,9 @@ mod tests {
         assert!(parse("password=p\nvideo_bitrate=0\n").is_err());
         assert!(parse("password=p\nvideo_max_fps=0\n").is_err());
         assert!(parse("password=p\nvideo_max_fps=999\n").is_err());
+        assert!(parse("fps=0\n").is_err());
+        assert!(parse("fps=241\n").is_err());
+        assert_eq!(parse("fps=60\n").unwrap().fps, Some(60));
     }
 
     #[test]

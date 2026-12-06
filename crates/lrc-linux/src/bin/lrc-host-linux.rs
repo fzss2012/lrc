@@ -13,18 +13,21 @@
 //!   裁出那块矩形，ServerHello 报的是这块的尺寸，输入坐标也按这块换算。
 //! - 不做：视频通道、音频、光标形状、显示器切换（SelectDisplay 忽略）、自适应控制器
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, Mac};
+use lrc_codec::frame::{pixel_offset, BlockEncoder, BlockFrame};
 use lrc_proto::{
     auth_reason, frame_flags, AuthResult, BlockEntry, ClientHello, Grid, InputEvent,
-    Message, Pong, Rect, ServerHello, VideoFrame, PROTO_VERSION,
+    Message, Pong, ServerHello, SessionRoute, VideoFrame, PROTO_VERSION,
 };
 use lrc_transport::link::{self, LinkReader, LinkWriter};
+use lrc_transport::account::{self, Role};
+use lrc_transport::managed::{self, Managed};
 use lrc_video::{FfmpegEncoder, VideoEncoder};
 use lrc_udp::UdpConn;
 use sha2::{Digest, Sha256};
@@ -82,6 +85,7 @@ impl P2pMode {
 
 #[derive(Debug, Clone)]
 struct Args {
+    managed: bool,
     password: String,
     listen: String,
     /// X11 display 名（例如 ":1"）；None = 用环境变量 DISPLAY
@@ -107,10 +111,14 @@ struct Args {
     /// host 是串行的（一次只服务一条链路）：等 peer 期间 TCP 监听**不 accept**，
     /// 所以同时开了 TCP 兜底时会拖慢 TCP 客户端。要兼顾两种接入就调小这个值。
     peer_wait: u32,
+    /// 即使 --p2p direct/relay（正常不监听 TCP）也保留 TCP 监听。
+    /// 面板的 SSH 隧道需要转发到本机一个真实监听端口。
+    tcp_listen: bool,
 }
 
 fn usage() -> &'static str {
-    "用法: lrc-host-linux --password <PWD> [--listen IP:PORT] [--display :1] [--fps N] [--quality N]\n                         [--stats] [--signal IP:PORT] [--room N] [--p2p auto|off|direct|relay]\n                         [--peer-wait SECS]\n                         [--monitor <输出名> | --region WxH+X+Y]\n                         [--video off|auto|h264] [--video-bitrate N] [--video-max-fps N]"
+    "用法: lrc-host-linux --password <PWD> [--listen IP:PORT] [--display :1] [--fps N] [--quality N]\n                         [--stats] [--signal IP:PORT] [--room N] [--p2p auto|off|direct|relay]\n                         [--peer-wait SECS]\n                         [--monitor <输出名> | --region WxH+X+Y]\n                         [--video off|auto|h264] [--video-bitrate N] [--video-max-fps N]
+                         [--tcp-listen]   # 即使 --p2p direct 也保留 TCP 监听（供面板 SSH 隧道转发）"
 }
 
 /// 取一个参数值：支持 --flag value 与 --flag=value 两种写法。
@@ -126,6 +134,7 @@ fn take_value(
 }
 
 fn parse_args(argv: Vec<String>) -> Result<Args, String> {
+    let mut managed = false;
     let mut password: Option<String> = None;
     let mut listen = String::from("0.0.0.0:7800");
     let mut display: Option<String> = None;
@@ -141,6 +150,7 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
     let mut room: u32 = 1;
     let mut p2p = P2pMode::Auto;
     let mut peer_wait: u32 = PEER_WAIT.as_secs() as u32;
+    let mut tcp_listen = false;
 
     let mut it = argv.into_iter();
     while let Some(arg) = it.next() {
@@ -152,6 +162,10 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
         match name.as_str() {
             "-h" | "--help" => return Err(String::new()),
             "--stats" => stats = !matches!(inline.as_deref(), Some("0") | Some("false") | Some("no")),
+            "--tcp-listen" => {
+                tcp_listen = !matches!(inline.as_deref(), Some("0") | Some("false") | Some("no"))
+            }
+            "--managed" if inline.is_none() => managed = true,
             "--no-stats" => stats = false,
             "--password" => password = Some(take_value(&mut it, inline_val.clone(), &name)?),
             "--listen" => listen = take_value(&mut it, inline_val.clone(), &name)?,
@@ -241,14 +255,16 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
             other => return Err(format!("未知参数 {other}")),
         }
     }
-    let password = password.ok_or_else(|| "--password 必填（或用环境变量 LRC_PASSWORD）")?;
-    if password.is_empty() {
-        return Err("--password 不能为空".to_string());
-    }
+    let password = match (managed, password) {
+        (true, None) => String::new(),
+        (true, Some(_)) => return Err("账号模式不接受设备密码".into()),
+        (false, value) => value.filter(|value| !value.is_empty()).ok_or("独立模式需要设备密码")?,
+    };
     if region.is_some() && monitor.is_some() {
         return Err("--region 与 --monitor 只能给一个".to_string());
     }
     Ok(Args {
+        managed,
         password,
         listen,
         display,
@@ -264,6 +280,7 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
         room,
         p2p,
         peer_wait,
+        tcp_listen,
     })
 }
 
@@ -391,6 +408,9 @@ fn acquire_link(listener: Option<&TcpListener>, args: &Args) -> Result<AcquiredL
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("listener set_nonblocking 失败：{e}"))?;
+    // P2P 线程发出结果后就退出、通道随之断开：这条告警只打一次。
+    // 否则 20ms 一轮的等待会以 50 条/秒写日志（实测 4 天 760 万条、681 MB）。
+    let mut p2p_gone = false;
     loop {
         // 1) P2P 有结果了？
         match rx.try_recv() {
@@ -403,7 +423,10 @@ fn acquire_link(listener: Option<&TcpListener>, args: &Args) -> Result<AcquiredL
                 }
             },
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                log::warn!("P2P 线程已退出（不会再有心跳）");
+                if !p2p_gone {
+                    p2p_gone = true;
+                    log::warn!("P2P 线程已退出（不会再有心跳），继续等 TCP");
+                }
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
@@ -500,7 +523,7 @@ fn accept_tcp(listener: Option<&TcpListener>) -> Result<AcquiredLink, String> {
 }
 
 fn serve(args: &Args) -> Result<(), String> {
-    let need_tcp = need_tcp_listener(args.p2p, args.signal);
+    let need_tcp = need_tcp_listener(args.p2p, args.signal) || args.tcp_listen;
     let listener = if need_tcp {
         Some(
             TcpListener::bind(args.listen.as_str())
@@ -533,9 +556,41 @@ fn serve(args: &Args) -> Result<(), String> {
         None => log::info!("未配置 --signal：只走 TCP"),
     }
 
+    let control = args.managed.then(Managed::start);
+    let incoming = if args.managed {
+        // Announce readiness only once the configured desktop and capture region exist.
+        lrc_linux::display::query().map_err(|e| e.to_string())?;
+        resolve_region(args)?;
+        Some(managed::managed_links(
+            listener.as_ref(),
+            args.signal.filter(|_| args.p2p != P2pMode::Off),
+            args.room,
+            Duration::from_secs(args.peer_wait.into()),
+            punch_timeout(args.p2p),
+            args.p2p == P2pMode::Direct,
+        )?)
+    } else {
+        None
+    };
     let mut served: u64 = 0;
     loop {
-        let link = match acquire_link(listener.as_ref(), args) {
+        let next = match &incoming {
+            Some(rx) => rx
+                .recv()
+                .map(|(link, slot)| {
+                    (
+                        AcquiredLink {
+                            writer: link.writer,
+                            reader: link.reader,
+                            path: link.path,
+                        },
+                        slot,
+                    )
+                })
+                .map_err(|_| "接入线程已退出".to_string()),
+            None => acquire_link(listener.as_ref(), args).map(|link| (link, None)),
+        };
+        let (link, _slot) = match next {
             Ok(l) => l,
             Err(e) => {
                 if can_retry(args.p2p) && listener.is_some() {
@@ -549,7 +604,7 @@ fn serve(args: &Args) -> Result<(), String> {
         served += 1;
         let path = link.path;
         log::info!("第 {served} 条链路接入：path={path}");
-        if let Err(e) = run(link, args) {
+        if let Err(e) = run(link, args, control.as_deref()) {
             log::error!("会话异常结束：{e}");
         }
         log::info!("第 {served} 条链路结束（path={path}），继续接入");
@@ -729,7 +784,15 @@ impl Shared {
 
 // ─────────────────────────── 会话 ───────────────────────────
 
-fn run(link: AcquiredLink, args: &Args) -> Result<(), String> {
+impl managed::ManagedSession for Shared {
+    fn end_by_user(&self) {
+        self.stop_now();
+        let _ = self.send(&Message::SessionEnded.encode());
+        self.shutdown();
+    }
+}
+
+fn run(link: AcquiredLink, args: &Args, control: Option<&Managed>) -> Result<(), String> {
     let AcquiredLink {
         writer,
         reader,
@@ -742,7 +805,7 @@ fn run(link: AcquiredLink, args: &Args) -> Result<(), String> {
     }
 
     // 1) ClientHello
-    let hello = match recv_client_hello(&mut reader) {
+    let (hello, route) = match recv_client_hello(&mut reader, control.is_some()) {
         Ok(h) => h,
         Err(e) => {
             log::warn!("握手失败：{e}");
@@ -764,6 +827,15 @@ fn run(link: AcquiredLink, args: &Args) -> Result<(), String> {
         writer.shutdown();
         return Ok(());
     }
+
+    if !route.matches_link(path) {
+        return Err("传输路径与授权不符".into());
+    }
+    let id = format!("{:032x}", u128::from_be_bytes(hello.client_id));
+    let secret = match control {
+        Some(control) => Some(control.lookup(&id).ok_or("本次连接未获授权")?),
+        None => None,
+    };
 
     // 2) 显示尺寸（ServerHello 必须来自真实屏幕）
     let info = match lrc_linux::display::query() {
@@ -796,22 +868,44 @@ fn run(link: AcquiredLink, args: &Args) -> Result<(), String> {
         None => (info.width, info.height),
     };
 
-    let nonce_s = make_nonce(args.room as u64);
-    let srv = Message::ServerHello(ServerHello {
+    let nonce_s = if control.is_some() {
+        let mut nonce = [0; NONCE_LEN];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut nonce))
+            .map_err(|e| e.to_string())?;
+        nonce
+    } else {
+        make_nonce(args.room as u64)
+    };
+    let server = ServerHello {
         version: PROTO_VERSION,
         width: out_w,
         height: out_h,
         rotation: 0,
         nonce_s,
-    });
-    if let Err(e) = writer.send(&srv.encode()) {
+    };
+    if let Err(e) = writer.send(&Message::ServerHello(server).encode()) {
         log::warn!("发送 ServerHello 失败：{e}");
         writer.shutdown();
         return Ok(());
     }
 
     // 3) 鉴权
-    if let Err(e) = await_auth(&mut reader, &mut writer, &args.password, &hello.nonce_c, &nonce_s) {
+    if let Some(key) = secret.as_deref() {
+        let proof = account::proof(key, Role::Host, hello, server, route);
+        writer
+            .send(&Message::HostProof(proof).encode())
+            .map_err(|e| e.to_string())?;
+    }
+    if let Err(e) = await_auth(
+        &mut reader,
+        &mut writer,
+        &args.password,
+        secret.as_deref(),
+        hello,
+        server,
+        route,
+    ) {
         log::warn!("鉴权失败：{e}");
         writer.shutdown();
         return Ok(());
@@ -827,6 +921,38 @@ fn run(link: AcquiredLink, args: &Args) -> Result<(), String> {
     }
 
     let shared = Arc::new(Shared::new(writer));
+    if let Some(control) = control {
+        if !control.activate(&id, route.label(), &shared) {
+            return Ok(());
+        }
+    }
+    let result = stream_authenticated(args, info, region, route.label(), reader, shared);
+    if let Some(control) = control {
+        control.disconnected(&id);
+    }
+    result
+}
+
+fn stream_authenticated(
+    args: &Args,
+    info: lrc_linux::DisplayInfo,
+    region: Option<lrc_linux::Region>,
+    path: &'static str,
+    reader: LinkReader,
+    shared: Arc<Shared>,
+) -> Result<(), String> {
+    if shared.stop() {
+        return Ok(());
+    }
+    shared
+        .send(
+            &Message::AuthResult(AuthResult {
+                ok: true,
+                reason: auth_reason::OK,
+            })
+            .encode(),
+        )
+        .map_err(|e| e.to_string())?;
     let reader_shared = Arc::clone(&shared);
     let reader_handle = match std::thread::Builder::new()
         .name("lrc-host-linux-reader".to_string())
@@ -863,12 +989,18 @@ fn recv_msg_timeout(
     }
 }
 
-fn recv_client_hello(reader: &mut LinkReader) -> Result<ClientHello, String> {
+fn recv_client_hello(
+    reader: &mut LinkReader,
+    managed: bool,
+) -> Result<(ClientHello, SessionRoute), String> {
     let mut buf = Vec::with_capacity(256);
     recv_msg_timeout(reader, &mut buf, HANDSHAKE_TIMEOUT)?;
     match Message::decode(&buf) {
-        Ok(Message::ClientHello(h)) => Ok(h),
-        Ok(other) => Err(format!("握手顺序错误：先收到 {other:?}")),
+        Ok(Message::ClientHello(h)) if !managed => {
+            Ok((h, SessionRoute::from_label(reader.path()).unwrap()))
+        }
+        Ok(Message::SessionHello(h, route)) if managed => Ok((h, route)),
+        Ok(_) => Err("接入模式不匹配".into()),
         Err(e) => Err(format!("ClientHello 解析失败：{e}")),
     }
 }
@@ -877,8 +1009,10 @@ fn await_auth(
     reader: &mut LinkReader,
     writer: &mut LinkWriter,
     password: &str,
-    nonce_c: &[u8; NONCE_LEN],
-    nonce_s: &[u8; NONCE_LEN],
+    secret: Option<&str>,
+    hello: ClientHello,
+    server: ServerHello,
+    route: SessionRoute,
 ) -> Result<(), String> {
     let mut buf = Vec::with_capacity(128);
     recv_msg_timeout(reader, &mut buf, HANDSHAKE_TIMEOUT)?;
@@ -896,24 +1030,25 @@ fn await_auth(
         }
         Err(e) => return Err(format!("AuthRequest 解析失败：{e}")),
     };
-    let expect = compute_mac(password, nonce_c, nonce_s);
-    let ok = ct_eq(&req.mac, &expect);
-    let verdict = Message::AuthResult(AuthResult {
-        ok,
-        reason: if ok {
-            auth_reason::OK
-        } else {
-            auth_reason::BAD_PASSWORD
-        },
-    });
-    writer
-        .send(&verdict.encode())
-        .map_err(|e| format!("发送 AuthResult 失败：{e}"))?;
-    if ok {
-        Ok(())
-    } else {
-        Err("密码错误".to_string())
+    let ok = match secret {
+        Some(key) => account::verify(key, Role::Controller, hello, server, route, &req.mac),
+        None => ct_eq(
+            &req.mac,
+            &compute_mac(password, &hello.nonce_c, &server.nonce_s),
+        ),
+    };
+    if !ok {
+        let _ = writer.send(
+            &Message::AuthResult(AuthResult {
+                ok: false,
+                reason: auth_reason::BAD_PASSWORD,
+            })
+            .encode(),
+        );
+        return Err("连接鉴权失败".into());
     }
+    reader.confirm_udp_peer();
+    Ok(())
 }
 
 fn reader_loop(mut reader: LinkReader, shared: Arc<Shared>) {
@@ -943,6 +1078,9 @@ fn reader_loop(mut reader: LinkReader, shared: Arc<Shared>) {
             }
         }
     }
+    // 对端掉线时可能还有按着没抬起的键（Ctrl/Shift）：补发抬起，
+    // 否则本地输入会被一个"幽灵修饰键"锁住，直到有人在本机再按一次。
+    lrc_linux::release_all_keys();
     shared.peer_gone.store(true, Ordering::Relaxed);
     shared.stop_now();
     shared.shutdown();
@@ -1236,27 +1374,9 @@ struct Stats {
     encode_us_max: u64,
 }
 
-#[derive(Default)]
-struct BlockSlot {
-    idx: u32,
-    codec: u8,
-    hash: u64,
-    data: Vec<u8>,
-}
-
 /// 光标坐标是 i16（协议限制）：超出范围就夹到边界。
 fn clamp_i16(v: i32) -> i16 {
     v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
-}
-
-/// 块左上角在整帧 BGRA 缓冲里的字节偏移。
-fn pixel_offset(rect: &Rect, stride: usize) -> Option<usize> {
-    if rect.x < 0 || rect.y < 0 {
-        return None;
-    }
-    let x = usize::try_from(rect.x).ok()?;
-    let y = usize::try_from(rect.y).ok()?;
-    x.checked_mul(4)?.checked_add(y.checked_mul(stride)?)
 }
 
 /// 块内容哈希。算法只在本机用（客户端不需要），要求快且碰撞足够少。
@@ -1371,23 +1491,9 @@ fn resolve_region(args: &Args) -> Result<Option<lrc_linux::Region>, String> {
 /// 进视频模式（判据①）：变化块比例 > ENTER_RATIO 连续 ENTER_FRAMES 帧
 const VID_ENTER_RATIO: f32 = 0.45;
 const VID_ENTER_FRAMES: u32 = 3;
-/// 进视频模式（判据②）：块模式实际码率持续超过阈值——见 block_bitrate_trigger
-const BLOCK_OVER_KBPS: f64 = 6_000.0;
-/// 码率判据要连续超这么多秒才切（避免一阵突发就切走）
-const VID_BITRATE_ENTER_SECS: u32 = 2;
 /// 回块模式：变化块比例 < EXIT_RATIO 连续 EXIT_FRAMES 帧
 const VID_EXIT_RATIO: f32 = 0.10;
 const VID_EXIT_FRAMES: u32 = 30;
-
-/// 判据②的判定：块模式实际码率是否明显超过"整帧视频"的代价。
-///
-/// 与 Windows 版 crates/lrc-host/src/session.rs 完全一致：
-/// 阈值取 max(6 Mbps, --video-bitrate × 1.5)，这样即使视频码率配得很低，
-/// 只要块模式码率远高于它，切视频依然划算。
-fn block_bitrate_trigger(block_kbps: f64, video_bitrate_bps: u32) -> bool {
-    let threshold = BLOCK_OVER_KBPS.max(f64::from(video_bitrate_bps) / 1000.0 * 1.5);
-    block_kbps > threshold
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VidMode {
@@ -1480,11 +1586,6 @@ impl ModeSwitch {
         self.available = false;
         self.mode = VidMode::Blocks;
     }
-}
-
-/// 码率判据的阈值（kbps），日志用。
-fn block_bitrate_trigger_threshold_kbps(video_bitrate_bps: u32) -> f64 {
-    BLOCK_OVER_KBPS.max(f64::from(video_bitrate_bps) / 1000.0 * 1.5)
 }
 
 /// 系统开机毫秒（u32 截断）。作为 VideoAu.ts_ms 的时间基准：
@@ -1788,144 +1889,17 @@ fn video_encode_loop(
     }
 }
 
-/// 编码块的工作切片：每个工作线程按 (start, len) 认领一段连续区间。
-///
-/// 全屏视频时一帧可能有 500+ 个变化块，单线程 JPEG 只有 ~5 fps；
-/// 块之间完全独立（只读同一份帧缓冲），所以按区间并行是安全的。
-#[derive(Clone, Copy)]
-struct EncodeJob {
-    start: usize,
-    len: usize,
-}
-
-/// 线程数：默认 = CPU 核数，上限 16（再多人抢内存带宽，收益递减）。
-/// 环境变量 LRC_ENCODE_THREADS 可覆盖（1 = 单线程）。
-fn encode_threads() -> usize {
-    if let Ok(v) = std::env::var("LRC_ENCODE_THREADS") {
-        if let Ok(n) = v.parse::<usize>() {
-            return n.clamp(1, 64);
-        }
-    }
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(1, 16)
-}
-
-/// 把 n 个元素切成尽量均分的 workers 段（空输入返回空表）。
-fn split_jobs(n: usize, workers: usize) -> Vec<EncodeJob> {
-    if n == 0 {
-        return Vec::new();
-    }
-    let workers = workers.clamp(1, n);
-    let base = n / workers;
-    let extra = n % workers;
-    let mut jobs = Vec::with_capacity(workers);
-    let mut start = 0usize;
-    for i in 0..workers {
-        let len = base + usize::from(i < extra);
-        if len == 0 {
-            continue;
-        }
-        jobs.push(EncodeJob { start, len });
-        start += len;
-    }
-    jobs
-}
-
-/// 编码单个块到 slot；成功返回 true。
-fn encode_one(
-    idx: u32,
-    hash: u64,
-    src: &[u8],
-    stride: usize,
-    grid: &Grid,
-    frame_size: (u32, u32),
-    opts: &lrc_codec::Options,
-    slot: &mut BlockSlot,
-) -> bool {
-    let Some(rect) = grid.block_rect(idx, frame_size.0, frame_size.1) else {
-        return false;
-    };
-    let Some(offset) = pixel_offset(&rect, stride) else {
-        return false;
-    };
-    if offset >= src.len() {
-        return false;
-    }
-    match lrc_codec::encode_block(&src[offset..], stride, rect.w, rect.h, opts, &mut slot.data) {
-        Ok(codec) => {
-            slot.idx = idx;
-            slot.codec = codec;
-            slot.hash = hash;
-            true
-        }
-        Err(e) => {
-            log::warn!("块 {idx} 编码失败：{e}");
-            false
-        }
+/// Keep capture cadence independent of how long the X11 readback takes.
+fn next_capture_at(scheduled: Instant, started: Instant, interval: Duration) -> Instant {
+    let deadline = scheduled + interval;
+    if deadline > started {
+        deadline
+    } else {
+        // Skip missed slots after a stall to avoid a burst of catch-up frames.
+        started + interval
     }
 }
 
-/// 并行编码一帧的所有变化块。
-///
-/// 每个 worker 只往 slots[start..start+len] 写自己那段（区间互不重叠，无需加锁）；
-/// 若某个 worker 有块编码失败，退回单线程重编这一帧，保证 slots 紧凑无空洞。
-/// 返回真正写好的块数。
-fn encode_blocks_parallel(
-    changed: &[(u32, u64)],
-    src: &[u8],
-    stride: usize,
-    grid: &Grid,
-    frame_size: (u32, u32),
-    opts: &lrc_codec::Options,
-    threads: usize,
-    slots: &mut [BlockSlot],
-) -> usize {
-    if changed.is_empty() {
-        return 0;
-    }
-    debug_assert!(slots.len() >= changed.len());
-    let jobs = split_jobs(changed.len(), threads);
-    if jobs.len() > 1 {
-        // 先把 slots 切成和 jobs 一一对应的不相交可变切片（都是连续区间）
-        let mut rest: &mut [BlockSlot] = &mut slots[..changed.len()];
-        let mut segs: Vec<&mut [BlockSlot]> = Vec::with_capacity(jobs.len());
-        for job in &jobs {
-            let (head, tail) = rest.split_at_mut(job.len);
-            segs.push(head);
-            rest = tail;
-        }
-        let all_ok = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(jobs.len());
-            for (job, out) in jobs.iter().zip(segs) {
-                let changed_seg = &changed[job.start..job.start + job.len];
-                handles.push(scope.spawn(move || {
-                    let mut ok = true;
-                    for (i, &(idx, hash)) in changed_seg.iter().enumerate() {
-                        if !encode_one(idx, hash, src, stride, grid, frame_size, opts, &mut out[i]) {
-                            ok = false;
-                        }
-                    }
-                    ok
-                }));
-            }
-            handles.into_iter().all(|h| h.join().unwrap_or(false))
-        });
-        if all_ok {
-            return changed.len();
-        }
-        log::warn!("并行编码有块失败，本帧改单线程重编");
-    }
-    // 单线程路径（也是上面失败后的兜底）
-    let mut used = 0usize;
-    for &(idx, hash) in changed {
-        if encode_one(idx, hash, src, stride, grid, frame_size, opts, &mut slots[used]) {
-            used += 1;
-        }
-    }
-    used
-}
 fn capture_loop(
     args: &Args,
     info: lrc_linux::DisplayInfo,
@@ -1950,9 +1924,6 @@ fn capture_loop(
         jpeg_quality: args.quality,
         ..lrc_codec::Options::default()
     };
-    // 编码并行度（全屏视频时单线程只有几 fps）
-    let encode_workers = encode_threads();
-    log::info!("编码并行度：{encode_workers} 线程（LRC_ENCODE_THREADS 可覆盖）");
     // 视频通道（NVENC）：全屏运动内容走它，否则块模式 intra-only 会把链路打爆
     let mut video = start_video(args, out_w, out_h, Arc::clone(&shared));
     let mut mode_switch = ModeSwitch::new(video.is_some());
@@ -1968,14 +1939,13 @@ fn capture_loop(
     let video_interval = Duration::from_secs_f64(1.0 / f64::from(args.video_max_fps.max(1)));
     let mut video_gen: u32 = 0;
     let mut last_video_counters = (0u64, 0u64);
-    // 连续多少秒块模式码率超标（判据②用）
-    let mut over_budget_secs: u32 = 0;
+    let mut block_traffic = lrc_adapt::BlockTraffic::default();
     let frame_interval = Duration::from_secs_f64(1.0 / f64::from(args.fps.max(1)));
     let mut next_grab_at = Instant::now();
     let session_start = Instant::now();
 
     let mut seq: u32 = 0;
-    let mut slots: Vec<BlockSlot> = Vec::new();
+    let mut block_encoder = BlockEncoder::new();
     let mut changed: Vec<(u32, u64)> = Vec::new();
     let mut frame_chunks: Vec<Vec<u8>> = Vec::new();
     let mut total = Stats::default();
@@ -2039,29 +2009,18 @@ fn capture_loop(
                         total_video_dropped = d;
                     }
                 }
-                let sec_kbps = (sec.bytes as f64 * 8.0 / 1000.0) / d;
-                // 判据②：块模式码率持续超过"整帧视频的代价"就切视频（与 Windows 版一致）
-                if mode_switch.mode() == VidMode::Blocks
-                    && mode_switch.available()
-                    && block_bitrate_trigger(sec_kbps, args.video_bitrate)
+                if mode_switch.mode() == VidMode::Video {
+                    block_traffic.finish_video_interval(d, args.video_bitrate);
+                } else if mode_switch.available()
+                    && block_traffic.should_enter_video(d, args.video_bitrate)
                 {
-                    over_budget_secs = over_budget_secs.saturating_add(1);
-                    if over_budget_secs >= VID_BITRATE_ENTER_SECS {
-                        log::info!(
-                            "切视频模式（码率判据）：块模式 {sec_kbps:.0} kbps > 阈值 {} kbps，连续 {} 秒",
-                            block_bitrate_trigger_threshold_kbps(args.video_bitrate),
-                            over_budget_secs
-                        );
-                        if let Some(v) = video.as_ref() {
-                            video_gen = v.new_generation();
-                            v.request_keyframe();
-                        }
-                        mode_switch.force_video();
-                        force_full = false;
-                        over_budget_secs = 0;
+                    log::info!("分块增量持续超过视频码率阈值，切到视频模式并请求 IDR");
+                    if let Some(v) = video.as_ref() {
+                        video_gen = v.new_generation();
+                        v.request_keyframe();
                     }
-                } else if mode_switch.mode() == VidMode::Blocks {
-                    over_budget_secs = 0;
+                    mode_switch.force_video();
+                    force_full = false;
                 }
                 if args.stats {
                 println!(
@@ -2152,6 +2111,9 @@ fn capture_loop(
             continue;
         }
 
+        let scheduled_grab = next_grab_at;
+        next_grab_at = next_capture_at(scheduled_grab, now, frame_interval);
+
         // 抓整帧（X11 没有脏区通知）
         let frame = match capturer.capture() {
             Ok(f) => {
@@ -2169,8 +2131,6 @@ fn capture_loop(
                 continue;
             }
         };
-        let grab_done = Instant::now();
-
         // 尺寸变化（分辨率/旋转）：重建网格
         if (frame.width, frame.height) != cur_size {
             match Grid::new(BLOCK_SIZE, frame.width, frame.height) {
@@ -2190,7 +2150,6 @@ fn capture_loop(
                 }
                 None => {
                     log::warn!("帧尺寸非法 {}x{}，跳过", frame.width, frame.height);
-                    next_grab_at = grab_done + frame_interval;
                     continue;
                 }
             }
@@ -2230,9 +2189,13 @@ fn capture_loop(
         // 模式判定：运动度高就切视频通道（块模式 intra-only 撑不住全屏视频）。
         // ⚠ 整帧重发（force_full / 首帧）时 changed 必然是 100%，那是"补帧"不是"运动"，
         // 喂给判定器会造成"刚切回块模式、下一帧又被判成高运动"的来回抖动。
-        if send_full {
+        if mode_switch.mode() == VidMode::Video && !send_full {
+            block_traffic.record_video_changes(changed.len());
+        }
+        if send_full || block_traffic.keep_video() {
             mode_switch.reset_streaks();
         } else if let Some(new_mode) = mode_switch.observe(changed.len(), grid.count() as usize) {
+            block_traffic = lrc_adapt::BlockTraffic::default();
             match new_mode {
                 VidMode::Video => {
                     if let Some(v) = video.as_ref() {
@@ -2275,10 +2238,10 @@ fn capture_loop(
                             v.frame_size().1
                         );
                         mode_switch.disable();
+                        block_traffic = lrc_adapt::BlockTraffic::default();
                         video = None;
                         force_full = true;
                         have_prev = false;
-                        next_grab_at = grab_done + frame_interval;
                         continue;
                     }
                     // 视频模式下也要把本帧哈希记为"已知"，否则下一帧的差分
@@ -2291,17 +2254,17 @@ fn capture_loop(
                     have_prev = true;
                     v.submit(Arc::new(frame), seq, video_gen);
                     sec.frames += 1;
-                    next_grab_at = grab_done + video_interval;
+                    next_grab_at = next_capture_at(scheduled_grab, now, video_interval);
                     continue;
                 }
                 _ => {
                     // 编码器挂了：永久回块模式
                     log::warn!("视频通道不可用，永久回块模式");
                     mode_switch.disable();
+                    block_traffic = lrc_adapt::BlockTraffic::default();
                     video = None;
                     force_full = true;
                     have_prev = false;
-                    next_grab_at = grab_done + frame_interval;
                     continue;
                 }
             }
@@ -2310,37 +2273,32 @@ fn capture_loop(
         if changed.is_empty() {
             // 零变化零发送
             sec.idle += 1;
-            next_grab_at = grab_done + frame_interval;
             continue;
         }
 
-        // 逐块编码（文字无损优先，图像走 JPEG，取小者）。
-        // 全屏视频一帧几百个块，单线程只有几 fps，所以按区间并行编码。
-        while slots.len() < changed.len() {
-            slots.push(BlockSlot::default());
-        }
         let encode_started = Instant::now();
-        let used = encode_blocks_parallel(
+        let blocks = block_encoder.encode(
+            BlockFrame {
+                grid,
+                width: frame.width,
+                height: frame.height,
+                bgra: &frame.bgra,
+                stride: frame.stride,
+            },
             &changed,
-            &frame.bgra,
-            frame.stride,
-            &grid,
-            (frame.width, frame.height),
             &opts,
-            encode_workers,
-            &mut slots,
         );
+        let used = blocks.len();
         let encode_us = encode_started.elapsed().as_micros() as u64;
         sec.encode_us_max = sec.encode_us_max.max(encode_us);
         sec.encode_us_sum = sec.encode_us_sum.saturating_add(encode_us);
         if used == 0 {
             log::warn!("本帧变化块全部编码失败，跳过");
-            next_grab_at = grab_done + frame_interval;
             continue;
         }
 
         // 大帧分片：UDP 有序交付下，一条大消息丢一个分片就要等整条补齐
-        let lens: Vec<usize> = slots[..used].iter().map(|s| s.data.len()).collect();
+        let lens: Vec<usize> = blocks.iter().map(|s| s.data.len()).collect();
         let ranges = split_block_ranges(&lens, VIDEO_FRAME_CHUNK_BYTES);
         frame_chunks.clear();
         let mut frame_ok = true;
@@ -2348,7 +2306,7 @@ fn capture_loop(
             if range.is_empty() {
                 continue;
             }
-            let entries: Vec<BlockEntry<'_>> = slots[range.clone()]
+            let entries: Vec<BlockEntry<'_>> = blocks[range.clone()]
                 .iter()
                 .map(|s| BlockEntry {
                     idx: s.idx,
@@ -2390,12 +2348,11 @@ fn capture_loop(
         }
         if !frame_ok {
             force_full = true;
-            next_grab_at = grab_done + frame_interval;
             continue;
         }
 
         // 只有真正发出去，才把"客户端已知状态"推进到当前
-        for slot in &slots[..used] {
+        for slot in blocks {
             if let Some(h) = hashes.get_mut(slot.idx as usize) {
                 *h = slot.hash;
             }
@@ -2405,14 +2362,17 @@ fn capture_loop(
         seq = seq.wrapping_add(1);
         sec.frames += 1;
         sec.blocks += used as u64;
-        sec.bytes += payload_total as u64 + 4 * chunks_sent as u64;
+        let wire_bytes = payload_total + 4 * chunks_sent;
+        sec.bytes += wire_bytes as u64;
+        if !send_full && mode_switch.available() {
+            block_traffic.record_delta(used, wire_bytes);
+        }
         if request_full {
             sec.full_resends += 1;
         }
         if chunks_sent > 1 {
             log::debug!("大帧拆成 {chunks_sent} 条发（{used} 块 / {payload_total} 字节）");
         }
-        next_grab_at = grab_done + frame_interval;
     }
 
     let session_secs = session_start.elapsed().as_secs_f64().max(0.001);
@@ -2438,6 +2398,20 @@ fn capture_loop(
 mod tests {
     use super::*;
 
+    #[test]
+    fn capture_schedule_stays_on_cadence_and_skips_missed_deadlines() {
+        let scheduled = Instant::now();
+        let interval = Duration::from_secs_f64(1.0 / 60.0);
+        let slightly_late = scheduled + Duration::from_millis(2);
+        assert_eq!(
+            next_capture_at(scheduled, slightly_late, interval),
+            scheduled + interval
+        );
+
+        let stalled = scheduled + interval * 3;
+        assert_eq!(next_capture_at(scheduled, stalled, interval), stalled + interval);
+    }
+
     fn argv(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
     }
@@ -2457,6 +2431,13 @@ mod tests {
         assert_eq!(a.room, 1);
         assert_eq!(a.p2p, P2pMode::Auto);
         assert_eq!(a.peer_wait, 60);
+    }
+
+    #[test]
+    fn managed_mode_requires_session_auth_only() {
+        let args = parse_args(argv(&["--managed"])).unwrap();
+        assert!(args.managed && args.password.is_empty());
+        assert!(parse_args(argv(&["--managed", "--password", "old-password"])).is_err());
     }
 
     #[test]

@@ -19,3 +19,5 @@ pub mod draw;
 pub mod panel;
 pub mod text;
 pub mod window;
+
+pub mod personal;

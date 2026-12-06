@@ -29,6 +29,9 @@
 //! 才进视频模式；连续 5 秒低于 video_exit_ratio 才回块模式。video_enabled=false 时
 //! 永远停在块模式。
 
+mod block_traffic;
+pub use block_traffic::BlockTraffic;
+
 /// 当前使用的传输模式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -230,6 +233,11 @@ impl Controller {
     /// 当前模式。
     pub fn mode(&self) -> Mode {
         self.mode
+    }
+
+    /// The host can enable video after its encoder finishes probing.
+    pub fn enable_video(&mut self) {
+        self.cfg.video_enabled = true;
     }
 
     /// 不喂统计时也能拿到"当前目标"（host 启动/重连时用）。

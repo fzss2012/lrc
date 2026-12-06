@@ -90,54 +90,18 @@ pub struct Grant {
 /// Managed mode receives session credentials only on its inherited input pipe.
 /// Use numeric endpoints so DNS resolution cannot outlive a connection attempt.
 pub fn managed_config(title: &str, line: &str) -> Result<Config, String> {
-    use std::net::SocketAddr;
-    let fields: Vec<_> = line.split_ascii_whitespace().collect();
-    let [id, key, signal, room, tcp, tunnel] = fields.as_slice() else {
-        return Err("会话参数不完整".into());
-    };
-    let id = lrc_transport::account::parse_id(id).ok_or("会话标识无效")?;
-    if !lrc_transport::account::valid_secret(key) {
-        return Err("本次会话凭据无效".into());
-    }
-    let room = room.parse::<u32>().map_err(|_| "信令房间无效")?;
-    let signal = match *signal {
-        "-" => None,
-        addr => Some(addr.parse::<SocketAddr>().map_err(|_| "信令地址无效")?),
-    };
-    let endpoint = |value: &str| {
-        if value.contains('%') {
-            return None;
-        }
-        let addr = value.parse::<SocketAddr>().ok()?;
-        let ip = addr.ip().to_canonical();
-        let usable = match ip {
-            std::net::IpAddr::V4(v4) => {
-                let first = v4.octets()[0];
-                first != 0 && first < 240 && !v4.is_link_local()
-            }
-            std::net::IpAddr::V6(v6) => v6.segments()[0] & 0xffc0 != 0xfe80,
-        };
-        let normalized = SocketAddr::new(ip, addr.port());
-        (addr.port() > 0
-            && usable
-            && !ip.is_loopback()
-            && !ip.is_unspecified()
-            && !ip.is_multicast()
-            && !signal.is_some_and(|s| s.port() == addr.port() && s.ip().to_canonical() == ip))
-        .then(|| normalized.to_string())
-    };
-    let connect = endpoint(tcp);
-    let tunnel = endpoint(tunnel).filter(|addr| Some(addr) != connect.as_ref());
-    if signal.is_none() && connect.is_none() && tunnel.is_none() {
-        return Err("目标设备没有可拨的连接入口".into());
-    }
+    let session = lrc_transport::account::ViewerGrant::parse(line)?;
     Ok(Config {
         title: title.to_owned(),
-        grant: Some(Grant { id, tunnel }),
-        signal: signal.map(|addr| addr.to_string()),
-        room,
-        connect,
-        password: key.to_string(),
+        stats: true,
+        grant: Some(Grant {
+            id: session.id,
+            tunnel: session.tunnel,
+        }),
+        signal: session.signal,
+        room: session.room,
+        connect: session.tcp,
+        password: session.secret,
         ..Config::default()
     })
 }

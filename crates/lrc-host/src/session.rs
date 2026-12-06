@@ -6,10 +6,11 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use lrc_adapt::{Controller, ControllerConfig, LinkStats, Mode as AdaptMode, Target};
+use lrc_adapt::{BlockTraffic, Controller, ControllerConfig, LinkStats, Mode as AdaptMode, Target};
 use lrc_capture::cursor::CursorWatcher;
 use lrc_capture::{CaptureError, Capturer, Frame, FrameView, MoveRect, ScreenInfo};
-use lrc_codec::{self, Options};
+use lrc_codec::frame::{pixel_offset, BlockEncoder, BlockFrame};
+use lrc_codec::Options;
 use lrc_proto::{
     auth_reason, frame_flags, AuthResult, BlockEntry, ClientHello, CursorPos, CursorShape,
     DisplayInfo, Grid, Message, Pong, Rect, ServerHello, VideoFrame, PROTO_VERSION,
@@ -23,7 +24,7 @@ use crate::auth;
 use crate::cli::Args;
 use crate::input;
 use crate::stats::{self, Stats};
-use crate::video::{Mode, ModeEvent, ModeSwitch, VideoCounters, VideoPipeline};
+use crate::video::{Mode, ModeEvent, ModeSwitch, VideoCounters, VideoPipeline, VideoStartup};
 
 /// 块边长（DESIGN §0：64×64 块）。
 const BLOCK_SIZE: u16 = 64;
@@ -62,10 +63,6 @@ fn silent_ms(peer_seen: bool, last_peer_ms: u64, now_ms: u64) -> u64 {
 const MAX_THROTTLE_SLEEP: Duration = Duration::from_millis(20);
 /// 采集器连续重建失败的次数上限，超过就结束这条会话。
 const CAPTURE_REOPEN_TRIES: u32 = 20;
-/// 并联判据②：块模式实际码率超过这个值（kbps）……
-const BLOCK_OVER_KBPS: f64 = 6_000.0;
-/// ……连续这么多秒，就切视频模式（窗口化播视频时 changed_ratio 只有 20-30%，不能只靠它）。
-const BLOCK_OVER_SECS: u32 = 3;
 /// CursorShape 消息的边长上限：lrc-proto 的 MAX_CURSOR_BYTES = 256*256*4，
 /// 超过客户端会解不动（更大会话就断），所以宁可不发形状只发位置。
 const MAX_CURSOR_SHAPE_DIM: u32 = 256;
@@ -126,12 +123,15 @@ pub(crate) struct Shared {
     peer_seen: AtomicBool,
 }
 
-impl Shared {
-    pub(crate) fn end_by_user(&self) {
+impl crate::managed::ManagedSession for Shared {
+    fn end_by_user(&self) {
         self.stop.store(true, Ordering::Release);
         let _ = self.send(&Message::SessionEnded.encode());
         self.shutdown();
     }
+}
+
+impl Shared {
     fn new(
         writer: LinkWriter,
         origin: (i32, i32),
@@ -555,6 +555,23 @@ pub fn run(
         args.video_max_fps
     );
 
+    // Start servicing Ping, ACK, and input before display or encoder initialization.
+    let managed_session = managed.is_some();
+    let spawned = {
+        let sh = Arc::clone(&shared);
+        std::thread::Builder::new()
+            .name("lrc-host-recv".to_string())
+            .spawn(move || reader_loop(reader, sh, managed_session))
+    };
+    let handle = match spawned {
+        Ok(h) => h,
+        Err(e) => {
+            log::error!("启动接收线程失败：{e}");
+            shared.shutdown();
+            return Err(format!("启动接收线程失败：{e}"));
+        }
+    };
+
     // 显示输出列表：客户端据此做"切换显示器"菜单（之后会回 SelectDisplay）
     match lrc_capture::list_outputs() {
         Ok(list) => {
@@ -580,10 +597,8 @@ pub fn run(
         Err(e) => log::warn!("枚举显示输出失败，跳过 DisplayList：{e}"),
     }
 
-    // 会话期间：写端保留超时（对端不读时不能永久阻塞）；
-    // 读端用 200ms 轮询式 recv_timeout（TCP/UDP 同一套语义，见 reader_loop）
-    // 视频通道：会话建立时创建编码器 + 预热探测（失败就一直用块模式，不重试）
-    let pipeline = crate::video::start(args, info.width, info.height, Arc::clone(&shared));
+    // Probe the video encoder concurrently with the first block frames.
+    let video_startup = crate::video::start(args, info.width, info.height, Arc::downgrade(&shared));
     // 音频通道（M3）：独立线程；设备/编码器不可用就告警一次并永久关闭
     let mut audio_pipe = if args.audio {
         crate::audio::start(Arc::clone(&shared))
@@ -592,29 +607,13 @@ pub fn run(
         None
     };
 
-    let managed_session = managed.is_some();
-    let spawned = {
-        let sh = Arc::clone(&shared);
-        std::thread::Builder::new()
-            .name("lrc-host-recv".to_string())
-            .spawn(move || reader_loop(reader, sh, managed_session))
-    };
-    let handle = match spawned {
-        Ok(h) => h,
-        Err(e) => {
-            log::error!("启动接收线程失败：{e}");
-            shared.shutdown();
-            return Err(format!("启动接收线程失败：{e}"));
-        }
-    };
-
     let session_clock = Instant::now();
     let result = capture_loop(
         args,
         &mut capturer,
         &mut info,
         Arc::clone(&shared),
-        pipeline,
+        video_startup,
         path,
         integrity,
     );
@@ -755,6 +754,7 @@ fn await_auth(
         let _ = writer.send(&msg);
         return Err(Reject::BadPassword);
     }
+    reader.confirm_udp_peer();
     auth::note_auth_success();
     Ok(())
 }
@@ -995,15 +995,6 @@ impl Track {
     }
 }
 
-/// 一块编码结果（复用 Vec 缓冲，避免每帧反复分配）。
-#[derive(Default)]
-struct BlockSlot {
-    idx: u32,
-    codec: u8,
-    hash: u64,
-    data: Vec<u8>,
-}
-
 /// 自适应控制器的"落地参数"：把 Target 变成主循环真正用的值（纯逻辑，可单测）。
 #[derive(Debug, Clone, Copy)]
 struct AdaptState {
@@ -1038,7 +1029,12 @@ impl AdaptState {
     /// 注意 --fps 仍然是硬上限（用户显式给的），控制器只能在它之下往下调。
     fn apply(&mut self, target: &Target, args: &Args, video_present: bool) -> bool {
         let mut changed = false;
-        let fps = u32::from(target.fps.max(1)).min(args.fps.max(1));
+        // The ladder is expressed relative to its default 30 FPS. Preserve the configured
+        // cap on a healthy link and use the same degradation ratios above 30 FPS.
+        let nominal_fps = u32::from(Target::default_blocks().fps);
+        let fps_cap = args.fps.max(1);
+        let fps = (u32::from(target.fps.max(1)) * fps_cap.max(nominal_fps) / nominal_fps)
+            .min(fps_cap);
         if fps != self.fps_limit {
             self.fps_limit = fps;
             changed = true;
@@ -1076,19 +1072,8 @@ struct SecondSample {
     interval_secs: f64,
     /// 这一秒的线上总字节
     bytes: u64,
-    /// 其中视频 AU 的字节（用来算"纯块模式码率"）
-    video_bytes: u64,
     dropped: u32,
     fps: f32,
-}
-
-/// 并联判据②的判定：块模式实际码率是否明显超过"整帧视频"的代价。
-///
-/// 阈值取 max(6 Mbps, --video-bitrate × 1.5)：这样即使把视频码率配得很低，
-/// 只要块模式码率远高于它，切视频依然划算。
-fn block_bitrate_trigger(block_kbps: f64, video_bitrate_bps: u32) -> bool {
-    let threshold = BLOCK_OVER_KBPS.max(f64::from(video_bitrate_bps) / 1000.0 * 1.5);
-    block_kbps > threshold
 }
 
 /// 缩放后的画面尺寸：取 block_size 的整数倍，保证块网格没有半块。
@@ -1236,19 +1221,11 @@ impl<'a> Pixels<'a> {
     }
 }
 
-/// 这一轮抓到的东西：视频模式要跨线程送编码器，所以必须拥有数据（grab() 会复制 8MB）；
-/// 块模式只在借用期内做差分+编码，用 grab_view() 零拷贝。
-enum Grabbed<'a> {
-    Owned(Frame),
-    Borrowed(FrameView<'a>),
-    Idle,
-}
-
 /// 整帧缓存刷新间隔：RequestFull 在静止桌面需要一帧拥有数据的副本，但**不能每帧都拷**。
 /// 每 500ms 拷一份 8MB 约等于 16MB/s，占用可以忽略；静止桌面下这份副本就是当前画面。
 const CACHE_REFRESH: Duration = Duration::from_millis(500);
 
-/// 把一帧零拷贝视图拷进"整帧缓存"（供静止桌面的 RequestFull 兜底）。
+/// Own a copy of the captured frame for the video worker or an idle RequestFull.
 fn refresh_cache_from_view(cached: &mut Option<Arc<Frame>>, view: &FrameView<'_>) {
     let need = view.stride.saturating_mul(view.height as usize);
     if need == 0 || view.bgra.len() < need {
@@ -1264,7 +1241,9 @@ fn refresh_cache_from_view(cached: &mut Option<Arc<Frame>>, view: &FrameView<'_>
                 f.full = view.full;
                 f.ts_ms = view.ts_ms;
                 f.dirty.clear();
+                f.dirty.extend_from_slice(view.dirty);
                 f.moves.clear();
+                f.moves.extend_from_slice(view.moves);
                 return;
             }
         }
@@ -1274,8 +1253,8 @@ fn refresh_cache_from_view(cached: &mut Option<Arc<Frame>>, view: &FrameView<'_>
         height: view.height,
         stride: view.stride,
         bgra: view.bgra[..need].to_vec(),
-        dirty: Vec::new(),
-        moves: Vec::new(),
+        dirty: view.dirty.to_vec(),
+        moves: view.moves.to_vec(),
         full: view.full,
         ts_ms: view.ts_ms,
     }));
@@ -1360,13 +1339,23 @@ fn chunk_flags(index: usize, send_full: bool) -> u8 {
     }
 }
 
+fn next_capture_deadline(scheduled: Instant, started: Instant, interval: Duration) -> Instant {
+    let next = scheduled + interval;
+    if next <= started {
+        // If a full capture slot has already passed, start a new cadence without a burst.
+        started + interval
+    } else {
+        next
+    }
+}
+
 /// 采集/差分/编码/发送主循环。
 fn capture_loop(
     args: &Args,
     capturer: &mut Capturer,
     info: &mut ScreenInfo,
     shared: Arc<Shared>,
-    pipeline: Option<VideoPipeline>,
+    mut video_startup: Option<VideoStartup>,
     path: &'static str,
     integrity: crate::integrity::Integrity,
 ) -> Result<(), String> {
@@ -1390,8 +1379,10 @@ fn capture_loop(
     // 用 Arc 是为了视频模式能零拷贝地把同一帧交给编码线程（cached 自己还要留着补帧）。
     let mut cached: Option<Arc<Frame>> = None;
     // 块/视频模式判定
-    let mut mode_switch = ModeSwitch::new(pipeline.is_some());
+    let mut pipeline: Option<VideoPipeline> = None;
+    let mut mode_switch = ModeSwitch::new(false, args.video_max_fps);
     let mut video_gen: u32 = 0;
+    let mut last_video_observation = Instant::now();
     // 一次性标志：本轮若没有新帧，就用缓存帧发一帧整帧（RequestFull / 模式退出）
     let mut force_cache_resend = false;
     let mut last_video = VideoCounters::default();
@@ -1401,7 +1392,7 @@ fn capture_loop(
         log::info!("自适应控制器启用：链路预算 {}kbps", args.budget_bps / 1000);
         Some(Controller::new(ControllerConfig {
             link_budget_bps: args.budget_bps,
-            video_enabled: pipeline.is_some(),
+            video_enabled: false,
             ..ControllerConfig::default()
         }))
     } else {
@@ -1410,8 +1401,7 @@ fn capture_loop(
     // 这一秒的变化块比例累加（算平均值喂控制器）
     let mut ratio_sum = 0.0f64;
     let mut ratio_n = 0u64;
-    // 并联判据②：块模式实际码率连续超阈值的秒数
-    let mut block_over_kbps_streak: u32 = 0;
+    let mut block_traffic = BlockTraffic::default();
     // 码率判据强制切视频时置位：此时忽略控制器的 mode 否决（控制器只按 changed_ratio
     // 判模式，窗口化播视频正是它看不见的场景）；内容安静后由 ModeSwitch 退出并清位。
     let mut video_forced_by_bitrate = false;
@@ -1419,7 +1409,7 @@ fn capture_loop(
     let mut requested_bitrate = args.video_bitrate;
     // 降分辨率用的复用缓冲
     let mut scaled: Option<Frame> = None;
-    let mut slots: Vec<BlockSlot> = Vec::new();
+    let mut block_encoder = BlockEncoder::new();
     let mut cand: Vec<u32> = Vec::new();
     let mut rects: Vec<Rect> = Vec::new();
     let mut changed: Vec<(u32, u64)> = Vec::new();
@@ -1452,6 +1442,28 @@ fn capture_loop(
     loop {
         if shared.stop() {
             break;
+        }
+        if let Some(startup) = &video_startup {
+            use std::sync::mpsc::TryRecvError;
+            match startup.poll() {
+                Ok(ready) => {
+                    video_startup = None;
+                    if ready.frame_size() == (info.width, info.height) {
+                        mode_switch = ModeSwitch::new(true, args.video_max_fps);
+                        if let Some(ctrl) = controller.as_mut() {
+                            ctrl.enable_video();
+                        }
+                        if requested_bitrate != args.video_bitrate {
+                            ready.request_bitrate(requested_bitrate);
+                        }
+                        pipeline = Some(ready);
+                    } else {
+                        log::info!("视频探测期间屏幕尺寸已变化，本会话继续使用块模式");
+                    }
+                }
+                Err(TryRecvError::Disconnected) => video_startup = None,
+                Err(TryRecvError::Empty) => {}
+            }
         }
         // 上一轮采集失败：在这里重建采集器（此时没有任何帧借用存活）
         if let Some(err) = pending_reopen.take() {
@@ -1542,6 +1554,8 @@ fn capture_loop(
                         cached = None;
                         scaled = None;
                         last_cache_copy = Instant::now();
+                        block_traffic = BlockTraffic::default();
+                        video_forced_by_bitrate = false;
                         cursor.set_mapping(mapping, adapt.scale);
                         shared.set_origin(mapping.origin);
                         // 视频编码器是按旧尺寸建的：尺寸不一致就本会话禁用视频，否则回块模式重同步
@@ -1683,35 +1697,23 @@ fn capture_loop(
                 }
             }
 
-            // ---- 并联判据②：块模式实际码率连续超阈值 → 也切视频 ----
-            // 与 changed_ratio 判据并联（任一满足就切）。典型场景：窗口化播放视频，
-            // 只有 20%-30% 屏幕在变，但逐块 JPEG 会打到 20-40 Mbps。
-            if mode_switch.video_available() && mode_switch.mode() == Mode::Blocks {
-                let block_bytes = sample.bytes.saturating_sub(sample.video_bytes);
-                let block_kbps =
-                    (block_bytes as f64 * 8.0 / 1000.0) / sample.interval_secs.max(0.001);
-                if block_bitrate_trigger(block_kbps, args.video_bitrate) {
-                    block_over_kbps_streak = block_over_kbps_streak.saturating_add(1);
-                } else {
-                    block_over_kbps_streak = 0;
+            if mode_switch.mode() == Mode::Video {
+                block_traffic.finish_video_interval(sample.interval_secs, requested_bitrate);
+                if block_traffic.keep_video() {
+                    mode_switch.force_video(); // Clear any partial low-motion streak.
                 }
-                if block_over_kbps_streak >= BLOCK_OVER_SECS {
-                    log::info!(
-                        "块模式码率连续 {} 秒超阈值（实测 {:.0}kbps，阈值 max({:.0}, video×1.5)kbps），切视频模式并请求 IDR",
-                        block_over_kbps_streak,
-                        block_kbps,
-                        BLOCK_OVER_KBPS
-                    );
-                    mode_switch.force_video();
-                    video_forced_by_bitrate = true;
-                    block_over_kbps_streak = 0;
-                    if let Some(p) = pipeline.as_ref() {
-                        video_gen = p.new_generation();
-                        p.request_keyframe();
-                    }
-                    force_full = false;
-                    next_grab_at = Instant::now();
+            } else if mode_switch.video_available()
+                && block_traffic.should_enter_video(sample.interval_secs, requested_bitrate)
+            {
+                log::info!("分块增量持续超过视频码率阈值，切到视频模式并请求 IDR");
+                mode_switch.force_video();
+                video_forced_by_bitrate = true;
+                if let Some(p) = pipeline.as_ref() {
+                    video_gen = p.new_generation();
+                    p.request_keyframe();
                 }
+                force_full = false;
+                next_grab_at = Instant::now();
             }
 
             ratio_sum = 0.0;
@@ -1732,41 +1734,16 @@ fn capture_loop(
         }
 
         let t_cap = Instant::now();
-        // 视频模式要把整帧交给编码线程（跨线程）→ 必须拥有数据，走 grab()（复制 8MB）；
-        // 块模式只在本轮借用期内做差分+编码 → 走 grab_view()（零拷贝，省 ~2.7ms/帧）。
-        let want_owned = mode_switch.mode() == Mode::Video;
-        let grabbed: Result<Grabbed<'_>, CaptureError> = if want_owned {
-            capturer.grab().map(|o| match o {
-                Some(f) => Grabbed::Owned(f),
-                None => Grabbed::Idle,
-            })
-        } else {
-            capturer.grab_view().map(|o| match o {
-                Some(v) => Grabbed::Borrowed(v),
-                None => Grabbed::Idle,
-            })
-        };
+        let next_block_capture = next_capture_deadline(next_grab_at, t_cap, frame_interval);
+        let next_video_capture = next_capture_deadline(next_grab_at, t_cap, video_interval);
+        let grabbed = capturer.grab_view();
         let capture_ms = t_cap.elapsed().as_secs_f64() * 1000.0;
 
-        let mut has_new_frame = false;
-        let mut owned_frame: Option<Frame> = None;
-        let mut view_frame: Option<FrameView<'_>> = None;
         // 抓帧完成时刻（视频 AU 的 ts_ms 用它）：GetTickCount64 低 32 位。
         // 和客户端 lat_ms 的 now 同源，**只在同机测试时有效**，跨机只能作参考。
         let capture_tick = unsafe { GetTickCount64() } as u32;
-        match grabbed {
-            Ok(Grabbed::Owned(f)) => {
-                has_new_frame = true;
-                owned_frame = Some(f);
-            }
-            Ok(Grabbed::Borrowed(v)) => {
-                has_new_frame = true;
-                view_frame = Some(v);
-            }
-            Ok(Grabbed::Idle) => {
-                // 没有任何像素变化：一个字节的画面数据都不发（零变化零发送的源头）
-                sec.idle += 1;
-            }
+        let view_frame = match grabbed {
+            Ok(frame) => frame,
             Err(e @ (CaptureError::Lost | CaptureError::Runtime(_))) => {
                 // 此刻帧视图还借用着 capturer，不能直接重建：记下来下一轮开头建
                 log::warn!("采集出错：{e}");
@@ -1775,18 +1752,20 @@ fn capture_loop(
             }
             Err(CaptureError::Unsupported(m)) => return Err(format!("采集不支持：{m}")),
             Err(CaptureError::Init(m)) => return Err(format!("采集初始化失败：{m}")),
-        }
-
-        // 视频模式：owned 帧直接进缓存（Arc 复用，编码线程零拷贝拿同一份）
-        if let Some(f) = owned_frame.take() {
-            cached = Some(Arc::new(f));
-        }
-        // 块模式：维护"整帧缓存"（RequestFull 静止时兜底），每 500ms 拷一份，不每帧拷
+        };
+        let has_new_frame = view_frame.is_some();
         if let Some(v) = view_frame.as_ref() {
-            if cached.is_none() || last_cache_copy.elapsed() >= CACHE_REFRESH {
+            // Video hands the frame to the worker. Blocks borrow it and refresh the
+            // RequestFull cache periodically. Reuse the buffer once the worker releases it.
+            if mode_switch.mode() == Mode::Video
+                || cached.is_none()
+                || last_cache_copy.elapsed() >= CACHE_REFRESH
+            {
                 refresh_cache_from_view(&mut cached, v);
                 last_cache_copy = Instant::now();
             }
+        } else {
+            sec.idle += 1;
         }
 
         let request_full_now = shared.request_full.swap(false, Ordering::Relaxed);
@@ -1824,41 +1803,43 @@ fn capture_loop(
                             log::info!("视频模式收到整帧请求 → 请求 IDR");
                         }
                         let total_blocks = track.grid.count() as usize;
-                        let changed_n = match cached.as_deref() {
-                            Some(f) => video_changed_ratio(&mut track, f, &mut rects, &mut cand),
-                            None => 0,
-                        };
-                        if total_blocks > 0 && has_new_frame {
-                            ratio_sum += changed_n as f64 / total_blocks as f64;
-                            ratio_n += 1;
-                        }
+                        let mut changed_n = 0;
                         if has_new_frame {
-                            match mode_switch.observe(changed_n, total_blocks) {
-                                ModeEvent::ExitToBlocks => {
-                                    log::info!(
-                                        "变化比例回落到 {:.1}%，切回块模式（发整帧重同步）",
-                                        100.0 * changed_n as f32 / total_blocks.max(1) as f32
-                                    );
-                                    // 丢掉在途/待编码的旧世代 AU
-                                    p.new_generation();
-                                    back_to_blocks = true;
-                                }
-                                ModeEvent::EnterVideo => {}
-                                ModeEvent::None => {
-                                    if shared.ack_fresh()
-                                        && shared.inflight_bytes() > MAX_INFLIGHT_BYTES
-                                    {
-                                        sec.dropped += 1;
-                                        log::debug!("视频流控丢帧");
-                                    } else if let Some(frame) = cached.clone() {
-                                        p.submit(frame, seq, video_gen, capture_tick);
-                                        seq = seq.wrapping_add(1);
-                                    }
+                            if let Some(frame) = cached.as_deref() {
+                                changed_n =
+                                    video_changed_ratio(&mut track, frame, &mut rects, &mut cand);
+                                if total_blocks > 0 {
+                                    ratio_sum += changed_n as f64 / total_blocks as f64;
+                                    ratio_n += 1;
                                 }
                             }
-                        } else {
-                            // 静止的一拍：按视频帧率算一帧 0 变化，攒够 30 拍回块模式
-                            mode_switch.observe(0, total_blocks);
+                        }
+                        // Empty captures retry sooner than a video slot. Only count an idle
+                        // observation once per video slot to preserve the exit delay.
+                        if has_new_frame
+                            || t_cap.saturating_duration_since(last_video_observation) >= video_interval
+                        {
+                            last_video_observation = t_cap;
+                            block_traffic.record_video_changes(changed_n);
+                            if !block_traffic.keep_video()
+                                && mode_switch.observe(changed_n, total_blocks) == ModeEvent::ExitToBlocks
+                            {
+                                log::info!(
+                                    "变化比例回落到 {:.1}%，切回块模式（发整帧重同步）",
+                                    100.0 * changed_n as f32 / total_blocks.max(1) as f32
+                                );
+                                p.new_generation();
+                                back_to_blocks = true;
+                            }
+                        }
+                        if !back_to_blocks && (has_new_frame || request_full_now) {
+                            if shared.ack_fresh() && shared.inflight_bytes() > MAX_INFLIGHT_BYTES {
+                                sec.dropped += 1;
+                                log::debug!("视频流控丢帧");
+                            } else if let Some(frame) = cached.clone() {
+                                p.submit(frame, seq, video_gen, capture_tick);
+                                seq = seq.wrapping_add(1);
+                            }
                         }
                     }
                 }
@@ -1868,6 +1849,7 @@ fn capture_loop(
                 // 状态机必须跟着实际发送路径走，否则会一直"名义上视频、实际发块"
                 mode_switch.force_blocks();
                 video_forced_by_bitrate = false;
+                block_traffic = BlockTraffic::default();
                 force_full = true;
                 track.scan_all = true;
                 force_cache_resend = cached.is_some();
@@ -1878,7 +1860,11 @@ fn capture_loop(
                     log_send_failure(&shared, "发送光标", &e);
                     break;
                 }
-                next_grab_at = t_cap + video_interval;
+                if has_new_frame {
+                    next_grab_at = next_video_capture;
+                } else {
+                    std::thread::sleep(IDLE_POLL);
+                }
                 continue;
             }
         }
@@ -1944,7 +1930,7 @@ fn capture_loop(
                         log_send_failure(&shared, "发送光标", &e);
                         break;
                     }
-                    next_grab_at = t_cap + frame_interval;
+                    next_grab_at = next_block_capture;
                     continue;
                 }
             }
@@ -2024,7 +2010,7 @@ fn capture_loop(
 
         // 这一秒的变化块比例（喂控制器）
         let total_blocks = track.grid.count() as usize;
-        if total_blocks > 0 {
+        if total_blocks > 0 && !send_full {
             ratio_sum += changed.len() as f64 / total_blocks as f64;
             ratio_n += 1;
         }
@@ -2033,13 +2019,17 @@ fn capture_loop(
         // 控制器/缩放有否决权（取更保守的）：不允许时**根本不喂 observe**，
         // 否则状态机会先切到 Video 再被打回来，导致每帧来回抖。
         let can_enter_video = !adapt.enabled || adapt.allow_video || video_forced_by_bitrate;
-        let mode_event = if can_enter_video {
+        if send_full {
+            mode_switch.force_blocks();
+        }
+        let mode_event = if can_enter_video && !send_full {
             mode_switch.observe(changed.len(), total_blocks)
         } else {
             ModeEvent::None
         };
         match mode_event {
             ModeEvent::EnterVideo => {
+                block_traffic = BlockTraffic::default();
                 if let Some(p) = pipeline.as_ref() {
                     log::info!(
                         "变化比例 {} / {} 块，切到视频模式（请求 IDR，码率 {}kbps）",
@@ -2072,48 +2062,28 @@ fn capture_loop(
             continue;
         }
 
-        // 逐块编码：文字无损优先，图像走 JPEG，取小者（策略在 lrc-codec 里）
-        let mut used = 0usize;
-        for &(idx, hash) in &changed {
-            let Some(rect) = track.grid.block_rect(idx, track.width, track.height) else {
-                continue;
-            };
-            let Some(offset) = pixel_offset(&rect, px.stride) else {
-                continue;
-            };
-            if offset >= px.bgra.len() {
-                continue;
-            }
-            while slots.len() <= used {
-                slots.push(BlockSlot::default());
-            }
-            let slot = &mut slots[used];
-            match lrc_codec::encode_block(
-                &px.bgra[offset..],
-                px.stride,
-                rect.w,
-                rect.h,
-                &opts,
-                &mut slot.data,
-            ) {
-                Ok(codec) => {
-                    slot.idx = idx;
-                    slot.codec = codec;
-                    slot.hash = hash;
-                    used += 1;
-                }
-                Err(e) => log::warn!("块 {idx} 编码失败：{e}"),
-            }
-        }
-        if used == 0 {
+        let blocks = block_encoder.encode(
+            BlockFrame {
+                grid: track.grid,
+                width: px.width,
+                height: px.height,
+                bgra: px.bgra,
+                stride: px.stride,
+            },
+            &changed,
+            &opts,
+        );
+        let used = blocks.len();
+        if blocks.is_empty() {
             log::warn!("本帧变化块全部编码失败，跳过");
-            next_grab_at = t_cap + frame_interval;
+            track.scan_all = true;
+            next_grab_at = next_block_capture;
             continue;
         }
 
         // 大帧分片发送：变化块编码总字节超过预算就拆成多条 VideoFrame，**连续发**（中间不插别的消息）。
         // 目的：把 UDP 有序交付下的"消息级队头阻塞"单位从"整帧"缩小到 32 KB。
-        let lens: Vec<usize> = slots[..used].iter().map(|s| s.data.len()).collect();
+        let lens: Vec<usize> = blocks.iter().map(|s| s.data.len()).collect();
         let ranges = split_block_ranges(&lens, VIDEO_FRAME_CHUNK_BYTES);
         frame_chunks.clear();
         let mut frame_ok = true;
@@ -2121,7 +2091,7 @@ fn capture_loop(
             if range.is_empty() {
                 continue;
             }
-            let entries: Vec<BlockEntry<'_>> = slots[range.clone()]
+            let entries: Vec<BlockEntry<'_>> = blocks[range.clone()]
                 .iter()
                 .map(|s| BlockEntry {
                     idx: s.idx,
@@ -2166,7 +2136,7 @@ fn capture_loop(
         if !frame_ok {
             // 一条都没发成/发一半：不推进客户端已知状态，下一帧整盘重扫自愈
             track.scan_all = true;
-            next_grab_at = t_cap + frame_interval;
+            next_grab_at = next_block_capture;
             continue;
         }
         // 块帧也记一次"刚发出"：ack RTT 采样只靠视频路径的话，块模式（最常见的
@@ -2175,16 +2145,20 @@ fn capture_loop(
         seq = seq.wrapping_add(1);
         sec.frames += 1;
         sec.blocks += used as u64;
-        sec.bytes += payload_total as u64 + 4 * chunks_sent as u64;
+        let wire_bytes = payload_total + 4 * chunks_sent;
+        sec.bytes += wire_bytes as u64;
+        if !send_full && mode_switch.video_available() {
+            block_traffic.record_delta(used, wire_bytes);
+        }
         sec.capture_ms_sum += capture_ms;
         // 只有真正发出去，才把"客户端已知状态"推进到当前
-        for slot in &slots[..used] {
+        for slot in blocks {
             if let Some(h) = track.hashes.get_mut(slot.idx as usize) {
                 *h = slot.hash;
             }
         }
         track.have_prev = true;
-        track.scan_all = false;
+        track.scan_all = used != changed.len();
         force_full = false;
         if chunks_sent > 1 {
             log::debug!(
@@ -2209,7 +2183,7 @@ fn capture_loop(
             log_send_failure(&shared, "发送光标", &e);
             break;
         }
-        next_grab_at = t_cap + frame_interval;
+        next_grab_at = next_block_capture;
     }
 
     total.add(&sec);
@@ -2309,7 +2283,6 @@ fn report_if_due(
     let sample = SecondSample {
         interval_secs: interval,
         bytes: sec.bytes,
-        video_bytes: d_bytes,
         dropped: u32::try_from(sec.dropped).unwrap_or(u32::MAX),
         fps: sec.frames as f32 / interval as f32,
     };
@@ -2400,13 +2373,6 @@ fn video_changed_ratio(
         }
     }
     changed
-}
-
-/// 块左上角在帧缓冲里的字节偏移。
-fn pixel_offset(rect: &Rect, stride: usize) -> Option<usize> {
-    let x = usize::try_from(rect.x).ok()?;
-    let y = usize::try_from(rect.y).ok()?;
-    y.checked_mul(stride)?.checked_add(x.checked_mul(4)?)
 }
 
 /// 0 换成 1：哈希数组初值就是 0，避免"恰好哈希成 0 的块"被当成从未变化。
@@ -2896,6 +2862,34 @@ mod tests {
     }
 
     #[test]
+    fn adapt_preserves_the_60_fps_cap_on_a_healthy_link() {
+        let mut args = test_args();
+        args.fps = 60;
+        let mut adapt = AdaptState::new(&args);
+        let mut target = Target::default_blocks();
+        adapt.apply(&target, &args, true);
+        assert_eq!(adapt.fps_limit, 60);
+
+        target.fps = 20;
+        adapt.apply(&target, &args, true);
+        assert_eq!(adapt.fps_limit, 40);
+    }
+
+    #[test]
+    fn capture_deadline_keeps_60_hz_cadence_through_small_delays() {
+        let first = Instant::now();
+        let interval = Duration::from_secs_f64(1.0 / 60.0);
+        let mut scheduled = first;
+        for _ in 0..60 {
+            scheduled = next_capture_deadline(scheduled, scheduled + Duration::from_millis(1), interval);
+        }
+        assert_eq!(scheduled.duration_since(first), interval * 60);
+
+        let late = scheduled + interval * 3;
+        assert_eq!(next_capture_deadline(scheduled, late, interval), late + interval);
+    }
+
+    #[test]
     fn adapt_disabled_keeps_original_params() {
         let mut args = test_args();
         args.budget_bps = 0;
@@ -3021,25 +3015,12 @@ mod tests {
     }
 
     #[test]
-    fn block_bitrate_trigger_thresholds() {
-        // 默认 4 Mbps 视频码率 → 阈值 max(6M, 6M) = 6 Mbps
-        assert!(!block_bitrate_trigger(5_900.0, 4_000_000));
-        assert!(block_bitrate_trigger(6_100.0, 4_000_000));
-        // 视频码率配得很高（8 Mbps）→ 阈值抬到 12 Mbps
-        assert!(!block_bitrate_trigger(8_000.0, 8_000_000));
-        assert!(block_bitrate_trigger(12_100.0, 8_000_000));
-        // 视频码率很低（1 Mbps）→ 阈值仍是 6 Mbps 底线
-        assert!(block_bitrate_trigger(6_500.0, 1_000_000));
-        assert!(!block_bitrate_trigger(5_000.0, 1_000_000));
-    }
-
-    #[test]
     fn force_video_switches_mode_and_respects_unavailable() {
-        let mut sw = ModeSwitch::new(true);
+        let mut sw = ModeSwitch::new(true, 30);
         sw.force_video();
         assert_eq!(sw.mode(), Mode::Video);
         // 不可用时不允许强制
-        let mut sw = ModeSwitch::new(false);
+        let mut sw = ModeSwitch::new(false, 30);
         sw.force_video();
         assert_eq!(sw.mode(), Mode::Blocks);
     }

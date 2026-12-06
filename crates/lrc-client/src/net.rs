@@ -19,7 +19,6 @@ use lrc_proto::{
 };
 use lrc_transport::link::{self, LinkReader, LinkWriter};
 use lrc_transport::Conn;
-use lrc_udp::PeerMode;
 use lrc_video::{DecoderConfig, FfmpegDecoder, VideoDecoder};
 use sha2::Sha256;
 use std::net::SocketAddr;
@@ -129,49 +128,7 @@ fn open_udp(
     } else {
         Duration::from_secs(2)
     };
-    let established = match deadline {
-        None => lrc_relay::establish(false, relay, room, None, Duration::from_secs(2), punch),
-        Some(until) => {
-            let mut client = lrc_relay::ClientSession::connect_until(
-                relay,
-                room,
-                None,
-                until.min(Instant::now() + Duration::from_secs(3)),
-            )
-            .map_err(|e| e.to_string())?;
-            let result = client
-                .punch(punch.min(until.saturating_duration_since(Instant::now())))
-                .map_err(|e| e.to_string())?;
-            let (peer_mode, direct_peer) = match result {
-                lrc_relay::PunchResult::Direct(peer) => (PeerMode::Direct, Some(peer)),
-                lrc_relay::PunchResult::Failed => (
-                    PeerMode::Relay {
-                        relay,
-                        src_tag: client.tag(),
-                        dst_tag: lrc_relay::RELAY_DST_TAG_ROOM,
-                    },
-                    None,
-                ),
-            };
-            Ok(lrc_relay::Established {
-                socket: client.take_socket(),
-                mode: peer_mode,
-                direct_peer,
-                // 控制端发起打洞时对端一定在场；peer_seen 只对 host 侧有意义。
-                peer_seen: true,
-            })
-        }
-    }
-    .map_err(|e| format!("P2P 建立失败：{e}"))?;
-    if mode == P2pMode::Direct && established.mode != PeerMode::Direct {
-        return Err(String::from("--p2p direct 要求打洞成功，但已降级 relay"));
-    }
-    let peer = established.conn_peer();
-    let peer_mode = established.mode;
-    log::info!("UDP 链路建立：{}（peer={peer}）", peer_mode.kind());
-    let conn = lrc_udp::UdpConn::new(established.socket, peer, peer_mode)
-        .map_err(|e| format!("UdpConn 初始化失败：{e}"))?;
-    Ok(link::from_udp(conn))
+    link::connect_udp(relay, room, punch, mode == P2pMode::Direct, deadline)
 }
 
 /// 连接监管循环：断线不退出，指数退避重连；认证失败才终止（窗口保留）。

@@ -342,7 +342,7 @@ for c in $CONTROLS; do printf "    %-14s %s\n" "$c" "$(layout_center "$c")"; don
 
 # ================= 2) 启动面板 =================
 say "2/11 启动面板：窗口几何 + 截图"
-"${PANEL_ENV[@]}" "$PANEL_BIN" >"$WORK/panel.log" 2>&1 &
+"${PANEL_ENV[@]}" "$PANEL_BIN" --legacy >"$WORK/panel.log" 2>&1 &
 PANEL_PID=$!
 WIN=$(wait_win "$PANEL_PID" 8) || true
 if [ -z "$WIN" ]; then
@@ -475,7 +475,7 @@ VIEWER_PID=""
 # ================= 6) 单实例 =================
 say "6/11 单实例（重复启动只唤窗口）"
 T0=$(date +%s%N)
-timeout 3 "${PANEL_ENV[@]}" "$PANEL_BIN" >"$WORK/panel-second.log" 2>&1
+timeout 3 "${PANEL_ENV[@]}" "$PANEL_BIN" --legacy >"$WORK/panel-second.log" 2>&1
 SECOND_RC=$?
 T1=$(date +%s%N)
 DT_MS=$(( (T1 - T0) / 1000000 ))
@@ -498,7 +498,7 @@ if pid_alive "$PANEL_PID"; then ok "关窗后面板进程仍存活"; else bad "�
 if no_visible_win "$PANEL_PID"; then ok "窗口已隐藏（缩后台）"; else bad "关窗后窗口仍可见"; fi
 sleep 1
 if port_open "$PANEL_PORT"; then ok "关窗后服务仍在跑（端口仍监听）"; else bad "关窗后服务停了"; fi
-timeout 3 "${PANEL_ENV[@]}" "$PANEL_BIN" >"$WORK/panel-wake.log" 2>&1
+timeout 3 "${PANEL_ENV[@]}" "$PANEL_BIN" --legacy >"$WORK/panel-wake.log" 2>&1
 WAKE_RC=$?
 if [ "$WAKE_RC" = 0 ]; then ok "再次启动唤回（退出码 0）"; else bad "再次启动 rc=$WAKE_RC"; fi
 WIN=$(wait_win "$PANEL_PID" 5) || true
@@ -531,13 +531,13 @@ PANEL_PID=""
 
 # ================= 10) --hidden =================
 say "10/11 --hidden 启动 + 单实例唤回"
-"${PANEL_ENV[@]}" "$PANEL_BIN" --hidden >"$WORK/panel-hidden.log" 2>&1 &
+"${PANEL_ENV[@]}" "$PANEL_BIN" --legacy --hidden >"$WORK/panel-hidden.log" 2>&1 &
 PANEL_PID=$!
 PANEL2_PID=$PANEL_PID
 sleep 2
 if pid_alive "$PANEL_PID"; then ok "--hidden 启动后进程存活（pid=$PANEL_PID）"; else bad "--hidden 启动后进程退出了"; fi
 if no_visible_win "$PANEL_PID"; then ok "--hidden 启动不显示窗口"; else bad "--hidden 仍有可见窗口"; fi
-timeout 3 "${PANEL_ENV[@]}" "$PANEL_BIN" >"$WORK/panel-show.log" 2>&1
+timeout 3 "${PANEL_ENV[@]}" "$PANEL_BIN" --legacy >"$WORK/panel-show.log" 2>&1
 SHOW_RC=$?
 if [ "$SHOW_RC" = 0 ]; then ok "再启动一个面板（唤回）退出码 0"; else bad "再启动面板 rc=$SHOW_RC"; fi
 WIN=$(wait_win "$PANEL_PID" 5) || true
@@ -593,7 +593,7 @@ CFG2EOF
     SYS_ENV=(env "HOME=$HOME2" "XDG_CONFIG_HOME=$CFG2" "XDG_RUNTIME_DIR=$REAL_RUNTIME" "USER=$(id -un)" "DISPLAY=$DISPLAY_ID" "PATH=$PATH")
     if [ -S "$REAL_RUNTIME/bus" ]; then SYS_ENV+=("DBUS_SESSION_BUS_ADDRESS=unix:path=$REAL_RUNTIME/bus"); fi
     if [ -n "${XAUTHORITY:-}" ]; then SYS_ENV+=("XAUTHORITY=$XAUTHORITY"); fi
-    "${SYS_ENV[@]}" "$PANEL_BIN" >"$WORK/panel-systemd.log" 2>&1 &
+    "${SYS_ENV[@]}" "$PANEL_BIN" --legacy >"$WORK/panel-systemd.log" 2>&1 &
     PANEL_PID=$!
     WIN=$(wait_win "$PANEL_PID" 8) || true
     if [ -n "$WIN" ]; then ok "systemd 模式面板窗口出现（win=$WIN）"; else bad "systemd 模式面板窗口没出现"; fi

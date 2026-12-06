@@ -11,7 +11,7 @@
 
 mod devices;
 mod ui;
-mod viewer;
+use lrc_supervisor::viewer;
 
 use std::process::ExitCode;
 use std::thread;

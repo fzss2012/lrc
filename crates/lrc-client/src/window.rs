@@ -355,6 +355,7 @@ struct AppState {
     scratch: Vec<u8>,
     /// 光标本地合成状态
     cursor: CursorRender,
+    rendered_frames: u64,
     stats: Stats,
 }
 
@@ -403,6 +404,7 @@ impl AppState {
             clean: Vec::new(),
             scratch: Vec::new(),
             cursor: CursorRender::default(),
+            rendered_frames: 0,
             stats: Stats::new(),
         }
     }
@@ -906,7 +908,7 @@ impl AppState {
                     presenter.present()
                 }));
                 match update {
-                    Ok(Ok(())) => {}
+                    Ok(Ok(())) => self.rendered_frames += 1,
                     Ok(Err(e)) => {
                         log::warn!("present 失败: {e}");
                         degrade = true;
@@ -966,6 +968,7 @@ impl AppState {
                 let hdc = BeginPaint(hwnd, &mut ps);
                 if !hdc.is_invalid() {
                     canvas.paint_hdc(hdc, client);
+                    self.rendered_frames += 1;
                     if let Some(text) = status.as_deref() {
                         draw_status_text(hdc, client, text);
                     }
@@ -1075,6 +1078,7 @@ impl AppState {
         let dframes = frames.saturating_sub(self.stats.frames);
         let dbytes = bytes.saturating_sub(self.stats.bytes);
         let dvideo = video_frames.saturating_sub(self.stats.video_frames);
+        let rendered = std::mem::take(&mut self.rendered_frames);
         // 最近一秒的管线延迟平均；这一秒没有视频帧就沿用上一次，避免抖成 0
         let lat_ms = match self.shared.take_latency_avg_ms() {
             Some(avg) => avg,
@@ -1103,6 +1107,7 @@ impl AppState {
         let fps = dframes as f64 / dt;
         let kbps = dbytes as f64 * 8.0 / 1000.0 / dt;
         let video_fps = dvideo as f64 / dt;
+        let render_fps = rendered as f64 / dt;
         let rtt_ms = self.shared.rtt_micros() as f64 / 1000.0;
         // 每秒一行，便于重定向到文件后逐行看。
         // lat_ms 只在视频模式下、且两端用同一时钟源（GetTickCount64）时才是真延迟。
@@ -1112,7 +1117,7 @@ impl AppState {
             "fps={fps:.0} recv_kbps={kbps:.1} decoded_blocks={blocks} rtt_ms={rtt_ms:.3} \
 mode={mode} video_fps={video_fps:.1} lat_ms={lat_ms:.1} reconnects={} audio={} \
 audio_rms={audio_rms:.4} audio_ms={} audio_pkts={audio_pkts} audio_drop={audio_drop} displays={} \
-path={path} udp_rtt={udp_rtt:.1} udp_loss={udp_loss}",
+path={path} udp_rtt={udp_rtt:.1} udp_loss={udp_loss} render_fps={render_fps:.0}",
             self.shared.reconnect_count(),
             self.shared.audio_state_name(),
             self.shared.audio_buffered_ms(),

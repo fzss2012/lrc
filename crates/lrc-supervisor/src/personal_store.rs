@@ -1,5 +1,5 @@
-//! Public preferences and directory cache live in the profile. Only Credential Manager
-//! receives the device bearer token. Each credential is bound to its directory and device.
+//! Public preferences and directory cache live in the profile. The desktop credential
+//! store holds the device bearer token. Each credential is bound to its directory and device.
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -96,6 +96,35 @@ pub(crate) struct Credential {
     pub token: String,
 }
 
+impl Credential {
+    fn encode(&self) -> String {
+        format!("{}\n{}\n{}", self.room, self.token, self.account)
+    }
+
+    fn decode(data: &str) -> Result<Self, String> {
+        let mut lines = data.splitn(3, '\n');
+        let room = lines
+            .next()
+            .and_then(|s| s.parse().ok())
+            .ok_or("保存的设备房间损坏")?;
+        let token = lines
+            .next()
+            .filter(|s| !s.is_empty())
+            .ok_or("保存的登录凭据损坏")?
+            .to_owned();
+        let account = lines
+            .next()
+            .filter(|s| !s.is_empty())
+            .ok_or("保存的账号损坏")?
+            .to_owned();
+        Ok(Self {
+            room,
+            token,
+            account,
+        })
+    }
+}
+
 #[cfg(windows)]
 pub(crate) mod vault {
     use super::Credential;
@@ -125,31 +154,12 @@ pub(crate) mod vault {
             data
         };
         let data = std::str::from_utf8(&raw).map_err(|_| "保存的登录凭据损坏")?;
-        let mut lines = data.splitn(3, '\n');
-        let room = lines
-            .next()
-            .and_then(|s| s.parse().ok())
-            .ok_or("保存的设备房间损坏")?;
-        let token = lines
-            .next()
-            .filter(|s| !s.is_empty())
-            .ok_or("保存的登录凭据损坏")?
-            .to_owned();
-        let account = lines
-            .next()
-            .filter(|s| !s.is_empty())
-            .ok_or("保存的账号损坏")?
-            .to_owned();
-        Ok(Some(Credential {
-            room,
-            token,
-            account,
-        }))
+        Credential::decode(data).map(Some)
     }
 
     pub fn write(key: &str, login: &Credential) -> Result<(), String> {
         let target = HSTRING::from(key);
-        let mut bytes = format!("{}\n{}\n{}", login.room, login.token, login.account).into_bytes();
+        let mut bytes = login.encode().into_bytes();
         let record = CREDENTIALW {
             Type: CRED_TYPE_GENERIC,
             TargetName: PWSTR(target.as_ptr() as *mut u16),
@@ -170,7 +180,11 @@ pub(crate) mod vault {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+#[path = "secret_service.rs"]
+pub(crate) mod vault;
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(crate) mod vault {
     use super::Credential;
     pub fn read(_: &str) -> Result<Option<Credential>, String> {
@@ -188,10 +202,10 @@ pub(crate) mod vault {
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
-    #[ignore = "requires a Windows logon session with Credential Manager"]
-    fn isolated_windows_credential_roundtrip() {
+    #[ignore = "requires an unlocked desktop credential store"]
+    fn isolated_credential_roundtrip() {
         struct Entry(String);
         impl Drop for Entry {
             fn drop(&mut self) {

@@ -7,6 +7,7 @@ use std::thread;
 use lrc_directory::DeviceStatus;
 use lrc_supervisor::{
     autostart,
+    panel_status::{path_name, PanelStatus},
     personal::{PersonalHandle, PersonalSnapshot},
 };
 use windows::core::PCWSTR;
@@ -17,7 +18,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::devices::{display_name, local_time, path_name, row};
+use crate::devices::{display_name, local_time, row};
 use crate::viewer::{Phase, Viewer};
 
 const REFRESH_MS: u32 = 300;
@@ -44,6 +45,7 @@ const DETAIL_TEXT: usize = 121;
 const SSH: usize = 122;
 const CONNECTION: usize = 123;
 const NOTICE: usize = 130;
+const QUIT: usize = 131;
 
 const ID_TRAY_SHOW: usize = 300;
 const ID_TRAY_SETTINGS: usize = 301;
@@ -123,7 +125,7 @@ pub fn run(personal: PersonalHandle, config_path: PathBuf, tray: bool) -> Result
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             640,
-            600,
+            625,
             None,
             None,
             Some(hinstance),
@@ -285,9 +287,10 @@ fn create_controls(hwnd: HWND) {
     create(hwnd, "BUTTON", "连接", 20, 311, 139, 33, CONNECT);
     create(hwnd, "STATIC", "", 170, 311, 430, 56, CONNECTION);
     create(hwnd, "BUTTON", "连接详情", 20, 376, 140, 31, DETAIL_BUTTON);
-    create(hwnd, "STATIC", "", 20, 418, 580, 50, DETAIL_TEXT);
-    create(hwnd, "CHECK", "启用 SSH 隧道", 20, 469, 200, 25, SSH);
-    create(hwnd, "STATIC", "", 20, 507, 580, 44, NOTICE);
+    create(hwnd, "STATIC", "", 20, 418, 580, 64, DETAIL_TEXT);
+    create(hwnd, "CHECK", "启用 SSH 隧道", 20, 484, 200, 25, SSH);
+    create(hwnd, "STATIC", "", 20, 522, 465, 44, NOTICE);
+    create(hwnd, "BUTTON", "退出程序", 500, 522, 100, 30, QUIT);
 }
 
 fn create(parent: HWND, kind: &str, title: &str, x: i32, y: i32, w: i32, h: i32, id: usize) {
@@ -495,7 +498,7 @@ fn action(hwnd: HWND, id: usize) {
         },
         ID_TRAY_SETTINGS => open_settings(hwnd),
         ID_TRAY_AUTOSTART => toggle_autostart(hwnd),
-        ID_TRAY_EXIT => unsafe {
+        QUIT | ID_TRAY_EXIT => unsafe {
             let _ = DestroyWindow(hwnd);
         },
         _ => {}
@@ -589,6 +592,7 @@ fn refresh(hwnd: HWND) {
             show(hwnd, id, signed_in);
         }
         show(hwnd, NOTICE, true);
+        show(hwnd, QUIT, true);
         let password = wide("");
         unsafe {
             let _ = SetWindowTextW(control(hwnd, PASSWORD), PCWSTR(password.as_ptr()));
@@ -607,28 +611,6 @@ fn refresh(hwnd: HWND) {
     }
     if signed_in {
         let local = display_name(&snapshot.device_id, &snapshot.name, &snapshot.devices);
-        let state = if !snapshot.allow {
-            "被控已关闭".into()
-        } else if let Some(name) = &snapshot.incoming_name {
-            format!("正在被{name}控制")
-        } else if let Some(session) = snapshot
-            .sessions
-            .iter()
-            .find(|s| s.target_id == snapshot.device_id && s.phase == "recovering")
-        {
-            let name = snapshot
-                .devices
-                .iter()
-                .find(|d| d.id == session.controller_id)
-                .map(|d| display_name(&d.id, &d.name, &snapshot.devices))
-                .unwrap_or_else(|| "对方".into());
-            format!("等待{name}重新连接")
-        } else if snapshot.host_ready {
-            "等待连接".into()
-        } else {
-            "正在准备".into()
-        };
-        label(hwnd, LOCAL, &format!("{local}（本机）\r\n{state}"));
         if *app.last_name.borrow() != snapshot.name {
             label(hwnd, NAME, &snapshot.name);
             *app.last_name.borrow_mut() = snapshot.name.clone();
@@ -639,13 +621,8 @@ fn refresh(hwnd: HWND) {
         }
         enable(hwnd, ALLOW, !busy);
         enable(hwnd, RENAME, !busy);
+        enable(hwnd, NAME, !busy);
         enable(hwnd, LOGOUT, !busy);
-        let has_incoming = snapshot.incoming_name.is_some()
-            || snapshot
-                .sessions
-                .iter()
-                .any(|s| s.target_id == snapshot.device_id);
-        enable(hwnd, END, !busy && has_incoming);
         enable(hwnd, SSH, !busy && snapshot.ssh_configured);
         update_rows(hwnd, &mut app.rows.borrow_mut(), &snapshot);
         let freshness = if !snapshot.directory_fresh {
@@ -671,11 +648,17 @@ fn refresh(hwnd: HWND) {
         }
         let mut outgoing_path = None;
         let (button, message, enabled) = match slot.as_ref().map(|v| (&v.phase, v)) {
-            Some((Phase::Connecting, v)) => ("取消连接", format!("正在连接{}", v.name), true),
-            Some((Phase::Reconnecting, v)) => ("取消重连", format!("正在重新连接{}", v.name), true),
+            Some((Phase::Connecting, v)) => ("取消连接", format!("正在连接 {}", v.name), true),
+            Some((Phase::Reconnecting, v)) => {
+                ("取消重连", format!("正在重新连接 {}", v.name), true)
+            }
             Some((Phase::Connected(p), v)) => {
-                outgoing_path = Some(path_name(p));
-                ("关闭远程画面", format!("正在控制{}", v.name), true)
+                outgoing_path = Some(p.as_str());
+                (
+                    "关闭远程画面",
+                    format!("正在控制 {} · {}", v.name, path_name(p)),
+                    true,
+                )
             }
             Some((Phase::Cancelling, _)) => ("正在断开", String::new(), false),
             Some((Phase::Finished(msg), v)) if selected.as_ref() == Some(&v.target) => {
@@ -686,6 +669,9 @@ fn refresh(hwnd: HWND) {
         label(hwnd, CONNECT, button);
         label(hwnd, CONNECTION, &message);
         enable(hwnd, CONNECT, enabled);
+        let status = PanelStatus::new(&snapshot, outgoing_path);
+        label(hwnd, LOCAL, &format!("{local}（本机）\r\n{}", status.local));
+        enable(hwnd, END, !busy && status.end_incoming);
         let details = app.details.get();
         show(hwnd, DETAIL_TEXT, details);
         show(hwnd, SSH, details);
@@ -699,35 +685,12 @@ fn refresh(hwnd: HWND) {
             },
         );
         if details {
-            let host = if !snapshot.allow {
-                "已关闭"
-            } else if snapshot.host_ready {
-                "就绪"
-            } else {
-                "正在准备"
-            };
-            let tunnel = if !snapshot.ssh_configured {
-                "未配置"
-            } else if !snapshot.ssh_enabled || !snapshot.allow {
-                "已关闭"
-            } else if snapshot.ssh_ready {
-                "就绪"
-            } else {
-                "正在准备"
-            };
-            let paths = match (
-                snapshot.incoming_path.as_deref().map(path_name),
-                outgoing_path,
-            ) {
-                (Some(incoming), Some(outgoing)) => format!("被控 {incoming}　主控 {outgoing}"),
-                (Some(path), None) | (None, Some(path)) => path.into(),
-                (None, None) => "尚无活动会话".into(),
-            };
-            label(
-                hwnd,
-                DETAIL_TEXT,
-                &format!("传输路径　{paths}\r\n本机画面服务　{host}　　 SSH 隧道　{tunnel}"),
-            );
+            let mut text = format!("{}\r\n{}", status.paths, status.services);
+            if let Some(metrics) = slot.as_ref().and_then(Viewer::metrics_text) {
+                text.push_str("\r\n");
+                text.push_str(metrics);
+            }
+            label(hwnd, DETAIL_TEXT, &text);
         }
     } else {
         enable(hwnd, LOGIN, !busy);

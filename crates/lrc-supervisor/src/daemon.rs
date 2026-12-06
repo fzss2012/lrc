@@ -1011,6 +1011,7 @@ mod tests {
             region: String::new(),
             video: String::from("off"),
             video_bitrate: 4_000_000,
+            fps: None,
             video_max_fps: 30,
             // 单测绝不能碰真实 systemd：空 unit 强制 Direct 模式，
             // 这样 Daemon::new 不会调用 systemctl，也不会启停机器上现有的服务。

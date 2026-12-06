@@ -289,7 +289,7 @@ impl App {
             Action::SetAutostart(on) => {
                 let exe = std::env::current_exe().unwrap_or_default();
                 let r = if on {
-                    autostart::enable(&exe, &self.opts.config_path)
+                    autostart::enable_legacy(&exe)
                 } else {
                     autostart::disable()
                 };

@@ -17,15 +17,7 @@ pub const PEER_WAIT: Duration = Duration::from_secs(60);
 /// 打洞时间上限。
 pub const PUNCH_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// 一条已经就绪的链路。
-pub struct AcquiredLink {
-    pub writer: LinkWriter,
-    pub reader: LinkReader,
-    /// 进 --stats 的 path= 字段（tcp / direct_udp / relay_udp）
-    pub path: &'static str,
-    /// UDP 路径时带上（读 rtt/loss 给 stats 与自适应控制器）
-    pub udp: Option<Arc<UdpConn>>,
-}
+pub use lrc_transport::managed::AcquiredLink;
 
 /// P2P/relay 失败后的去处。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,81 +144,6 @@ fn accept_tcp(listener: Option<&TcpListener>) -> Result<AcquiredLink, String> {
         path: link::PATH_TCP,
         udp: None,
     })
-}
-
-// Holding this sender until the session returns prevents the UDP worker from
-// re-registering the room and replacing the relay tag of the active link.
-type ManagedLink = (AcquiredLink, Option<std::sync::mpsc::Sender<()>>);
-
-pub fn managed_links(
-    listener: Option<&TcpListener>,
-    signal: Option<SocketAddr>,
-    room: u32,
-    p2p: P2pMode,
-) -> Result<std::sync::mpsc::Receiver<ManagedLink>, String> {
-    let (links, incoming) = std::sync::mpsc::sync_channel(0);
-    if let Some(listener) = listener {
-        let tcp = listener.try_clone().map_err(|e| e.to_string())?;
-        crate::managed::event("tcp_ready");
-        let links = links.clone();
-        std::thread::spawn(move || loop {
-            match accept_tcp(Some(&tcp)) {
-                Ok(link) => {
-                    let _ = links.try_send((link, None));
-                }
-                Err(_) => std::thread::sleep(Duration::from_millis(200)),
-            }
-        });
-    }
-    if let Some(relay) = signal.filter(|_| p2p != P2pMode::Off) {
-        std::thread::spawn(move || loop {
-            let mut host = match lrc_relay::HostSession::register(relay, room, None) {
-                Ok(host) => host,
-                Err(e) => {
-                    crate::managed::event("preparing");
-                    log::warn!("登记设备房间失败：{e}");
-                    std::thread::sleep(Duration::from_secs(1));
-                    continue;
-                }
-            };
-            crate::managed::event("ready");
-            // Periodic re-registration also recovers from a relay restart.
-            let Ok(Some(peer)) = host.wait_peer(PEER_WAIT) else {
-                continue;
-            };
-            let mode = match host.punch(peer, punch_timeout(p2p)) {
-                Ok(lrc_relay::PunchResult::Direct(_)) => lrc_udp::PeerMode::Direct,
-                Ok(lrc_relay::PunchResult::Failed) if p2p != P2pMode::Direct => {
-                    lrc_udp::PeerMode::Relay {
-                        relay,
-                        src_tag: host.tag(),
-                        dst_tag: lrc_relay::RELAY_DST_TAG_ROOM,
-                    }
-                }
-                _ => continue,
-            };
-            let path = mode.kind();
-            let destination = match mode {
-                lrc_udp::PeerMode::Direct => peer,
-                _ => relay,
-            };
-            let Ok(conn) = UdpConn::new(host.take_socket(), destination, mode) else {
-                continue;
-            };
-            let udp = Arc::new(conn);
-            let link = AcquiredLink {
-                writer: LinkWriter::Udp(udp.clone()),
-                reader: LinkReader::Udp(udp.clone()),
-                path,
-                udp: Some(udp),
-            };
-            let (slot, done) = std::sync::mpsc::channel();
-            if links.try_send((link, Some(slot))).is_ok() {
-                let _ = done.recv();
-            }
-        });
-    }
-    Ok(incoming)
 }
 
 #[cfg(test)]

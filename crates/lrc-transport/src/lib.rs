@@ -12,6 +12,7 @@
 
 pub mod link;
 pub mod account;
+pub mod managed;
 
 use std::io::{self, IoSlice, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};

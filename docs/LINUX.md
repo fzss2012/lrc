@@ -10,6 +10,29 @@ Windows 版的 `lrc-host` / `lrc-client` 依赖 DXGI/D3D11/Win32，不能直接�
 
 两端可以**互连**：Windows ↔ Linux 任意方向都行。
 
+## 个人账号登录
+
+在 X11 桌面终端构建并启动面板。三个程序需要在同一目录。账号界面使用系统 Python 3、PyGObject 和 GTK 3。登录需要 curl、libsecret 和当前桌面的 Secret Service 钥匙环。Ubuntu 可安装 `python3-gi gir1.2-gtk-3.0 curl libsecret-1-0 gnome-keyring`。
+
+```bash
+cargo build --release --locked -p lrc-linux --bin lrc-host-linux --bin lrc-client-linux \
+    -p lrc-panel-linux --bin lrc-panel-linux
+target/release/lrc-panel-linux
+```
+
+1. 用 Windows 端的同一账号和密码登录。仅用作控制端时，登录前取消「允许本机被控」。
+2. 两端登录后，在「我的其他电脑」选中可连接的设备，点「连接」。设备名相同时可核对短标识。本机名称、被控开关和结束会话按钮都在首页。
+3. 连接到有多台显示器的 Windows 电脑后，在「远程显示器」下拉框选一台并点「切换」。画面会在当前连接中切换，无需重连。
+4. 关窗后账号后台继续运行，再打开面板可唤回窗口。登录成功会登记桌面自启动，下次从钥匙环恢复登录。点「退出程序」可结束本次运行，点「退出账号」会撤销本机凭据。
+
+账号模式使用发行版配置的 HTTPS 目录和设备专属信令房间。部署自建目录时请使用与 Windows 相同的发行配置，并让 Linux 的系统信任库信任服务证书。[账号服务部署](PERSONAL-DIRECTORY-DEPLOY.md)
+
+账号被控端默认以 60 FPS 为目标。`config.txt` 中的 `fps=60` 同时设置分块和视频的上限。实际刷新率可在主控面板的「连接详情」中查看。旧构建（以及 `--legacy` 按地址模式/独立 host）默认仍是 30 FPS；升级后的账号模式即使配置里保留旧的 `video_max_fps=30`，也会按 60 FPS 启动。
+
+**从旧密码服务迁移。** 如果已有旧面板在后台，请先点「退出」。如旧版安装了常驻 `lrc-host-linux` 用户服务，准备切换被控端时运行 `systemctl --user disable --now lrc-host-linux`，这会断开旧服务上的连接并释放监听端口。账号面板随后按「允许本机被控」启动受管被控端。旧版独立服务有自己的密码和接入开关。
+
+手工按地址连接仍可用 `lrc-panel-linux --legacy` 或直接运行 host/client。下文涉及地址输入框、systemd 托管和旧面板截图的说明适用于 `--legacy`。
+
 ## 实测环境：yanfa2
 
 | 项 | 值 |
@@ -120,6 +143,8 @@ ssh -N -L 7800:127.0.0.1:7800 user@被控端公网地址
 
 ## 控制面板（lrc-panel-linux）
 
+以下为旧版按地址面板的用法，启动时使用 `--legacy`。个人账号入口见[个人账号登录](#个人账号登录)。
+
 Linux 上也有一块和 Windows `lrc-panel` 对应的图形控制面板：普通用户不用记命令行，
 双击就能启动/暂停本机被控端、开关远程接入、打开远程画面。界面用 x11rb 直接画
 （不依赖 GTK/Qt），中文字体内嵌（不依赖系统已装字体）；监督逻辑复用跨平台的
@@ -150,11 +175,11 @@ cp target/release/lrc-panel-linux target/release/lrc-host-linux \
 
 ```powershell
 # 构建三个二进制、装到 ~/lrc/bin/、写桌面入口，并保留原有 systemd 用户服务安装
-powershell -NoProfile -File scripts\remote\install-linux-clients.ps1 -Monitor DP-1
+powershell -NoProfile -File scripts\remote\install-linux-clients.ps1 -Legacy -Monitor DP-1
 # 顺带把 P2P 参数写进 host 的 systemd 单元和面板配置（两端 signal+room 要一致）
-powershell -NoProfile -File scripts\remote\install-linux-clients.ps1 -Monitor DP-1 -Signal 118.24.79.47:7801 -Room 1
+powershell -NoProfile -File scripts\remote\install-linux-clients.ps1 -Legacy -Monitor DP-1 -Signal 118.24.79.47:7801 -Room 1
 # 只重装（复用上次构建产物）
-powershell -NoProfile -File scripts\remote\install-linux-clients.ps1 -SkipBuild
+powershell -NoProfile -File scripts\remote\install-linux-clients.ps1 -Legacy -SkipBuild
 ```
 
 桌面入口：`~/.local/share/applications/lrc-panel.desktop`（`Exec` 是
@@ -166,7 +191,7 @@ powershell -NoProfile -File scripts\remote\install-linux-clients.ps1 -SkipBuild
 - 命令行（SSH 进来跑必须显式带 DISPLAY/XAUTHORITY）：
 
 ```bash
-DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority ~/lrc/bin/lrc-panel-linux
+DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority ~/lrc/bin/lrc-panel-linux --legacy
 ```
 
 第一次启动会自动生成带注释的配置模板（`~/.config/lrc/config.txt`，权限 0600）。
@@ -252,21 +277,64 @@ DPI 跟随 `Xft.dpi`（96 时 1:1）。状态区先给结论再给细节：
 |---|---|---|
 | `password` | `1234` | 共享密码，对方连接时输入；**建议改掉** |
 | `listen_port` | `7800` | 被控端 TCP 监听端口（只绑 127.0.0.1） |
-| `display` | `:1` | X11 display 名（字符串，不是 Windows 版的 0/1 序号） |
+| `display` | `auto` | 跟随面板的 `DISPLAY`，也可显式指定 X11 显示名（如 `:1`） |
 | `monitor` | 空 | RandR 输出名（如 `DP-1`）；留空 = 整张 X root |
 | `region` | 空 | 采集区域 `WxH+X+Y`；与 `monitor` 二选一（都填时以 `monitor` 为准），都空 = 整张 root |
 | `video` | `auto` | 视频通道：`off` 只用块模式 / `auto` 有 NVENC 就用 / `h264` 指定 H.264 |
 | `video_bitrate` | `4000000` | 视频目标码率（bit/s） |
-| `video_max_fps` | `30` | 视频模式帧率上限 |
+| `video_max_fps` | `30` | 视频模式帧率上限（旧版按地址模式默认 30；账号模式默认 60，`fps=60` 可同时改分块和视频上限） |
 | `signal` | 空 | P2P 信令/中继服务器（VPS 上的 lrc-relay，如 `118.24.79.47:7801`）；**留空 = 只走 TCP** |
 | `room` | `1` | P2P 房间号：被控端和控制端必须填同一个 |
 | `p2p` | `auto` | P2P 模式：`auto`（失败回退 TCP）/ `off` / `direct` / `relay` |
 | `peer_wait` | `3` | P2P 等对端登记的秒数；调小可以更快回退 TCP（等待期间不 accept） |
-| `ssh_host` | 空 | 反向隧道的 SSH 主机名；留空 = 不开远程接入 |
+| `ssh_host` | 空 | 反向隧道的 SSH 主机名；留空 = 不开远程接入。**账号模式下面板启动/登录恢复后自动建立**（见下节） |
 | `ssh_config` | 空 | `ssh -F` 的配置文件；留空自动找 `~/.ssh/lrc-ssh-config`、`~/.ssh/config` |
 | `remote_port` | `17800` | 隧道在远端监听的端口 |
 | `systemd_unit` | `lrc-host-linux` | 非空且服务存在 → systemd 托管；否则面板直接拉起 host |
 | `ipc_port` | `17899` | 面板和监督器之间的本地 IPC 端口，一般不用改 |
+
+### 面板启动时自动建立 SSH 隧道（账号模式）
+
+配置了 `ssh_host` 后，账号面板一启动（登录恢复成功、被控端就绪后）就会自动建立反向隧道：
+
+```
+ssh -F <ssh_config> -N -R <remote_port>:127.0.0.1:<listen_port> <ssh_host>
+```
+
+不需要手动点「启用 SSH 隧道」；`~/.config/lrc/personal-device.txt` 里第三行为 `true` 才会自动起
+（面板里关掉后就保持关闭，再点开即恢复）。`p2p=direct` 时 host 默认不监听 TCP，为了给隧道一个
+真实目标，面板会给 host 追加 `--tcp-listen`：**只绑定 `127.0.0.1:<listen_port>`**，隧道断开或
+面板退出时一起停。
+
+本机（VPS `118.24.79.47`、私钥 `~/.ssh/yanfa2_tunnel`）的示例：
+
+```ini
+ssh_host=lrc-vps
+ssh_config=/home/yanfa2/.ssh/lrc-ssh-config
+remote_port=17800
+```
+
+`~/.ssh/lrc-ssh-config`（`chmod 600`）：
+
+```
+Host lrc-vps
+    HostName 118.24.79.47
+    User ubuntu
+    IdentityFile ~/.ssh/yanfa2_tunnel
+    IdentitiesOnly yes
+    StrictHostKeyChecking accept-new
+```
+
+验证：
+
+```bash
+pgrep -af 'R 17800'                       # 应看到 ssh … -R 17800:127.0.0.1:7800 lrc-vps
+ssh ubuntu@118.24.79.47 'ss -tln | grep 17800'   # 远端应监听 127.0.0.1:17800
+```
+
+隧道默认只绑 SSH 服务器自己的 `127.0.0.1`（不需要 GatewayPorts）；要从别的机器经它连入，
+先过 SSH 跳板，例如 Windows 上 `ssh -L 17800:127.0.0.1:17800 ubuntu@118.24.79.47`，网络客户端再连
+`127.0.0.1:17800`。
 
 ### 单实例、关窗后台与退出
 
@@ -303,9 +371,15 @@ P2P 走 UDP（直连或经 VPS 的 lrc-relay 中转），实测帧率/延迟都�
 # ~/.config/lrc/config.txt（Linux 面板，两端一致；Windows 面板在 %APPDATA%\lrc\config.txt）
 signal=118.24.79.47:7801   # VPS 上 lrc-relay 的地址；留空 = 只走 TCP
 room=1                     # 房间号，被控端/控制端必须相同（不同客户端请用不同 room）
-p2p=auto                   # auto（失败回退 TCP，推荐）/ direct / relay / off
+p2p=auto                   # auto（优先直连，失败回退中继/TCP）/ direct（只直连，禁止中继/TCP）/ relay / off
 peer_wait=3                # 仅 Linux host：等对端秒数，调小回退 TCP 更快
 ```
+
+- **`p2p=direct`：只保留 P2P 直连，禁止 UDP 中继和 TCP 兜底。** 面板拉起远程画面时会把该策略
+  下发给视口（`LRC_VIEWER_P2P=direct`）；打洞失败会报错并按 1s 间隔重试（视口建连超时 30s），
+  不会静默回退中继。被控端也建议设成 `direct`，否则对端仍可能落到中继、导致两端路径不一致
+  （表现是连不上或反复重连）。确认方式：面板「传输路径」显示 **主控 UDP 直连**，窗口标题后缀
+  为 `direct_udp`。若显示中继/连接失败，点「重新连接」重试打洞即可。
 
 - **Linux 被控端（systemd 托管）**：host 的参数以 unit 为准，配置里的 signal/room 只作用于
   「远程画面」（面板自己是控制端时）。装/改 unit 用安装脚本的
@@ -329,18 +403,87 @@ target\release\lrc-client.exe --password 1234 ^
   --connect 127.0.0.1:7800 --stats
 ```
 
-**实测（2026-11-27，yanfa2 ↔ VPS relay，1920×1080 块模式 + NVENC 就绪）**：
+**实测（2026-11-27，yanfa2 ↔ VPS relay，1920×1080 块模式 + NVENC 就绪，当时被控端上限 30 FPS）**：
 `path=relay_udp`，客户端 fps 27–29、`udp_rtt` 40–90 ms，host 侧 `fps≈28`、`kbps≈0.4–4.6 Mbps`
 （静止桌面几乎不发送）；同一时刻走 SSH 隧道的 TCP 路径明显更容易卡顿。
 relay_udp 在 UdpConn 统计里 `udp_loss` 会有一定丢包（实测几十‰），属于正常——UDP 不做重传，
 画面卡顿时优先看 fps/udp_rtt 而不是丢包率。
 
 注意：
-- host 的 fps 上限由 `--fps 30` / `video_max_fps=30` 决定；**静止画面 fps 显示 0 是正常的**
+- host 的 fps 上限由 `--fps` / `video_max_fps` 决定（账号模式默认 60，旧构建或 `--legacy` 默认 30）；**静止画面 fps 显示 0 是正常的**
   （没有变化就不发帧）。
 - P2P 开启后健康探测间隔会自动放长到 15 s（TCP 探测会打断 host 的 P2P 等待）；
   面板状态最多晚 15 s 更新，属正常。
 - 房间号 `room` 不要和别人共用：同一房间内 relay 只配对一对 host/client。
+
+### 帧率优化与排查（2026-12）
+
+**实测基线（本机 `lrc-client-linux` 观看 `DESKTOP-KB56TG8`，HEVC 1080p 视频通道，显示 1280×720）**：
+`path=relay_udp`，远端视频约 **31 AU/s**，客户端渲染 **26–31 fps**，`udp_rtt` **42–62 ms**，
+UDP 丢包 **16–124‰**。客户端解码约 **6 ms/帧**、渲染约 **2 ms/帧**（i9-13900KF），
+单核占用约 1/3，**客户端不是瓶颈**；上限来自被控端 30 fps 和 UDP 丢片后的有序交付停顿。
+
+**第一步：被控端开 60 fps。** 账号模式被控端默认 60 FPS（`fps=60` 同时设分块和视频上限），
+但旧构建、旧配置或 `--legacy` 按地址模式可能还是 30。确认 Windows 的
+`%APPDATA%\lrc\config.txt` / Linux 的 `~/.config/lrc/config.txt` 没有被显式写成 30 的
+`fps`/`video_max_fps`，需要时写：
+
+```ini
+fps=60
+```
+
+改完重启面板，再确认被控端命令行真的带上了 60：
+
+```bash
+# Linux 被控端（直接拉起或 --managed 都适用）
+ps -eo args= | grep '[l]rc-host-linux'
+# 期望能看到 --fps 60 --video-max-fps 60
+# Windows：任务管理器「详细信息」看 lrc-host.exe 命令行，或
+#   (Get-CimInstance Win32_Process -Filter "Name='lrc-host.exe'").CommandLine
+```
+
+验证看被控端 `--stats` 的 `video_fps=`（主机端实际出帧率），或面板「连接详情」里的
+「画面刷新 N FPS · 视频 N FPS」；**静止画面 fps=0 是正常的**，要在滚动/播放视频时看。
+客户端解码 6 ms/帧，60 fps 只需约 36% 单核，跟得上。
+
+**第二步：链路。** 优先 P2P 直连；打洞失败会走 `relay_udp`（经 VPS 中继），RTT 和丢包都更差。
+两端必须填同一个 `signal` + `room`，面板「远程画面」行和客户端 `--stats` 的 `path=` 可确认是
+`direct_udp` / `relay_udp` / `tcp`。1080p60 视频建议 **8–12 Mbps**（`video_bitrate=8000000`
+起步，按面板实测码率加减）；文字/代码类画面用块模式更清晰，视频模式适合滚动和播放。
+
+**卡顿排查：丢片会让有序交付停一下。** 块/视频都是实时数据，但 UDP 传输层按消息**有序交付**：
+一条消息缺片时它后面的消息都要等；NACK 至少等 **1.5×RTT** 再报缺口，重传还要一个 RTT。
+relay RTT 42–62 ms 时，一次丢片大约造成 **85–142 ms** 的停顿，表现是画面一顿一顿、
+但 fps 统计不一定掉。本仓库已加入 **「视频模式卡住即丢」**：Linux 客户端在 UDP 视频模式下
+自动给传输层下发 `set_drop_stalled`，默认 250 ms 阈值（`LRC_VIDEO_DROP_MS` 可改，0 = 关闭），
+队头消息卡住超时就跳过，不再让整个画面等一次重传；块模式必须关闭（缺一块像素会一直花，
+宁可等）。块模式收到帧序号缺口会自动 `RequestFull` 重同步（限频），视频解码侧缺关键帧/
+解码失败也会自动请求整帧恢复 IDR。面板「连接详情」已显示链路、RTT 和 `UDP 丢包 ‰`。
+
+大帧突发还受本机 socket 缓冲限制：传输层启动时请求 4 MiB `SO_RCVBUF`，但 Linux 会被
+`net.core.rmem_max`（本机默认只有 212992 ≈ 208 KiB）砍回去。被控端/控制端（以及 VPS 上的
+relay）建议调大（需 root）：
+
+```bash
+sysctl net.core.rmem_max                     # 当前值，默认常见 212992
+sudo sysctl -w net.core.rmem_max=4194304     # 临时生效
+# 永久生效：/etc/sysctl.d/99-lrc-udp.conf 写入 net.core.rmem_max=4194304 后执行 sysctl --system
+```
+
+客户端/被控端日志里的 `lrc-udp: SO_RCVBUF 请求 4194304 字节，内核只给 … 字节`（被砍时会 WARN）可确认是否仍被限制。
+
+**复测。** `scripts/measure-framerate.py` 用 X11 Damage 扩展统计窗口的真实重绘次数
+（每秒更新数，和画面内容无关，静止就是 0），只要 Python 3 + `libX11`/`libXdamage`，不用编译：
+
+```bash
+DISPLAY=:1 python3 scripts/measure-framerate.py --seconds 10 --title relay_udp
+```
+
+`--title` 是窗口标题子串（不区分大小写）：lrc 视口连上后标题里带 `— relay_udp`
+（或 `— direct_udp`/`— tcp`），断开/重连会带状态后缀，所以传 `relay_udp`、设备名或
+`lrc viewer` 都行。视频模式每秒约 20–40 次是 25–30 fps 的正常范围；静止块模式 0 也正常。
+输出每秒一行和汇总（平均/中位/p90/最大每秒刷新率、最大帧间隔毫秒）；改配置前后各跑一次
+对比即可，卡顿时「最大帧间隔」通常明显超过 100 ms。
 
 ### 远程视口（从 yanfa2 看 Windows）
 
@@ -378,6 +521,8 @@ relay_udp 在 UdpConn 统计里 `udp_loss` 会有一定丢包（实测几十‰�
 | 只看到一台屏 / 画面被拉成 3840×1080 | 默认推整张 X root（yanfa2 双屏合成）；改 `monitor=DP-1` 或 `region=1920x1080+0+0` 后重启面板 |
 | 状态区中文变方框 | 正常不会（字体已内嵌）；出现请报告并附 `fc-list :lang=zh`、`echo $LANG` |
 | 脚本找不到窗口 | 标题是「远程控制服务」，`xdotool search --name 远程控制服务`；用 `--onlyvisible` 可过滤关窗缩后台后的隐藏窗口 |
+| 修饰键卡住（比如 Super 一直按着，打字都变成快捷键） | 主控端按住修饰键时掉线，被控端没补发抬起。现在的版本会在会话结束时统一补发（`release_all_keys`）；老版本或进程被 `kill -9` 时会残留。本机清理：`xdotool keyup Super_L`（Ctrl/Alt/Shift 同理）。用 `xinput --query-state 5 \| grep down` 能看出是哪个 keycode 卡在 XTEST 设备上 |
+| 字符错位（按的键和出来的字符对不上） | 主控端只发扫描码，被控端按**写死的 US 键位**翻成 keysym：主控端不是 US 布局或用输入法时会错位。被控端切过布局的老版本还会用旧键盘表，新版本收到 `MappingNotify` 会重建 |
 
 systemd 模式下的 host 日志：`journalctl --user -u lrc-host-linux`；直接拉起模式想看日志，
 可先退出面板，再用同样的参数手动跑一次 `lrc-host-linux`。
@@ -385,8 +530,10 @@ systemd 模式下的 host 日志：`journalctl --user -u lrc-host-linux`；直�
 ### 已知限制
 
 - **只支持 X11**。Wayland 会话下采集/注入要换 PipeWire + portal，本期不做；
+- **键盘按 US 键位解释**：主控端只发扫描码（`InputEvent::Key`），被控端用写死的 US 表翻 keysym；
+  主控端是德语/法语这类布局时会错位（中文输入法同理，客户端不发 `KeyUnicode`）；
 - **没有系统托盘**（GNOME 已移除传统托盘）：关窗后只能“再次启动”唤回窗口；
-- 主控/被控都只支持单屏或整张 root，**运行中不能切显示器**（改 `monitor`/`region` 后重启）；
+- Linux 被控端启动时选定显示器或整张 X root。要更换采集范围，改 `monitor` / `region` 后重启被控端；
 - 界面固定尺寸、跟随 `Xft.dpi` 缩放，不跟系统主题（浅色/深色）；
 - 远程视口依赖同目录的 `lrc-client-linux`，只拷走面板会打不开画面。
 
@@ -483,9 +630,8 @@ sudo ip rule add sport 7801 lookup main pref 8998
 ## 本期没做
 
 - **音频**（lrc-audio 是 WASAPI，Linux 要重写 PulseAudio/PipeWire）
-- 视频通道的**自适应降级**（Linux 端有 `--video off|auto|h264` 可手动指定，
-  但不做 Windows 版那种按画面内容自动切换）和**运行中切换显示器**
-  （`--monitor` / `--region` 只能启动时定死；不指定时推整张 X root）
+- 视频通道的**自适应降级**（Linux 端有 `--video off|auto|h264` 可手动指定）
+- **Linux 被控端会话内切换采集范围**（`--monitor` / `--region` 在启动时生效，默认采集整张 X root）
 - **Wayland**（只支持 X11；Wayland 会话下采集要换 PipeWire+portal）
 
 ## 构建/测试
@@ -496,7 +642,7 @@ powershell -NoProfile -File scripts\remote\linux-build.ps1
 powershell -NoProfile -File scripts\remote\linux-build.ps1 -CargoArgs "test -p lrc-linux"
 # 一键安装（构建 + 装 bin + 桌面入口 + systemd 用户服务）；只要一台屏时加 -Monitor
 # 面板 lrc-panel-linux 也一并装上，默认接管这个 systemd 服务
-powershell -NoProfile -File scripts\remote\install-linux-clients.ps1 -Monitor DP-1
+powershell -NoProfile -File scripts\remote\install-linux-clients.ps1 -Legacy -Monitor DP-1
 ```
 ## 排障：远程键盘打不进去（IBus 抢键）
 

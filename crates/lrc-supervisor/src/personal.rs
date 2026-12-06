@@ -159,10 +159,13 @@ impl PersonalDaemon {
         let exclusive = crate::ipc::bind(cfg.ipc_addr())?;
         let prefs = Preferences::open(dir, cfg.tunnel.is_some())?;
         let vault_key = format!("LRC/{DEFAULT_ENDPOINT}/{}", prefs.device_id);
-        let credential = if prefs.restore_login {
-            read_credential(&vault_key)?
+        let (credential, restore_error) = if prefs.restore_login {
+            match read_credential(&vault_key) {
+                Ok(saved) => (saved, None),
+                Err(reason) => (None, Some(reason)),
+            }
         } else {
-            None
+            (None, None)
         };
         let cache = dir.join("personal-directory.txt");
         let cached = credential
@@ -183,6 +186,7 @@ impl PersonalDaemon {
             ssh_enabled: prefs.ssh_enabled,
             updated_at: cached.updated_at,
             devices: cached.devices,
+            error: restore_error,
             ..Default::default()
         };
         let (events, inbox) = mpsc::channel();
@@ -245,6 +249,12 @@ impl PersonalDaemon {
 }
 
 fn computer_name() -> String {
+    #[cfg(target_os = "linux")]
+    if let Ok(name) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
+        if !name.trim().is_empty() {
+            return name.trim().to_owned();
+        }
+    }
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .ok()

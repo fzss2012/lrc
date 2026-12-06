@@ -65,6 +65,13 @@ pub enum LinkReader {
 }
 
 impl LinkReader {
+    /// Keep a UDP host session bound to the sender of the authenticated message.
+    pub fn confirm_udp_peer(&self) {
+        if let Self::Udp(conn) = self {
+            conn.confirm_peer();
+        }
+    }
+
     /// 阻塞读一条完整消息；`Ok(None)` 表示对端关闭（UDP 下不会返回 None）。
     pub fn recv(&mut self, out: &mut Vec<u8>) -> io::Result<Option<usize>> {
         match self {
@@ -119,6 +126,14 @@ impl LinkReader {
         }
     }
 
+    /// 仅 UDP：设置“卡住即丢”阈值（视频等允许丢帧的场景用；TCP 路径忽略）。
+    /// `None`/0 关闭；块模式等需要像素正确性的场景必须保持关闭。
+    pub fn set_drop_stalled(&self, after: Option<Duration>) {
+        if let Self::Udp(conn) = self {
+            conn.set_drop_stalled(after);
+        }
+    }
+
     /// UDP 路径下返回链路质量；TCP 路径返回 `None`（由上层用 ack 估算）。
     pub fn udp_stats(&self) -> Option<UdpStats> {
         match self {
@@ -138,6 +153,61 @@ pub fn from_tcp(conn: Conn) -> io::Result<(LinkWriter, LinkReader)> {
 pub fn from_udp(conn: UdpConn) -> (LinkWriter, LinkReader) {
     let shared = Arc::new(conn);
     (LinkWriter::Udp(shared.clone()), LinkReader::Udp(shared))
+}
+
+/// Connect a controller to its room. A managed caller bounds discovery and punching
+/// so a missing UDP path leaves time to try the target's advertised TCP endpoints.
+pub fn connect_udp(
+    relay: std::net::SocketAddr,
+    room: u32,
+    punch: Duration,
+    direct_only: bool,
+    deadline: Option<std::time::Instant>,
+) -> Result<(LinkWriter, LinkReader), String> {
+    use std::time::Instant;
+    let established = match deadline {
+        None => lrc_relay::establish(false, relay, room, None, Duration::from_secs(2), punch),
+        Some(until) => {
+            let mut client = lrc_relay::ClientSession::connect_until(
+                relay,
+                room,
+                None,
+                until.min(Instant::now() + Duration::from_secs(3)),
+            )
+            .map_err(|e| e.to_string())?;
+            let result = client
+                .punch(punch.min(until.saturating_duration_since(Instant::now())))
+                .map_err(|e| e.to_string())?;
+            let (peer_mode, direct_peer) = match result {
+                lrc_relay::PunchResult::Direct(peer) => (lrc_udp::PeerMode::Direct, Some(peer)),
+                lrc_relay::PunchResult::Failed => (
+                    lrc_udp::PeerMode::Relay {
+                        relay,
+                        src_tag: client.tag(),
+                        dst_tag: lrc_relay::RELAY_DST_TAG_ROOM,
+                    },
+                    None,
+                ),
+            };
+            Ok(lrc_relay::Established {
+                socket: client.take_socket(),
+                mode: peer_mode,
+                direct_peer,
+                // 控制端发起打洞时对端一定在场；peer_seen 只对 host 侧有意义。
+                peer_seen: true,
+            })
+        }
+    }
+    .map_err(|e| format!("P2P 建立失败：{e}"))?;
+    if direct_only && established.mode != lrc_udp::PeerMode::Direct {
+        return Err(String::from("--p2p direct 要求打洞成功，但已降级 relay"));
+    }
+    let peer = established.conn_peer();
+    let peer_mode = established.mode;
+    log::info!("UDP 链路建立：{}（peer={peer}）", peer_mode.kind());
+    let conn = lrc_udp::UdpConn::new(established.socket, peer, peer_mode)
+        .map_err(|e| format!("UdpConn 初始化失败：{e}"))?;
+    Ok(from_udp(conn))
 }
 
 #[cfg(test)]

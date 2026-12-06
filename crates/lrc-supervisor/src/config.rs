@@ -39,6 +39,8 @@ pub const DEFAULT_SYSTEMD_UNIT: &str = "lrc-host-linux";
 pub const DEFAULT_ROOM: u32 = 1;
 /// 默认 host 视频码率（bit/s），与 lrc-host 的 --video-bitrate 默认值一致。
 pub const DEFAULT_VIDEO_BITRATE: u32 = 4_000_000;
+const LEGACY_VIDEO_FPS: u32 = 30;
+const ACCOUNT_FPS: u32 = 60;
 
 /// host 的 `--p2p` 取值（与 lrc-host 的 P2pMode 一一对应）。
 pub const P2P_MODES: [&str; 4] = ["auto", "off", "direct", "relay"];
@@ -78,6 +80,8 @@ pub struct Config {
     pub video: String,
     /// 视频通道码率（bit/s）
     pub video_bitrate: u32,
+    /// 设置后同时覆盖分块和视频的帧率目标。
+    pub fps: Option<u32>,
     /// 视频通道最大帧率
     pub video_max_fps: u32,
     /// 交给哪个 systemd 用户服务托管（Linux；空 = 面板直接拉起 host）
@@ -139,7 +143,8 @@ impl Default for Config {
             region: String::new(),
             video: String::from("auto"),
             video_bitrate: DEFAULT_VIDEO_BITRATE,
-            video_max_fps: 30,
+            fps: None,
+            video_max_fps: LEGACY_VIDEO_FPS,
             systemd_unit: String::from(DEFAULT_SYSTEMD_UNIT),
             signal: None,
             room: DEFAULT_ROOM,
@@ -201,13 +206,26 @@ impl Config {
             }
         }
 
+        let fps = self.fps.or(managed.then_some(ACCOUNT_FPS));
+        if let Some(fps) = fps {
+            a.extend([String::from("--fps"), fps.to_string()]);
+        }
+        // Existing templates wrote video_max_fps=30 even for default settings.
+        // Apply the account default to those files while retaining other video caps.
+        let video_fps = self.fps.unwrap_or_else(|| {
+            if managed && self.video_max_fps == LEGACY_VIDEO_FPS {
+                ACCOUNT_FPS
+            } else {
+                self.video_max_fps
+            }
+        });
         a.extend([
             String::from("--video"),
             self.video.clone(),
             String::from("--video-bitrate"),
             self.video_bitrate.to_string(),
             String::from("--video-max-fps"),
-            self.video_max_fps.to_string(),
+            video_fps.to_string(),
         ]);
 
         // 音频与链路预算目前只有 Windows 被控端支持。
@@ -220,6 +238,13 @@ impl Config {
             if self.budget_bps > 0 {
                 a.extend([String::from("--budget-bps"), self.budget_bps.to_string()]);
             }
+        }
+
+        // 面板的 SSH 隧道要把 VPS 端口转发到本机 host 端口；即使 --p2p direct
+        // 正常不监听 TCP，也保留一个本机监听，隧道才有目标。
+        #[cfg(not(windows))]
+        if self.tunnel.is_some() {
+            a.push(String::from("--tcp-listen"));
         }
 
         if let Some(sig) = self.signal.as_ref().filter(|s| !s.is_empty()) {
@@ -300,6 +325,8 @@ mod tests {
             "--room 9",
             "--p2p relay",
             "--video off",
+            "--fps 60",
+            "--video-max-fps 60",
         ] {
             assert!(joined.contains(need), "缺少 {need}\n实际: {joined}");
         }
@@ -320,6 +347,24 @@ mod tests {
         assert!(joined.contains("--password secret"), "{joined}");
         assert_eq!(args.last().map(String::as_str), Some("--stats"));
         assert!(!joined.contains("--managed"), "{joined}");
+        assert!(joined.contains("--video-max-fps 30"), "{joined}");
+        assert!(!args.iter().any(|arg| arg == "--fps"), "{joined}");
+    }
+
+    #[test]
+    fn explicit_frame_target_applies_to_both_encoding_modes() {
+        let mut c = cfg();
+        c.video_max_fps = 50;
+        let managed = c.managed_host_args().join(" ");
+        assert!(managed.contains("--fps 60"), "{managed}");
+        assert!(managed.contains("--video-max-fps 50"), "{managed}");
+
+        c.fps = Some(30);
+        for args in [c.host_args(), c.managed_host_args()] {
+            let joined = args.join(" ");
+            assert!(joined.contains("--fps 30"), "{joined}");
+            assert!(joined.contains("--video-max-fps 30"), "{joined}");
+        }
     }
 
     #[test]

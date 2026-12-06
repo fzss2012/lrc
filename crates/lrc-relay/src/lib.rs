@@ -29,7 +29,7 @@
 //! AddrPort = u8 版本(4/6) + u16 端口 + 16 字节地址（IPv4 只用前 4 字节）。
 //!
 //! 打洞：relay 把双方公网地址告诉对方后，两端**同时**向对方地址发探测包（1 字节 `0xFF`），
-//! 谁先收到对方的探测包就算直连成功；`punch()` 内部重试若干次，超时则返回 `PunchResult::Failed`，
+//! 收到对端包后再补发探测，供尚在等待的对端确认直连；`punch()` 超时则返回 `PunchResult::Failed`，
 //! 调用方改用 relay 模式。
 //!
 //! 由 windows-gfx 实现。
@@ -584,7 +584,12 @@ fn punch_on(sock: &UdpSocket, peer: SocketAddr, timeout: Duration) -> RelayResul
             next_send = now + PUNCH_INTERVAL;
         }
         match sock.recv_from(&mut buf) {
-            Ok((_n, from)) if from == peer => return Ok(PunchResult::Direct(peer)),
+            Ok((_n, from)) if from == peer => {
+                // The initial probe may have arrived before the peer opened its
+                // NAT mapping. Give it a probe now that traffic works inbound.
+                let _ = sock.send_to(&[PUNCH_BYTE], peer);
+                return Ok(PunchResult::Direct(peer));
+            }
             // relay 回的包 / 其它地址的包：忽略，继续等对端
             Ok(_) => {}
             Err(e) if is_transient_recv_error(&e) => {}
@@ -784,6 +789,27 @@ mod tests {
             RelayMsg::RelayIn { payload: p, .. } => assert_eq!(p, payload),
             other => panic!("类型不对: {other:?}"),
         }
+    }
+
+    #[test]
+    fn receiving_a_probe_replies_before_selecting_direct() {
+        let peer = bind_socket(Some("127.0.0.1:0".parse().unwrap())).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let local = bind_socket(Some("127.0.0.1:0".parse().unwrap())).unwrap();
+        let local_addr = local.local_addr().unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        peer.send_to(&[PUNCH_BYTE], local_addr).unwrap();
+
+        assert_eq!(
+            punch_on(&local, peer_addr, Duration::from_secs(1)).unwrap(),
+            PunchResult::Direct(peer_addr)
+        );
+        // Discard the first probe, as a NAT or packet loss can do. The peer
+        // must still receive a reply before it decides to fall back to relay.
+        let mut packet = [0; 8];
+        peer.recv_from(&mut packet).unwrap();
+        assert_eq!(peer.recv_from(&mut packet).unwrap(), (1, local_addr));
+        assert_eq!(packet[0], PUNCH_BYTE);
     }
 
     /// `--p2p relay` 在 host/client 侧是用 punch_timeout = 0 表达的：

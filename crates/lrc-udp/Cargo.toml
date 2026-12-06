@@ -8,6 +8,8 @@ license.workspace = true
 log.workspace = true
 thiserror.workspace = true
 
-# Windows 下用 setsockopt 调大 socket 缓冲；Linux 走默认值（跨平台是为了让 lrc-relay 能跑在 Linux VPS 上）
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["net"] }
+
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = ["Win32_Networking_WinSock"] }

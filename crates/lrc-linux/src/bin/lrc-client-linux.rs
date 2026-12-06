@@ -12,22 +12,23 @@
 //! 协议/编码/解码与 Windows 版一致（复用 lrc-proto / lrc-codec / lrc-video）。
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use hmac::{Hmac, Mac};
 use lrc_codec as codec;
 use lrc_proto::{
-    auth_reason, codec_tag, ClientHello, FrameAck, Grid, InputEvent, Message, Pong, VideoAu,
-    VideoFrame, PROTO_VERSION,
+    auth_reason, codec_tag, ClientHello, DisplayInfo, FrameAck, Grid, InputEvent, Message, Pong,
+    SelectDisplay, SessionRoute, VideoAu, VideoFrame, PROTO_VERSION,
 };
 use lrc_transport::link::{self, LinkReader, LinkWriter};
+use lrc_transport::account::{self, Role, ViewerGrant};
 use lrc_transport::Conn;
-use lrc_udp::{PeerMode, UdpStats};
+use lrc_udp::UdpStats;
 use lrc_video::{DecoderConfig, FfmpegDecoder, VideoDecoder};
 use sha2::Sha256;
 use x11rb::connection::Connection;
@@ -38,6 +39,9 @@ use x11rb::protocol::xproto::{
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
+
+#[path = "lrc_client/display.rs"]
+mod display_geometry;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -58,7 +62,10 @@ impl P2pMode {
     }
 }
 
+#[derive(Clone)]
 struct Config {
+    session_id: Option<[u8; 16]>,
+    tunnel: Option<String>,
     password: String,
     connect: Option<String>,
     signal: Option<String>,
@@ -78,11 +85,32 @@ const USAGE: &str = "\
                        [--stats] [--snapshot <out.ppm>] [--width N] [--height N]
 ";
 
+/// 解析 P2P 策略字符串（CLI 与账号视口环境变量共用）。
+fn parse_p2p_mode(raw: &str) -> Option<P2pMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Some(P2pMode::Auto),
+        "off" => Some(P2pMode::Off),
+        "direct" => Some(P2pMode::Direct),
+        "relay" => Some(P2pMode::Relay),
+        _ => None,
+    }
+}
+
+/// 账号视口的 P2P 策略：由面板通过 `LRC_VIEWER_P2P` 下发（缺省 auto）。
+///
+/// `direct` = 只允许 P2P 直连：打洞失败直接报错重试，绝不回退 UDP 中继/TCP。
+fn managed_p2p_mode() -> P2pMode {
+    std::env::var("LRC_VIEWER_P2P")
+        .ok()
+        .as_deref()
+        .and_then(parse_p2p_mode)
+        .unwrap_or(P2pMode::Auto)
+}
+
 fn parse_args() -> Result<Config, String> {
     // 密码也可以走环境变量：面板拉起视口时用，避免密码出现在命令行里
     // （命令行对同机其它用户可见）。
-    let mut password: Option<String> =
-        std::env::var("LRC_PASSWORD").ok().filter(|p| !p.is_empty());
+    let mut password: Option<String> = std::env::var("LRC_PASSWORD").ok().filter(|p| !p.is_empty());
     let mut connect: Option<String> = None;
     let mut signal: Option<String> = None;
     let mut room: u32 = 1;
@@ -93,7 +121,47 @@ fn parse_args() -> Result<Config, String> {
     let mut width: u32 = 1280;
     let mut height: u32 = 720;
 
-    let mut it = std::env::args().skip(1).collect::<Vec<String>>().into_iter().peekable();
+    let mut it = std::env::args()
+        .skip(1)
+        .collect::<Vec<String>>()
+        .into_iter()
+        .peekable();
+    if it.peek().is_some_and(|a| a == "--managed") {
+        let args: Vec<_> = it.collect();
+        let [_, flag, title] = args.as_slice() else {
+            return Err("账号视口参数无效".into());
+        };
+        if flag != "--title" {
+            return Err("账号视口参数无效".into());
+        }
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .map_err(|e| e.to_string())?;
+        let g = ViewerGrant::parse(&line)?;
+        let p2p = managed_p2p_mode();
+        // direct = 只允许 P2P 直连：丢掉 grant 里的 TCP/SSH 隧道兜底，
+        // 打洞失败就报错重试，不会悄悄回退到中继或 TCP。
+        let (connect, tunnel) = if matches!(p2p, P2pMode::Direct) {
+            (None, None)
+        } else {
+            (g.tcp, g.tunnel)
+        };
+        return Ok(Config {
+            session_id: Some(g.id),
+            tunnel,
+            password: g.secret,
+            connect,
+            signal: g.signal,
+            room: g.room,
+            p2p,
+            title: title.clone(),
+            stats: true,
+            snapshot,
+            width,
+            height,
+        });
+    }
     while let Some(arg) = it.next() {
         let (flag, inline) = match arg.split_once('=') {
             Some((f, v)) => (f.to_string(), Some(v.to_string())),
@@ -118,17 +186,10 @@ fn parse_args() -> Result<Config, String> {
                     .map_err(|e| format!("--room: {e}"))?
             }
             "--p2p" => {
-                p2p = match value(&mut it, &inline, "--p2p")?.to_ascii_lowercase().as_str() {
-                    "auto" => P2pMode::Auto,
-                    "off" => P2pMode::Off,
-                    "direct" => P2pMode::Direct,
-                    "relay" => P2pMode::Relay,
-                    other => {
-                        return Err(format!(
-                            "--p2p 只接受 auto|off|direct|relay（收到 {other}）"
-                        ))
-                    }
-                }
+                let raw = value(&mut it, &inline, "--p2p")?;
+                p2p = parse_p2p_mode(&raw).ok_or_else(|| {
+                    format!("--p2p 只接受 auto|off|direct|relay（收到 {raw}）")
+                })?;
             }
             "--title" => title = value(&mut it, &inline, "--title")?,
             "--stats" => stats = true,
@@ -151,8 +212,8 @@ fn parse_args() -> Result<Config, String> {
         }
     }
 
-    let password =
-        password.ok_or_else(|| String::from("缺少 --password <密码>（或环境变量 LRC_PASSWORD）"))?;
+    let password = password
+        .ok_or_else(|| String::from("缺少 --password <密码>（或环境变量 LRC_PASSWORD）"))?;
     let p2p_available = signal.is_some() && p2p.enabled();
     if connect.is_none() && !p2p_available {
         return Err(String::from(
@@ -163,6 +224,8 @@ fn parse_args() -> Result<Config, String> {
         return Err(String::from("--width/--height 必须大于 0"));
     }
     Ok(Config {
+        session_id: None,
+        tunnel: None,
         password,
         connect,
         signal,
@@ -258,15 +321,22 @@ impl Canvas {
     }
 }
 
+struct SessionOutput {
+    tx: Sender<Vec<u8>>,
+    generation: u64,
+    displays: Vec<u8>,
+}
+
 struct Shared {
     canvas: Mutex<Canvas>,
-    /// 发送通道（会话期间有值；断线时为 None）
-    out: Mutex<Option<Sender<Vec<u8>>>>,
+    /// 发送通道与本会话的显示列表；断线时一同清除。
+    out: Mutex<Option<SessionOutput>>,
     /// 被控端画面尺寸（ServerHello / FULL 帧校正）
     remote: Mutex<Option<(u32, u32)>>,
     /// 标题（主线程负责写 WM_NAME）
     title: Mutex<String>,
     quit: AtomicBool,
+    ended: AtomicBool,
     frames: AtomicU64,
     decoded_blocks: AtomicU64,
     recv_bytes: AtomicU64,
@@ -280,8 +350,12 @@ struct Shared {
     rtt_micros: AtomicU64,
     udp_rtt_x10: AtomicU64,
     udp_loss: AtomicU64,
+    /// 视频模式开启“卡住即丢”后被跳过的消息数（观测用，块模式恒为 0）
+    udp_drop: AtomicU64,
+    /// 被 UDP 层“卡住即丢”跳过的消息的估算字节数（补进 ack 基准，
+    /// 否则 host 的“已发送-已确认”会越漂越大，最终触发在途流控丢帧）。
+    udp_drop_bytes: AtomicU64,
     path: Mutex<&'static str>,
-    ping_at: Mutex<Option<Instant>>,
     /// 最近收到的帧序号（VideoFrame / VideoAu），ack 用
     last_seq: AtomicU32,
     /// 本会话已收的 payload 字节数。**必须每会话清零**：被控端每个会话都从 0 开始
@@ -290,8 +364,6 @@ struct Shared {
     ack_bytes: AtomicU64,
     /// 已发出的 ack 条数（只做观测）
     acks_sent: AtomicU64,
-    /// Ping 连续无响应的次数（看门狗）
-    ping_missed: AtomicU32,
     /// 看门狗判定对端失联（半开连接 / 对端被挂起）
     stalled: AtomicBool,
     /// 单调时钟起点（Ping 用）
@@ -313,6 +385,7 @@ impl Shared {
             remote: Mutex::new(None),
             title: Mutex::new(title),
             quit: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
             frames: AtomicU64::new(0),
             decoded_blocks: AtomicU64::new(0),
             recv_bytes: AtomicU64::new(0),
@@ -326,12 +399,12 @@ impl Shared {
             rtt_micros: AtomicU64::new(0),
             udp_rtt_x10: AtomicU64::new(0),
             udp_loss: AtomicU64::new(0),
+            udp_drop: AtomicU64::new(0),
+            udp_drop_bytes: AtomicU64::new(0),
             path: Mutex::new("tcp"),
-            ping_at: Mutex::new(None),
             last_seq: AtomicU32::new(0),
             ack_bytes: AtomicU64::new(0),
             acks_sent: AtomicU64::new(0),
-            ping_missed: AtomicU32::new(0),
             stalled: AtomicBool::new(false),
             clock: Instant::now(),
         }
@@ -341,9 +414,12 @@ impl Shared {
     fn reset_session(&self) {
         self.last_seq.store(0, Ordering::Relaxed);
         self.ack_bytes.store(0, Ordering::Relaxed);
-        self.ping_missed.store(0, Ordering::Relaxed);
+        self.rtt_micros.store(0, Ordering::Relaxed);
+        self.udp_rtt_x10.store(0, Ordering::Relaxed);
+        self.udp_loss.store(0, Ordering::Relaxed);
+        self.udp_drop.store(0, Ordering::Relaxed);
+        self.udp_drop_bytes.store(0, Ordering::Relaxed);
         self.stalled.store(false, Ordering::Relaxed);
-        *lock(&self.ping_at) = None;
     }
 
     /// 记录一条收到的消息：payload 字节计入 ack 统计，帧类消息更新 seq。
@@ -358,7 +434,12 @@ impl Shared {
     fn ack_snapshot(&self) -> (u32, u64) {
         (
             self.last_seq.load(Ordering::Relaxed),
-            self.ack_bytes.load(Ordering::Relaxed),
+            // 被 UDP 层整条跳过的消息不经过 note_recv；把 UDP 侧估算的字节补进来，
+            // 否则 host 的“在途字节 = 已发送 - 已确认”会单调虚高（4Mbps 下约
+            // 十几秒~1 分钟量级可到 8MB），最终触发 host 在途流控永久丢帧。
+            self.ack_bytes.load(Ordering::Relaxed).saturating_add(
+                self.udp_drop_bytes.load(Ordering::Relaxed),
+            ),
         )
     }
 
@@ -366,12 +447,50 @@ impl Shared {
         self.clock.elapsed().as_millis() as u64
     }
 
-    fn send(&self, payload: Vec<u8>) -> bool {
-        let guard = lock(&self.out);
-        match guard.as_ref() {
-            Some(tx) => tx.send(payload).is_ok(),
-            None => false,
+    fn open_session(&self, tx: Sender<Vec<u8>>, generation: u64) -> bool {
+        let mut out = lock(&self.out);
+        if self.ended.load(Ordering::Acquire) || self.quit.load(Ordering::Acquire) {
+            return false;
         }
+        *out = Some(SessionOutput {
+            tx,
+            generation,
+            displays: Vec::new(),
+        });
+        true
+    }
+
+    fn send(&self, payload: Vec<u8>) -> bool {
+        if self.ended.load(Ordering::Acquire) {
+            return false;
+        }
+        let guard = lock(&self.out);
+        guard.as_ref().is_some_and(|out| out.tx.send(payload).is_ok())
+    }
+
+    fn set_display_list(&self, list: &[DisplayInfo]) -> Option<u64> {
+        let mut guard = lock(&self.out);
+        if self.ended.load(Ordering::Acquire) || self.quit.load(Ordering::Acquire) {
+            return None;
+        }
+        let out = guard.as_mut()?;
+        out.displays = list.iter().map(|display| display.index).collect();
+        Some(out.generation)
+    }
+
+    fn select_display(&self, generation: u64, index: u8) -> bool {
+        let guard = lock(&self.out);
+        if self.ended.load(Ordering::Acquire) || self.quit.load(Ordering::Acquire) {
+            return false;
+        }
+        guard.as_ref().is_some_and(|out| {
+            out.generation == generation
+                && out.displays.contains(&index)
+                && out
+                    .tx
+                    .send(Message::SelectDisplay(SelectDisplay { index }).encode())
+                    .is_ok()
+        })
     }
 
     /// 当前是否有会话（发送通道是否挂着）。
@@ -424,16 +543,16 @@ impl Shared {
             .store((f64::from(stats.rtt_ms) * 10.0) as u64, Ordering::Relaxed);
         self.udp_loss
             .store(u64::from(stats.loss_permille), Ordering::Relaxed);
+        self.udp_drop
+            .store(stats.dropped_stalled, Ordering::Relaxed);
+        self.udp_drop_bytes
+            .store(stats.dropped_stalled_bytes, Ordering::Relaxed);
     }
 
-    fn note_ping(&self) {
-        *lock(&self.ping_at) = Some(Instant::now());
-    }
-
-    fn note_pong(&self) {
-        if let Some(at) = lock(&self.ping_at).take() {
+    fn note_pong(&self, ts_ms: u64) {
+        if let Some(rtt) = self.clock.elapsed().checked_sub(Duration::from_millis(ts_ms)) {
             self.rtt_micros
-                .store(at.elapsed().as_micros() as u64, Ordering::Relaxed);
+                .store(rtt.as_micros() as u64, Ordering::Relaxed);
         }
     }
 }
@@ -448,6 +567,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 // ---------------------------------------------------------------- 网络线程
 
 enum SessionEnd {
+    Ended,
     Quit,
     Disconnected(String),
 }
@@ -459,6 +579,7 @@ enum HandshakeError {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PathKind {
+    Tunnel,
     Udp,
     Tcp,
 }
@@ -469,7 +590,7 @@ fn attempt_order(p2p_enabled: bool, preferred: PathKind) -> Vec<PathKind> {
         return vec![PathKind::Tcp];
     }
     match preferred {
-        PathKind::Udp => vec![PathKind::Udp, PathKind::Tcp],
+        PathKind::Udp | PathKind::Tunnel => vec![PathKind::Udp, PathKind::Tcp],
         PathKind::Tcp => vec![PathKind::Tcp, PathKind::Udp],
     }
 }
@@ -484,8 +605,8 @@ fn backoff_delay(attempt: u32) -> Duration {
     }
 }
 
-fn sleep_backoff(shared: &Shared, attempt: u32) -> bool {
-    let mut left = backoff_delay(attempt);
+fn sleep_backoff(shared: &Shared, delay: Duration) -> bool {
+    let mut left = delay;
     while !left.is_zero() {
         if shared.quit.load(Ordering::Relaxed) {
             return false;
@@ -500,125 +621,179 @@ fn sleep_backoff(shared: &Shared, attempt: u32) -> bool {
 /// 连接监督循环：断线退避重连；认证失败才终止（窗口保留）。
 fn supervise(cfg: Config, shared: Arc<Shared>) {
     let p2p_enabled = cfg.signal.is_some() && cfg.p2p.enabled();
-    let has_tcp = cfg.connect.is_some();
-    if !has_tcp {
-        log::warn!("未给 --connect：P2P 失败后无法回退 TCP");
-    }
+    let managed = cfg.session_id.is_some();
+    let new_deadline = || managed.then(|| Instant::now() + Duration::from_secs(30));
+    let mut deadline = new_deadline();
     let mut preferred = if p2p_enabled {
         PathKind::Udp
     } else {
         PathKind::Tcp
     };
     let mut attempt: u32 = 0;
+    let mut connected_once = false;
+    let mut generation = 0;
+    let mut last_error = "等待连接超时".to_owned();
     loop {
-        if shared.quit.load(Ordering::Relaxed) {
+        if shared.quit.load(Ordering::Acquire) || shared.ended.load(Ordering::Acquire) {
             return;
         }
-
-        // ---- 1) 建连 ----
-        let mut opened: Option<(LinkWriter, LinkReader, &'static str)> = None;
-        let mut last_error = String::new();
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            println!("failed {last_error}");
+            return;
+        }
+        let mut opened = None;
         let mut order = attempt_order(p2p_enabled, preferred);
-        if !has_tcp {
+        if cfg.connect.is_none() {
             order.retain(|k| *k != PathKind::Tcp);
         }
-        for kind in order {
-            if shared.quit.load(Ordering::Relaxed) {
-                return;
-            }
-            let result = match kind {
-                PathKind::Udp => match cfg.signal.as_deref() {
-                    Some(signal) => open_udp(signal, cfg.room, cfg.p2p),
-                    None => Err(String::from("未配置 --signal")),
-                },
-                PathKind::Tcp => match cfg.connect.as_deref() {
-                    // 带超时：连一台关机/被防火墙丢包的主机时，默认 TCP 超时要两分钟，
-                    // 期间窗口没有任何反馈，用户会以为程序卡死。
-                    Some(addr) => match Conn::connect_timeout(addr, CONNECT_TIMEOUT) {
-                        Ok(conn) => match link::from_tcp(conn) {
-                            Ok(link) => Ok(link),
-                            Err(e) => Err(format!("TCP split 失败：{e}")),
-                        },
-                        Err(e) => Err(format!("TCP 连接 {addr} 失败：{e}")),
-                    },
-                    None => Err(String::from("未给 --connect：P2P 失败后无法回退 TCP")),
-                },
-            };
-            match result {
-                Ok((writer, reader)) => {
-                    let path = writer.path();
-                    preferred = kind;
-                    opened = Some((writer, reader, path));
-                    break;
-                }
-                Err(e) => {
-                    log::warn!("路径 {kind:?} 不可用：{e}");
-                    last_error = e;
-                }
+        if cfg.tunnel.is_some() {
+            if preferred == PathKind::Tunnel {
+                order.insert(0, PathKind::Tunnel);
+            } else {
+                order.push(PathKind::Tunnel);
             }
         }
-
-        let Some((writer, reader, path)) = opened else {
+        for kind in order {
+            if shared.quit.load(Ordering::Acquire) || shared.ended.load(Ordering::Acquire) {
+                return;
+            }
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                break;
+            }
+            let result = match kind {
+                PathKind::Udp => {
+                    open_udp(cfg.signal.as_deref().unwrap(), cfg.room, cfg.p2p, deadline)
+                }
+                PathKind::Tcp | PathKind::Tunnel => {
+                    let addr = if kind == PathKind::Tunnel {
+                        &cfg.tunnel
+                    } else {
+                        &cfg.connect
+                    };
+                    let Some(addr) = addr else { continue };
+                    let timeout = deadline.map_or(CONNECT_TIMEOUT, |end| {
+                        Duration::from_secs(2).min(end.saturating_duration_since(Instant::now()))
+                    });
+                    Conn::connect_timeout(addr, timeout)
+                        .and_then(link::from_tcp)
+                        .map_err(|e| e.to_string())
+                }
+            };
+            let (writer, reader) = match result {
+                Ok(pair) => pair,
+                Err(e) => {
+                    last_error = e;
+                    continue;
+                }
+            };
+            let path = if kind == PathKind::Tunnel {
+                "ssh_tunnel"
+            } else {
+                writer.path()
+            };
+            let until = deadline.map(|end| end.min(Instant::now() + Duration::from_secs(7)));
+            match handshake(writer, reader, &cfg, path, until) {
+                Ok((writer, reader, server)) => {
+                    if shared.ended.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if deadline.is_some_and(|end| Instant::now() >= end) {
+                        break;
+                    }
+                    *lock(&shared.remote) = Some((server.width, server.height));
+                    opened = Some((writer, reader, path));
+                    preferred = kind;
+                    break;
+                }
+                Err(HandshakeError::Terminal(e)) if !managed => {
+                    *lock(&shared.title) = format!("{} — {e}", cfg.title);
+                    log::error!("{e}");
+                    return;
+                }
+                Err(HandshakeError::Terminal(e) | HandshakeError::Transient(e)) => last_error = e,
+            }
+        }
+        let Some((writer, mut reader, path)) = opened else {
             attempt = attempt.saturating_add(1);
-            let delay = backoff_delay(attempt);
-            log::warn!("连接失败（第 {attempt} 次）：{last_error}；{}s 后重试", delay.as_secs());
-            if !sleep_backoff(&shared, attempt) {
+            if managed {
+                let status = if connected_once {
+                    "正在重新连接"
+                } else {
+                    "正在连接"
+                };
+                *lock(&shared.title) = format!("{status} {} · {last_error}", cfg.title);
+            }
+            let delay = if managed {
+                Duration::from_secs(1)
+            } else {
+                backoff_delay(attempt)
+            };
+            log::warn!(
+                "连接失败（第 {attempt} 次）：{last_error}；{}s 后重试",
+                delay.as_secs()
+            );
+            if !sleep_backoff(&shared, delay) {
                 return;
             }
             continue;
         };
+        connected_once = true;
         shared.set_path(path);
 
-        // ---- 2) 握手 ----
-        match handshake(writer, reader, &cfg.password, &shared) {
-            Ok((writer, mut reader)) => {
-                if attempt > 0 {
-                    shared.reconnect_count.fetch_add(1, Ordering::Relaxed);
-                }
-                attempt = 0;
-                // 新会话：清 ack/看门狗状态（host 那边的 sent_bytes 也是从 0 开始的）
-                shared.reset_session();
-                let (tx, rx) = channel::<Vec<u8>>();
-                spawn_writer(writer, rx);
-                *lock(&shared.out) = Some(tx.clone());
-                log::info!("已连接（{path}），开始接收");
-                shared.send(Message::RequestFull.encode());
-                spawn_control(shared.clone());
+        generation += 1;
+        shared.reset_session();
+        let (tx, rx) = channel::<Vec<u8>>();
+        if !shared.open_session(tx.clone(), generation) {
+            return;
+        }
+        if managed {
+            println!("connected {path}");
+        }
+        *lock(&shared.title) = format!("{} — {path}", cfg.title);
+        if attempt > 0 {
+            shared.reconnect_count.fetch_add(1, Ordering::Relaxed);
+        }
+        attempt = 0;
+        spawn_writer(writer, rx);
+        log::info!("已连接（{path}），开始接收");
+        shared.send(Message::RequestFull.encode());
+        spawn_control(shared.clone());
 
-                let end = session_loop(&mut reader, &shared, &tx);
-                *lock(&shared.out) = None;
-                drop(tx);
-                match end {
-                    SessionEnd::Quit => return,
-                    SessionEnd::Disconnected(reason) => {
-                        if shared.quit.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        attempt = attempt.saturating_add(1);
-                        shared.reconnect_count.fetch_add(1, Ordering::Relaxed);
-                        let delay = backoff_delay(attempt);
-                        log::warn!(
-                            "连接断开（{reason}）；第 {attempt} 次重连，{}s 后重试",
-                            delay.as_secs()
-                        );
-                        if !sleep_backoff(&shared, attempt) {
-                            return;
-                        }
-                    }
-                }
-            }
-            Err(HandshakeError::Terminal(message)) => {
-                log::error!("{message}（不再重连）");
-                *lock(&shared.out) = None;
-                let mut title = lock(&shared.title);
-                *title = format!("{} — {message}", title.clone());
+        let end = session_loop(&mut reader, &shared, &tx, managed);
+        *lock(&shared.out) = None;
+        drop(tx);
+        match end {
+            SessionEnd::Quit => return,
+            SessionEnd::Ended => {
+                shared.ended.store(true, Ordering::Release);
+                *lock(&shared.title) = format!("{} — 对方已结束会话", cfg.title);
+                println!("displays {generation}");
+                println!("ended");
                 return;
             }
-            Err(HandshakeError::Transient(e)) => {
+            SessionEnd::Disconnected(reason) => {
+                deadline = new_deadline();
+                if managed {
+                    println!("disconnected");
+                    println!("displays {generation}");
+                    *lock(&shared.title) = format!("正在重新连接 {} · {reason}", cfg.title);
+                }
+                last_error.clone_from(&reason);
+                if shared.quit.load(Ordering::Relaxed) {
+                    return;
+                }
                 attempt = attempt.saturating_add(1);
-                let delay = backoff_delay(attempt);
-                log::warn!("握手失败（第 {attempt} 次）：{e}；{}s 后重试", delay.as_secs());
-                if !sleep_backoff(&shared, attempt) {
+                shared.reconnect_count.fetch_add(1, Ordering::Relaxed);
+                let delay = if managed {
+                    Duration::from_secs(1)
+                } else {
+                    backoff_delay(attempt)
+                };
+                log::warn!(
+                    "连接断开（{reason}）；第 {attempt} 次重连，{}s 后重试",
+                    delay.as_secs()
+                );
+                if !sleep_backoff(&shared, delay) {
                     return;
                 }
             }
@@ -627,7 +802,12 @@ fn supervise(cfg: Config, shared: Arc<Shared>) {
 }
 
 /// P2P：打洞成功 = direct_udp，失败自动 relay_udp。
-fn open_udp(signal: &str, room: u32, mode: P2pMode) -> Result<(LinkWriter, LinkReader), String> {
+fn open_udp(
+    signal: &str,
+    room: u32,
+    mode: P2pMode,
+    deadline: Option<Instant>,
+) -> Result<(LinkWriter, LinkReader), String> {
     let relay: SocketAddr = signal
         .parse()
         .map_err(|e| format!("--signal 地址非法（{signal}）：{e}"))?;
@@ -635,18 +815,7 @@ fn open_udp(signal: &str, room: u32, mode: P2pMode) -> Result<(LinkWriter, LinkR
         P2pMode::Relay => Duration::from_millis(0),
         _ => Duration::from_secs(2),
     };
-    let established =
-        lrc_relay::establish(false, relay, room, None, Duration::from_secs(2), punch)
-            .map_err(|e| format!("P2P 建立失败：{e}"))?;
-    if mode == P2pMode::Direct && established.mode != PeerMode::Direct {
-        return Err(String::from("--p2p direct 要求打洞成功，但已降级 relay"));
-    }
-    let peer = established.conn_peer();
-    let peer_mode = established.mode;
-    log::info!("UDP 链路建立：{}（peer={peer}）", peer_mode.kind());
-    let conn = lrc_udp::UdpConn::new(established.socket, peer, peer_mode)
-        .map_err(|e| format!("UdpConn 初始化失败：{e}"))?;
-    Ok(link::from_udp(conn))
+    link::connect_udp(relay, room, punch, mode == P2pMode::Direct, deadline)
 }
 
 fn spawn_writer(mut writer: LinkWriter, rx: Receiver<Vec<u8>>) {
@@ -667,7 +836,7 @@ fn spawn_writer(mut writer: LinkWriter, rx: Receiver<Vec<u8>>) {
     });
 }
 
-/// 控制面线程：40ms 上报 ack、1s 一个 Ping，并做失联看门狗。
+/// 控制面线程：40ms 上报 ack、1s 一个 Ping 用于测量应用层 RTT。
 ///
 /// ack 不是可选装饰：被控端靠它计算"未确认字节"来做背压。没有 ack 时，
 /// Windows host 的 ack_fresh() 永远为假，流控整体关闭，拥塞时退化成阻塞写
@@ -691,29 +860,11 @@ fn spawn_control(shared: Arc<Shared>) {
 
             if last_ping.elapsed() >= PING_INTERVAL {
                 last_ping = Instant::now();
-                // 看门狗：上一个 Ping 还悬着且已经超时，说明对端没回包。
-                // 连续 PING_MISS_LIMIT 次就判定失联（半开连接、对端休眠/被挂起）。
-                match *lock(&shared.ping_at) {
-                    Some(at) => {
-                        if at.elapsed() >= PING_TIMEOUT {
-                            let missed = shared.ping_missed.fetch_add(1, Ordering::Relaxed) + 1;
-                            if missed >= PING_MISS_LIMIT {
-                                log::warn!("对端连续 {missed} 次 Ping 无响应，判定失联");
-                                shared.stalled.store(true, Ordering::Relaxed);
-                            }
-                        }
-                    }
-                    None => {
-                        shared.ping_missed.store(0, Ordering::Relaxed);
-                        shared.note_ping();
-                        let ping = Message::Ping(lrc_proto::Ping {
-                            ts_ms: shared.now_ms(),
-                        });
-                        if !shared.send(ping.encode()) {
-                            // 会话已结束（out=None）：等 supervise 收尾即可
-                            log::debug!("控制面线程：发送通道已关闭");
-                        }
-                    }
+                let ping = Message::Ping(lrc_proto::Ping {
+                    ts_ms: shared.now_ms(),
+                });
+                if !shared.send(ping.encode()) {
+                    break;
                 }
             }
         }
@@ -725,16 +876,31 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// 会话读的轮询粒度：超时是"没数据"，不是"断开"（断开由 recv_timeout 返回 Err 区分）。
 const READ_POLL: Duration = Duration::from_millis(200);
-/// 连续多少个 Ping 没回就判定对端失联（1s 一个 Ping）。
-const PING_MISS_LIMIT: u32 = 3;
 /// ack 上报间隔。被控端用它算未确认字节；40ms 足够跟上流控，又不至于太吵。
 const ACK_INTERVAL: Duration = Duration::from_millis(40);
-/// Ping 间隔（RTT + 保活 + 失联判定的心跳）。
+/// 应用层 RTT 采样间隔。
 const PING_INTERVAL: Duration = Duration::from_secs(1);
-/// 一个 Ping 悬着超过这么久就算一次"没回"。
-const PING_TIMEOUT: Duration = Duration::from_secs(3);
+/// TCP 半开时仍可读超时；正常会话有画面或 Pong 到达。
+const TCP_MESSAGE_TIMEOUT: Duration = Duration::from_secs(6);
+/// UDP 已有独立的断路检测。有序重传可能暂时挡住画面和 Pong，给它更长的恢复时间。
+const UDP_MESSAGE_TIMEOUT: Duration = Duration::from_secs(15);
 /// 最小重绘间隔（合并同一帧的多个分片，并把窗口刷新限制在 ~125Hz 以内）。
 const RENDER_INTERVAL: Duration = Duration::from_millis(8);
+/// 视频模式“卡住即丢”的默认阈值：队头消息阻塞超过它就先跳过，避免一条流被一次丢片
+/// 的按序交付卡住数百毫秒。块模式必须保持关闭（丢一块就缺一块像素）。
+const VIDEO_DROP_MS_DEFAULT: u64 = 250;
+/// 视频丢帧阈值的上下限：太小会误伤正常抖动，太大起不到“卡住即丢”的作用。
+const VIDEO_DROP_MS_MIN: u64 = 50;
+const VIDEO_DROP_MS_MAX: u64 = 2000;
+/// 帧序号缺口触发的整帧重同步最小间隔：一波丢包只补一次，避免叠加噪声。
+const GAP_RECOVER_INTERVAL: Duration = Duration::from_millis(500);
+/// 视频模式请求 IDR 的最小间隔。
+///
+/// 解码失败/丢帧时如果每一帧都发 RequestFull，被控端会连续输出 IDR（大帧突发），
+/// 弱网上形成“丢包 → IDR 突发 → 更多丢包”的正反馈，表现就是帧率剧烈波动。
+/// 默认 500ms；`LRC_KEYFRAME_MIN_MS` 可覆盖（下限 100ms）。
+const KEYFRAME_MIN_MS_DEFAULT: u64 = 500;
+const KEYFRAME_MIN_MS_FLOOR: u64 = 100;
 
 fn send_link(writer: &mut LinkWriter, payload: &[u8]) -> Result<(), HandshakeError> {
     writer
@@ -792,23 +958,35 @@ fn recv_link_msg<'a>(
 fn handshake(
     mut writer: LinkWriter,
     mut reader: LinkReader,
-    password: &str,
-    shared: &Arc<Shared>,
-) -> Result<(LinkWriter, LinkReader), HandshakeError> {
-    let client_id = random_id().map_err(|e| HandshakeError::Transient(format!("{e}")))?;
-    let nonce_c = random_id().map_err(|e| HandshakeError::Transient(format!("{e}")))?;
-    send_link(
-        &mut writer,
-        &Message::ClientHello(ClientHello {
-            version: PROTO_VERSION,
-            client_id,
-            nonce_c,
+    cfg: &Config,
+    path: &str,
+    deadline: Option<Instant>,
+) -> Result<(LinkWriter, LinkReader, lrc_proto::ServerHello), HandshakeError> {
+    let nonce = || random_id().map_err(|e| HandshakeError::Transient(e.to_string()));
+    let hello = ClientHello {
+        version: PROTO_VERSION,
+        client_id: match cfg.session_id {
+            Some(id) => id,
+            None => nonce()?,
+        },
+        nonce_c: nonce()?,
+    };
+    let route = SessionRoute::from_label(path)
+        .ok_or_else(|| HandshakeError::Terminal("未知传输路径".into()))?;
+    let opening = if cfg.session_id.is_some() {
+        let _ = writer.set_write_timeout(Some(Duration::from_secs(1)));
+        Message::SessionHello(hello, route)
+    } else {
+        Message::ClientHello(hello)
+    };
+    send_link(&mut writer, &opening.encode())?;
+    let remaining = || {
+        deadline.map_or(HANDSHAKE_TIMEOUT, |end| {
+            end.saturating_duration_since(Instant::now())
         })
-        .encode(),
-    )?;
-
+    };
     let mut buf = Vec::with_capacity(4096);
-    let server = match recv_link_msg(&mut reader, &mut buf, HANDSHAKE_TIMEOUT) {
+    let server = match recv_link_msg(&mut reader, &mut buf, remaining()) {
         Ok(Some(Message::ServerHello(hello))) => hello,
         Ok(Some(other)) => {
             return Err(HandshakeError::Transient(format!(
@@ -829,7 +1007,6 @@ fn handshake(
             server.version, PROTO_VERSION
         )));
     }
-    *lock(&shared.remote) = Some((server.width, server.height));
     log::info!(
         "ServerHello: {}x{} rotation={} 协议 v{}",
         server.width,
@@ -838,17 +1015,25 @@ fn handshake(
         server.version
     );
 
-    let mut mac_input = [0u8; 32];
-    mac_input[..16].copy_from_slice(&nonce_c);
-    mac_input[16..].copy_from_slice(&server.nonce_s);
-    let mac = hmac_sha256(password.as_bytes(), &mac_input)
-        .map_err(|e| HandshakeError::Transient(format!("{e}")))?;
+    let mac = if cfg.session_id.is_some() {
+        match recv_link_msg(&mut reader, &mut buf, remaining())? {
+            Some(Message::HostProof(tag))
+                if account::verify(&cfg.password, Role::Host, hello, server, route, &tag) => {}
+            _ => return Err(HandshakeError::Transient("目标设备身份验证失败".into())),
+        }
+        account::proof(&cfg.password, Role::Controller, hello, server, route)
+    } else {
+        let mut input = [0; 32];
+        input[..16].copy_from_slice(&hello.nonce_c);
+        input[16..].copy_from_slice(&server.nonce_s);
+        hmac_sha256(cfg.password.as_bytes(), &input).map_err(HandshakeError::Terminal)?
+    };
     send_link(
         &mut writer,
         &Message::AuthRequest(lrc_proto::AuthRequest { mac }).encode(),
     )?;
 
-    match recv_link_msg(&mut reader, &mut buf, HANDSHAKE_TIMEOUT) {
+    match recv_link_msg(&mut reader, &mut buf, remaining()) {
         Ok(Some(Message::AuthResult(result))) => {
             if !result.ok {
                 return Err(HandshakeError::Terminal(format!(
@@ -871,7 +1056,7 @@ fn handshake(
         Err(e) => return Err(e),
     }
     log::info!("认证通过");
-    Ok((writer, reader))
+    Ok((writer, reader, server))
 }
 
 fn auth_reason_text(reason: u8) -> &'static str {
@@ -887,29 +1072,135 @@ fn auth_reason_text(reason: u8) -> &'static str {
     }
 }
 
-fn session_loop(reader: &mut LinkReader, shared: &Arc<Shared>, tx: &Sender<Vec<u8>>) -> SessionEnd {
+/// 解析视频丢帧阈值（毫秒）：缺省/非法值按默认值；0 = 关闭（None）；其余夹到范围内。
+///
+/// 单独抽出来是为了把环境变量读取交给 OnceLock 缓存，同时保留可单测的纯函数。
+fn parse_video_drop_ms(raw: Option<&str>) -> Option<Duration> {
+    let ms = raw
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(VIDEO_DROP_MS_DEFAULT);
+    if ms == 0 {
+        None
+    } else {
+        Some(Duration::from_millis(
+            ms.clamp(VIDEO_DROP_MS_MIN, VIDEO_DROP_MS_MAX),
+        ))
+    }
+}
+
+/// 视频模式“卡住即丢”策略：`LRC_VIDEO_DROP_MS` 覆盖，默认 250ms，0 = 关闭。
+fn video_drop_stalled() -> Option<Duration> {
+    static CACHED: OnceLock<Option<Duration>> = OnceLock::new();
+    *CACHED.get_or_init(|| parse_video_drop_ms(std::env::var("LRC_VIDEO_DROP_MS").ok().as_deref()))
+}
+
+/// 视频模式请求 IDR 的最小间隔（`LRC_KEYFRAME_MIN_MS` 覆盖，下限 100ms）。
+fn keyframe_min_interval() -> Duration {
+    static CACHED: OnceLock<Duration> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let ms = std::env::var("LRC_KEYFRAME_MIN_MS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(KEYFRAME_MIN_MS_DEFAULT);
+        Duration::from_millis(ms.max(KEYFRAME_MIN_MS_FLOOR))
+    })
+}
+
+/// 纯函数：距上次 IDR 请求是否已经超过最小间隔（可单测）。
+fn keyframe_request_due(last: Option<Instant>, now: Instant, min: Duration) -> bool {
+    match last {
+        None => true,
+        Some(at) => now.saturating_duration_since(at) >= min,
+    }
+}
+
+/// 限频地请求被控端出 IDR（视频模式下 RequestFull = 请求关键帧）。
+fn request_keyframe(tx: &Sender<Vec<u8>>, last: &mut Option<Instant>, reason: &str) {
+    let now = Instant::now();
+    if !keyframe_request_due(*last, now, keyframe_min_interval()) {
+        log::debug!("跳过 IDR 请求（限频）：{reason}");
+        return;
+    }
+    *last = Some(now);
+    log::info!("请求 IDR：{reason}");
+    let _ = tx.send(Message::RequestFull.encode());
+}
+
+/// 帧序号是否出现缺口：期望 `prev + 1`（u32 回绕按连续算）。
+///
+/// 注意：块模式大帧会被被控端拆成多条消息，同一帧的每条消息 `seq` 相同，
+/// 这些重复 seq 不是缺口（真实缺口是下一帧直接跳到 prev+2）。
+fn frame_seq_gap(prev: u32, seq: u32) -> bool {
+    seq != prev && seq != prev.wrapping_add(1)
+}
+
+/// 记录一条帧消息的序号（VideoFrame / VideoAu 共用被控端同一个 seq 计数器，逐条 +1）。
+///
+/// 缺口意味着中间有消息被丢或被跳过。块模式缺一块像素会一直花/缺，必须请求整帧；
+/// 视频模式已有解码失败触发 RequestFull 的路径，这里不再叠加噪声。恢复请求限频。
+fn note_frame_seq(
+    shared: &Shared,
+    tx: &Sender<Vec<u8>>,
+    last_seq: &mut Option<u32>,
+    last_recover: &mut Option<Instant>,
+    seq: u32,
+) {
+    if let Some(prev) = *last_seq {
+        let recent = last_recover.is_some_and(|at| at.elapsed() < GAP_RECOVER_INTERVAL);
+        if frame_seq_gap(prev, seq) && !shared.video_mode.load(Ordering::Relaxed) && !recent {
+            *last_recover = Some(Instant::now());
+            log::debug!("帧序号缺口 {prev}->{seq}，请求整帧重同步");
+            let _ = tx.send(Message::RequestFull.encode());
+        }
+    }
+    *last_seq = Some(seq);
+}
+
+fn session_loop(
+    reader: &mut LinkReader,
+    shared: &Arc<Shared>,
+    tx: &Sender<Vec<u8>>,
+    managed: bool,
+) -> SessionEnd {
     let mut buf: Vec<u8> = Vec::with_capacity(128 * 1024);
     let mut decoder: Option<(u8, FfmpegDecoder)> = None;
     let mut seen_key = false;
+    let mut frame_geometry = display_geometry::FrameGeometry::default();
+    let mut displays = Vec::new();
+    let udp = matches!(reader, LinkReader::Udp(_));
+    let message_timeout = if udp {
+        UDP_MESSAGE_TIMEOUT
+    } else {
+        TCP_MESSAGE_TIMEOUT
+    };
+    let mut last_message = Instant::now();
+    // 当前已下发给 reader 的“卡住即丢”策略；只在变化时调用，避免每轮加锁。
+    let mut drop_stalled: Option<Duration> = None;
+    // 帧序号跟踪：VideoFrame / VideoAu 共用被控端的 seq 计数器。
+    let mut last_frame_seq: Option<u32> = None;
+    let mut last_gap_recover: Option<Instant> = None;
+    let mut last_key_request: Option<Instant> = None;
     loop {
         if shared.quit.load(Ordering::Relaxed) {
             return SessionEnd::Quit;
         }
-        // 轮询式收包：既能及时响应 quit，也能让"对端失联"在看门狗判死后收敛。
-        // recv_timeout 在 TCP 上把 EOF 报成 Err(UnexpectedEof)，超时才是 Ok(None)。
+        if shared.ended.load(Ordering::Acquire) {
+            return SessionEnd::Ended;
+        }
+        // 视频模式才允许“卡住即丢”：块模式丢一条块消息就缺一块像素，必须保持关闭；
+        // TCP 路径由 set_drop_stalled 自行忽略。每次 recv 前同步，模式切换即时生效。
+        let want_drop = if udp && shared.video_mode.load(Ordering::Relaxed) {
+            video_drop_stalled()
+        } else {
+            None
+        };
+        if want_drop != drop_stalled {
+            reader.set_drop_stalled(want_drop);
+            drop_stalled = want_drop;
+        }
+        // recv_timeout 在 TCP 上报告 EOF，在 UDP 上报告传输层失联。
         let n = match reader.recv_timeout(&mut buf, READ_POLL) {
-            Ok(Some(n)) => n,
-            Ok(None) => {
-                if shared.quit.load(Ordering::Relaxed) {
-                    return SessionEnd::Quit;
-                }
-                if shared.stalled.load(Ordering::Relaxed) {
-                    return SessionEnd::Disconnected(format!(
-                        "对端 {PING_MISS_LIMIT} 秒无响应（半开连接？）"
-                    ));
-                }
-                continue;
-            }
+            Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => {
                 if shared.quit.load(Ordering::Relaxed) {
@@ -918,27 +1209,76 @@ fn session_loop(reader: &mut LinkReader, shared: &Arc<Shared>, tx: &Sender<Vec<u
                 return SessionEnd::Disconnected(format!("收包失败: {e}"));
             }
         };
-        shared.recv_bytes.fetch_add(n as u64, Ordering::Relaxed);
-        shared.note_recv(n, None);
         if let Some(stats) = reader.udp_stats() {
             shared.set_udp_stats(stats);
         }
-
-        match Message::decode(&buf) {
-            Ok(Message::VideoFrame(frame)) => {
+        let message = if let Some(n) = n {
+            shared.recv_bytes.fetch_add(n as u64, Ordering::Relaxed);
+            shared.note_recv(n, None);
+            match Message::decode(&buf) {
+                Ok(message) => Some(message),
+                Err(e) => {
+                    log::warn!("消息解码失败，丢弃: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let Some(message) = message else {
+            if last_message.elapsed() >= message_timeout {
+                shared.stalled.store(true, Ordering::Relaxed);
+                return SessionEnd::Disconnected(format!(
+                    "{} 秒未收到完整会话消息",
+                    message_timeout.as_secs()
+                ));
+            }
+            continue;
+        };
+        last_message = Instant::now();
+        match message {
+            Message::SessionEnded if managed => return SessionEnd::Ended,
+            Message::VideoFrame(frame) => {
                 shared.video_mode.store(false, Ordering::Relaxed);
                 shared.note_recv(0, Some(frame.seq));
+                // 块模式下按序号缺口补整帧：丢一条块消息画面就会一直缺一块。
+                note_frame_seq(
+                    shared,
+                    tx,
+                    &mut last_frame_seq,
+                    &mut last_gap_recover,
+                    frame.seq,
+                );
+                if let Some(change) = frame_geometry.observe(&frame, shared.remote_size(), &displays)
+                {
+                    display_geometry::apply(change, shared);
+                }
                 handle_frame(&frame, shared);
             }
-            Ok(Message::VideoAu(au)) => {
+            Message::VideoAu(au) => {
                 shared.note_recv(0, Some(au.seq));
-                handle_au(&au, shared, tx, &mut decoder, &mut seen_key);
+                // 视频模式的 seq 缺口不在这里补：解码失败已有 RequestFull 路径。
+                note_frame_seq(
+                    shared,
+                    tx,
+                    &mut last_frame_seq,
+                    &mut last_gap_recover,
+                    au.seq,
+                );
+                handle_au(
+                    &au,
+                    shared,
+                    tx,
+                    &mut decoder,
+                    &mut seen_key,
+                    &mut last_key_request,
+                );
             }
-            Ok(Message::Ping(ping)) => {
+            Message::Ping(ping) => {
                 let _ = tx.send(Message::Pong(Pong { ts_ms: ping.ts_ms }).encode());
             }
-            Ok(Message::Pong(_)) => shared.note_pong(),
-            Ok(Message::ServerHello(hello)) => {
+            Message::Pong(pong) => shared.note_pong(pong.ts_ms),
+            Message::ServerHello(hello) => {
                 let changed = {
                     let mut remote = lock(&shared.remote);
                     if *remote != Some((hello.width, hello.height)) {
@@ -954,17 +1294,26 @@ fn session_loop(reader: &mut LinkReader, shared: &Arc<Shared>, tx: &Sender<Vec<u
                 }
             }
             // 本版不自绘光标：X11 窗口有自己的指针，避免画两遍
-            Ok(Message::CursorPos(_)) | Ok(Message::CursorShape(_)) => {}
-            Ok(Message::DisplayList(list)) => {
+            Message::CursorPos(_) | Message::CursorShape(_) => {}
+            Message::DisplayList(list) => {
                 let summary: Vec<String> = list
                     .iter()
                     .map(|d| format!("#{} {}x{}", d.index, d.width, d.height))
                     .collect();
                 log::info!("可用显示输出 {} 个：{}", list.len(), summary.join("，"));
+                if managed {
+                    if let Some(generation) = shared.set_display_list(&list) {
+                        let outputs: String = list
+                            .iter()
+                            .map(|d| format!(" {}:{}x{}", d.index, d.width, d.height))
+                            .collect();
+                        println!("displays {generation}{outputs}");
+                        displays = list;
+                    }
+                }
             }
-            Ok(Message::SelectDisplay(_)) => {}
-            Ok(other) => log::debug!("忽略消息类型 {:#x}", other.msg_type()),
-            Err(e) => log::warn!("消息解码失败，丢弃: {e}"),
+            Message::SelectDisplay(_) => {}
+            other => log::debug!("忽略消息类型 {:#x}", other.msg_type()),
         }
     }
 }
@@ -984,6 +1333,7 @@ fn handle_au(
     tx: &Sender<Vec<u8>>,
     decoder: &mut Option<(u8, FfmpegDecoder)>,
     seen_key: &mut bool,
+    last_key_request: &mut Option<Instant>,
 ) {
     let Some(name) = codec_name(au.codec) else {
         log::warn!("未知视频码流 codec={}", au.codec);
@@ -1011,7 +1361,7 @@ fn handle_au(
             }
             Err(e) => {
                 log::error!("视频解码器创建失败: {e}");
-                let _ = tx.send(Message::RequestFull.encode());
+                request_keyframe(tx, last_key_request, "解码器创建失败");
                 return;
             }
         }
@@ -1054,7 +1404,7 @@ fn handle_au(
             log::warn!("视频解码失败 seq={} key={}: {e}", au.seq, au.is_key());
             *seen_key = false;
             *decoder = None;
-            let _ = tx.send(Message::RequestFull.encode());
+            request_keyframe(tx, last_key_request, "视频解码失败");
         }
     }
 }
@@ -1234,7 +1584,9 @@ struct Ui {
     mapped: (u32, u32, u16, u16),
     xmap: Vec<u32>,
     ymap: Vec<u32>,
-    shown_path: &'static str,
+    shown_title: String,
+    net_wm_name: u32,
+    utf8_string: u32,
     wm_protocols: u32,
     wm_delete: u32,
 }
@@ -1332,6 +1684,12 @@ impl Ui {
                 let src_row = &canvas.bgra[sy * stride..];
                 let start = row * sub_w * 4;
                 if one_to_one {
+                    let s = dx0 as usize * 4;
+                    self.sub[start..start + sub_w * 4]
+                        .copy_from_slice(&src_row[s..s + sub_w * 4]);
+                } else if cw as usize == usize::from(win_w) {
+                    // 只有纵向缩放（窗口与远端同宽、屏幕高度不够时的常见形态）：
+                    // xmap 是恒等映射，整行 memcpy 即可，别走逐像素循环。
                     let s = dx0 as usize * 4;
                     self.sub[start..start + sub_w * 4]
                         .copy_from_slice(&src_row[s..s + sub_w * 4]);
@@ -1501,6 +1859,11 @@ fn run_ui(cfg: Config, shared: Arc<Shared>) -> Result<(), String> {
     let keymap = build_keymap(&conn)?;
     log::info!("键盘映射就绪：{} 个 keycode", keymap.len());
 
+    let atom = |name: &[u8]| -> Result<u32, String> {
+        Ok(conn.intern_atom(false, name).map_err(|e| e.to_string())?.reply().map_err(|e| e.to_string())?.atom)
+    };
+    let net_wm_name = atom(b"_NET_WM_NAME")?;
+    let utf8_string = atom(b"UTF8_STRING")?;
     let mut ui = Ui {
         conn,
         window,
@@ -1514,7 +1877,9 @@ fn run_ui(cfg: Config, shared: Arc<Shared>) -> Result<(), String> {
         mapped: (0, 0, 0, 0),
         xmap: Vec::new(),
         ymap: Vec::new(),
-        shown_path: "tcp",
+        shown_title: String::new(),
+        net_wm_name,
+        utf8_string,
         wm_protocols,
         wm_delete,
     };
@@ -1588,19 +1953,15 @@ fn run_loop(ui: &mut Ui, cfg: &Config, shared: &Arc<Shared>) -> Result<(), Strin
         }
 
         // 标题里显示当前路径
-        let path = shared.path();
-        if path != ui.shown_path {
-            ui.shown_path = path;
-            let title = format!("{} — {}", cfg.title, path);
-            let _ = ui.conn.change_property8(
-                PropMode::REPLACE,
-                ui.window,
-                AtomEnum::WM_NAME,
-                AtomEnum::STRING,
-                title.as_bytes(),
-            );
+        let title = lock(&shared.title);
+        if *title != ui.shown_title {
+            ui.shown_title.clone_from(&title);
+            let _ = ui.conn.change_property8(PropMode::REPLACE, ui.window, AtomEnum::WM_NAME, AtomEnum::STRING, title.as_bytes());
+            let _ = ui.conn.change_property8(PropMode::REPLACE, ui.window, ui.net_wm_name, ui.utf8_string, title.as_bytes());
             let _ = ui.conn.flush();
         }
+
+        drop(title);
 
         // 每秒 stats
         if cfg.stats && last_stats.elapsed() >= Duration::from_secs(1) {
@@ -1633,7 +1994,7 @@ fn run_loop(ui: &mut Ui, cfg: &Config, shared: &Arc<Shared>) -> Result<(), Strin
                 "blocks"
             };
             println!(
-                "fps={:.0} recv_kbps={:.1} decoded_blocks={} mode={} video_fps={:.1} rtt_ms={:.2} path={} udp_rtt={:.1} udp_loss={} window={}x{} decode_ms={:.2} render_ms={:.2} reconnects={} acks={} stalled={}",
+                "fps={:.0} recv_kbps={:.1} decoded_blocks={} mode={} video_fps={:.1} rtt_ms={:.2} path={} udp_rtt={:.1} udp_loss={} udp_drop={} window={}x{} decode_ms={:.2} render_ms={:.2} reconnects={} acks={} stalled={} render_fps={:.0}",
                 dframes as f64 / dt,
                 dbytes as f64 * 8.0 / 1000.0 / dt,
                 dblocks,
@@ -1643,13 +2004,15 @@ fn run_loop(ui: &mut Ui, cfg: &Config, shared: &Arc<Shared>) -> Result<(), Strin
                 shared.path(),
                 shared.udp_rtt_x10.load(Ordering::Relaxed) as f64 / 10.0,
                 shared.udp_loss.load(Ordering::Relaxed),
+                shared.udp_drop.load(Ordering::Relaxed),
                 ui.win_w,
                 ui.win_h,
                 decode_ms,
                 render_ms,
                 shared.reconnect_count.load(Ordering::Relaxed),
                 shared.acks_sent.load(Ordering::Relaxed),
-                shared.stalled.load(Ordering::Relaxed)
+                shared.stalled.load(Ordering::Relaxed),
+                render_n as f64 / dt
             );
             let _ = std::io::stdout().flush();
             last_stats = Instant::now();
@@ -1995,6 +2358,24 @@ fn write_ppm(path: &str, view: &[u8], w: u16, h: u16) -> Result<(), String> {
 
 // ---------------------------------------------------------------- main
 
+fn handle_managed_control(shared: &Shared, title: &str, line: &str) {
+    if line == "ended" {
+        shared.ended.store(true, Ordering::Release);
+        *lock(&shared.out) = None;
+        *lock(&shared.title) = format!("{title} — 对方已结束会话");
+        return;
+    }
+
+    let mut fields = line.split_ascii_whitespace();
+    if let (Some("select-display"), Some(generation), Some(index), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    {
+        if let (Ok(generation), Ok(index)) = (generation.parse(), index.parse()) {
+            shared.select_display(generation, index);
+        }
+    }
+}
+
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let cfg = match parse_args() {
@@ -2015,18 +2396,19 @@ fn main() {
     );
     let shared = Arc::new(Shared::new(cfg.title.clone()));
 
-    let net_cfg = Config {
-        password: cfg.password.clone(),
-        connect: cfg.connect.clone(),
-        signal: cfg.signal.clone(),
-        room: cfg.room,
-        p2p: cfg.p2p,
-        title: cfg.title.clone(),
-        stats: cfg.stats,
-        snapshot: None,
-        width: cfg.width,
-        height: cfg.height,
-    };
+    let managed = cfg.session_id.is_some();
+    if managed {
+        let shared = shared.clone();
+        let title = cfg.title.clone();
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+                handle_managed_control(&shared, &title, &line);
+            }
+            // A closed control pipe means the owning panel has exited.
+            shared.quit.store(true, Ordering::Release);
+        });
+    }
+    let net_cfg = cfg.clone();
     let net_shared = shared.clone();
     let spawned = std::thread::Builder::new()
         .name(String::from("lrc-client-net"))
@@ -2042,12 +2424,76 @@ fn main() {
         std::process::exit(1);
     }
     shared.quit.store(true, Ordering::Relaxed);
+    if managed {
+        println!("closed");
+    }
     log::info!("窗口已关闭，退出");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_display_selection_requires_current_advertisement() {
+        let shared = Shared::new("test".into());
+        let display = DisplayInfo {
+            index: 3,
+            width: 1920,
+            height: 1080,
+            origin_x: 0,
+            origin_y: 0,
+            primary: false,
+        };
+        let (tx, rx) = channel();
+        assert!(shared.open_session(tx, 1));
+        handle_managed_control(&shared, "test", "select-display 1 3");
+        assert!(rx.try_recv().is_err());
+        assert_eq!(shared.set_display_list(&[display]), Some(1));
+        for invalid in [
+            "select-display 1 0",
+            "select-display 1 256",
+            "select-display 1 3 extra",
+        ] {
+            handle_managed_control(&shared, "test", invalid);
+        }
+        assert!(rx.try_recv().is_err());
+        handle_managed_control(&shared, "test", "select-display 1 3");
+        assert!(matches!(
+            Message::decode(&rx.try_recv().unwrap()),
+            Ok(Message::SelectDisplay(SelectDisplay { index: 3 }))
+        ));
+
+        assert_eq!(shared.set_display_list(&[]), Some(1));
+        handle_managed_control(&shared, "test", "select-display 1 3");
+        assert!(rx.try_recv().is_err());
+
+        *lock(&shared.out) = None;
+        let (tx, rx) = channel();
+        assert!(shared.open_session(tx, 2));
+        assert_eq!(shared.set_display_list(&[display]), Some(2));
+        handle_managed_control(&shared, "test", "select-display 1 3");
+        assert!(rx.try_recv().is_err());
+        handle_managed_control(&shared, "test", "select-display 2 3");
+        assert!(matches!(
+            Message::decode(&rx.try_recv().unwrap()),
+            Ok(Message::SelectDisplay(SelectDisplay { index: 3 }))
+        ));
+
+        handle_managed_control(&shared, "test", "ended");
+        assert!(!shared.is_connected());
+        assert!(shared.ended.load(Ordering::Acquire));
+        assert!(!shared.open_session(channel().0, 3));
+    }
+
+    #[test]
+    fn p2p_mode_parsing_is_shared_and_strict() {
+        assert_eq!(parse_p2p_mode("auto"), Some(P2pMode::Auto));
+        assert_eq!(parse_p2p_mode(" DIRECT "), Some(P2pMode::Direct));
+        assert_eq!(parse_p2p_mode("relay"), Some(P2pMode::Relay));
+        assert_eq!(parse_p2p_mode("off"), Some(P2pMode::Off));
+        assert_eq!(parse_p2p_mode("maybe"), None);
+    }
 
     #[test]
     fn attempt_order_prefers_previous_path() {
@@ -2060,6 +2506,48 @@ mod tests {
             attempt_order(true, PathKind::Tcp),
             vec![PathKind::Tcp, PathKind::Udp]
         );
+    }
+
+    #[test]
+    fn live_udp_transport_survives_delayed_application_pongs() {
+        use lrc_udp::{PeerMode, UdpConn};
+        use std::net::UdpSocket;
+
+        let local = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let remote = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let local_addr = local.local_addr().unwrap();
+        let remote_addr = remote.local_addr().unwrap();
+        let (writer, mut reader) =
+            link::from_udp(UdpConn::new(local, remote_addr, PeerMode::Direct).unwrap());
+        let host = UdpConn::new(remote, local_addr, PeerMode::Direct).unwrap();
+        let (tx, rx) = channel();
+        let shared = Arc::new(Shared::new("test".into()));
+        assert!(shared.open_session(tx.clone(), 1));
+        spawn_writer(writer, rx);
+        spawn_control(shared.clone());
+        let viewer = std::thread::spawn(move || {
+            let result = session_loop(&mut reader, &shared, &tx, true);
+            *lock(&shared.out) = None;
+            result
+        });
+
+        // Drive raw UDP keepalives but withhold app Pongs beyond the old deadline.
+        let mut input = Vec::new();
+        let mut pings = 0;
+        let until = Instant::now() + Duration::from_secs(7);
+        while Instant::now() < until {
+            if host
+                .recv_timeout(&mut input, Duration::from_millis(50))
+                .unwrap()
+                .is_some()
+                && matches!(Message::decode(&input), Ok(Message::Ping(_)))
+            {
+                pings += 1;
+            }
+        }
+        host.send(&Message::SessionEnded.encode()).unwrap();
+        assert!(matches!(viewer.join().unwrap(), SessionEnd::Ended));
+        assert!(pings >= 3, "only {pings} application pings were sent");
     }
 
     #[test]
@@ -2199,6 +2687,92 @@ mod tests {
         let r = block_rect(&grid, idx, 1920, 1080).expect("rect");
         assert_eq!((r.x, r.y, r.w, r.h), (1856, 1024, 64, 56));
         assert!(block_rect(&grid, 17 * 30, 1920, 1080).is_none());
+    }
+
+    #[test]
+    fn frame_seq_gap_detects_missing_and_wraps() {
+        assert!(!frame_seq_gap(0, 1));
+        assert!(!frame_seq_gap(41, 42));
+        // 同一帧拆成多条消息（块模式大帧分片）seq 相同，不是缺口。
+        assert!(!frame_seq_gap(41, 41));
+        assert!(frame_seq_gap(41, 43));
+        assert!(frame_seq_gap(42, 41));
+        // u32 回绕：MAX -> 0 算连续，MAX -> 1 才是缺口
+        assert!(!frame_seq_gap(u32::MAX, 0));
+        assert!(!frame_seq_gap(u32::MAX - 1, u32::MAX));
+        assert!(frame_seq_gap(u32::MAX, 1));
+    }
+
+    #[test]
+    fn keyframe_requests_are_rate_limited() {
+        let now = Instant::now();
+        let min = Duration::from_millis(500);
+        assert!(keyframe_request_due(None, now, min), "首帧必须放行");
+        assert!(
+            !keyframe_request_due(Some(now - Duration::from_millis(200)), now, min),
+            "500ms 内应丢弃重复请求"
+        );
+        assert!(
+            keyframe_request_due(Some(now - Duration::from_millis(600)), now, min),
+            "超过间隔后应允许再次请求"
+        );
+    }
+
+    #[test]
+    fn video_drop_ms_parsing_clamps_and_disables() {
+        assert_eq!(parse_video_drop_ms(None), Some(Duration::from_millis(250)));
+        assert_eq!(
+            parse_video_drop_ms(Some("abc")),
+            Some(Duration::from_millis(250))
+        );
+        assert_eq!(
+            parse_video_drop_ms(Some("")),
+            Some(Duration::from_millis(250))
+        );
+        // 0 = 关闭
+        assert_eq!(parse_video_drop_ms(Some("0")), None);
+        // 合法值带空白也能解析
+        assert_eq!(
+            parse_video_drop_ms(Some(" 120 ")),
+            Some(Duration::from_millis(120))
+        );
+        // 越界夹到 50..=2000
+        assert_eq!(
+            parse_video_drop_ms(Some("10")),
+            Some(Duration::from_millis(50))
+        );
+        assert_eq!(
+            parse_video_drop_ms(Some("999999")),
+            Some(Duration::from_millis(2000))
+        );
+    }
+
+    #[test]
+    fn gap_recovery_requests_full_only_in_block_mode_and_rate_limits() {
+        let shared = Shared::new("test".into());
+        let (tx, rx) = channel();
+        let mut last = None;
+        let mut recover = None;
+        // 第一条只记录序号，不请求
+        note_frame_seq(&shared, &tx, &mut last, &mut recover, 7);
+        assert!(rx.try_recv().is_err());
+        // 连续序号不请求
+        note_frame_seq(&shared, &tx, &mut last, &mut recover, 8);
+        assert!(rx.try_recv().is_err());
+        // 块模式缺口：请求整帧
+        note_frame_seq(&shared, &tx, &mut last, &mut recover, 10);
+        assert!(matches!(
+            Message::decode(&rx.try_recv().unwrap()),
+            Ok(Message::RequestFull)
+        ));
+        // 500ms 内再出现缺口：限频，不再请求
+        note_frame_seq(&shared, &tx, &mut last, &mut recover, 12);
+        assert!(rx.try_recv().is_err());
+        // 视频模式缺口：不在本路径请求（解码失败路径负责）
+        recover = None;
+        shared.video_mode.store(true, Ordering::Relaxed);
+        note_frame_seq(&shared, &tx, &mut last, &mut recover, 14);
+        assert!(rx.try_recv().is_err());
     }
 }
 

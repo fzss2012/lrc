@@ -6,6 +6,8 @@
 use std::borrow::Cow;
 use std::fmt;
 
+pub mod frame;
+
 pub use lrc_proto::codec_tag;
 
 /// 无损块头长度：mode(1) + w(2) + h(2)。

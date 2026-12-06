@@ -67,6 +67,71 @@ pub fn valid_secret(secret: &str) -> bool {
     secret.len() == 64 && secret.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Short-lived grant read once from the panel's inherited pipe.
+#[derive(Clone)]
+pub struct ViewerGrant {
+    pub id: [u8; 16],
+    pub secret: String,
+    pub signal: Option<String>,
+    pub room: u32,
+    pub tcp: Option<String>,
+    pub tunnel: Option<String>,
+}
+
+impl ViewerGrant {
+    pub fn parse(line: &str) -> Result<Self, String> {
+        use std::net::SocketAddr;
+        let fields: Vec<_> = line.split_ascii_whitespace().collect();
+        let [id, key, signal, room, tcp, tunnel] = fields.as_slice() else {
+            return Err("会话参数不完整".into());
+        };
+        let id = parse_id(id).ok_or("会话标识无效")?;
+        if !valid_secret(key) {
+            return Err("本次会话凭据无效".into());
+        }
+        let room = room.parse::<u32>().map_err(|_| "信令房间无效")?;
+        let signal = match *signal {
+            "-" => None,
+            addr => Some(addr.parse::<SocketAddr>().map_err(|_| "信令地址无效")?),
+        };
+        let endpoint = |value: &str| {
+            if value.contains('%') {
+                return None;
+            }
+            let addr = value.parse::<SocketAddr>().ok()?;
+            let ip = addr.ip().to_canonical();
+            let usable = match ip {
+                std::net::IpAddr::V4(v4) => {
+                    let first = v4.octets()[0];
+                    first != 0 && first < 240 && !v4.is_link_local()
+                }
+                std::net::IpAddr::V6(v6) => v6.segments()[0] & 0xffc0 != 0xfe80,
+            };
+            let normalized = SocketAddr::new(ip, addr.port());
+            (addr.port() > 0
+                && usable
+                && !ip.is_loopback()
+                && !ip.is_unspecified()
+                && !ip.is_multicast()
+                && !signal.is_some_and(|s| s.port() == addr.port() && s.ip().to_canonical() == ip))
+            .then(|| normalized.to_string())
+        };
+        let connect = endpoint(tcp);
+        let tunnel = endpoint(tunnel).filter(|addr| Some(addr) != connect.as_ref());
+        if signal.is_none() && connect.is_none() && tunnel.is_none() {
+            return Err("目标设备没有可拨的连接入口".into());
+        }
+        Ok(Self {
+            id,
+            secret: key.to_string(),
+            signal: signal.map(|s| s.to_string()),
+            room,
+            tcp: connect,
+            tunnel,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

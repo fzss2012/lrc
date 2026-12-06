@@ -1,7 +1,8 @@
 //! lrc-panel-linux：Linux（X11）控制面板。
 //!
 //! 用法：
-//!   lrc-panel-linux                  正常运行（关窗缩到后台，服务继续跑）
+//!   lrc-panel-linux                  个人账号面板（关窗缩到后台）
+//!   lrc-panel-linux --legacy         旧版密码与地址面板
 //!   lrc-panel-linux --hidden         启动时先不显示窗口（自启动用）
 //!   lrc-panel-linux --config         打开配置文件所在目录
 //!   lrc-panel-linux --reset-config   删除配置，下次运行重建默认模板
@@ -93,6 +94,15 @@ fn main() -> std::process::ExitCode {
             }
         }
     };
+    if !demo && !argv.iter().any(|arg| arg == "--legacy") {
+        let result = lrc_panel_linux::personal::run(cfg, hidden, listener);
+        let _ = std::fs::remove_file(&sock);
+        if let Err(e) = result {
+            eprintln!("个人账号面板启动失败：{e}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
     let ipc_addr = cfg.ipc_addr();
 
     // 2) 监督器：优先连已有实例；连不上就在本进程里起一个后台线程

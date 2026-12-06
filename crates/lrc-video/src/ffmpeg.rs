@@ -149,6 +149,10 @@ pub fn decode_command_line(codec: &str, ffmpeg: &Path) -> Vec<String> {
         if is_hevc(codec) { "hevc".into() } else { "h264".into() },
         "-i".into(),
         "pipe:0".into(),
+        // The rawvideo output encoder can also buffer frames. Its caller waits
+        // for this BGRA frame before submitting the next access unit.
+        "-threads:v".into(),
+        "1".into(),
         // 输出侧保持最简：不要 -fps_mode/-r。-r/-fps_mode 在"输入无帧率 + 活管道"的组合下
         // 会把帧静默丢掉（实测 0 输出）；-r 与 -fps_mode 又会互相冲突。
         "-f".into(),
@@ -540,6 +544,7 @@ mod tests {
         let line = decode_command_line("hevc", Path::new("ffmpeg")).join(" ");
         // -threads 1：帧级多线程会攒帧，活管道上看起来就是"永远没有输出"
         assert!(line.contains("-threads 1"));
+        assert!(line.contains("-i pipe:0 -threads:v 1"));
         assert!(!line.contains("+nobuffer"), "解码端加 nobuffer 会丢第一个 AU");
         assert!(line.contains("-probesize 32"));
         assert!(line.contains("-f rawvideo"));
@@ -901,6 +906,7 @@ pub struct FfmpegEncoder {
     idle: Duration,
     last_keyframe: bool,
     au_count: u64,
+    wrote_frame: bool,
     force_keyframe: bool,
     ffmpeg: PathBuf,
     restart_us: u64,
@@ -942,6 +948,7 @@ impl FfmpegEncoder {
             idle: Duration::from_micros(env_us("LRC_VIDEO_IDLE_US", 600)),
             last_keyframe: false,
             au_count: 0,
+            wrote_frame: false,
             force_keyframe: false,
             ffmpeg,
             restart_us: 0,
@@ -986,6 +993,8 @@ impl FfmpegEncoder {
         self.cmdline = cmdline;
         // 新编码器会话的第一帧 = IDR
         self.last_keyframe = true;
+        self.wrote_frame = false;
+        self.force_keyframe = false;
         self.pack.clear();
         Ok(())
     }
@@ -1010,8 +1019,7 @@ impl VideoEncoder for FfmpegEncoder {
         // 「立刻要关键帧」的做法：重启编码进程（新进程第一帧必然是 IDR）。
         // 代价 ~300ms，只在客户端请求刷新时发生；spike 阶段够用。
         if std::mem::take(&mut self.force_keyframe) {
-            self.proc.shutdown();
-            self.proc = PipeChild::spawn(&self.cmdline, "encoder")?;
+            self.restart()?;
         }
         // stride == width*4 是常见路径，直接喂（不拷）；否则逐行打包到复用缓冲。
         let row = self.width as usize * 4;
@@ -1036,6 +1044,7 @@ impl VideoEncoder for FfmpegEncoder {
             self.proc.write_frame(&pack)?;
             self.pack = pack;
         }
+        self.wrote_frame = true;
         let first_ms = env_us("LRC_VIDEO_FIRST_MS", FIRST_DATA_TIMEOUT_MS);
         let t_first = Instant::now();
         let au = self.proc.read_burst(self.idle, Duration::from_millis(first_ms))?;
@@ -1063,7 +1072,8 @@ impl VideoEncoder for FfmpegEncoder {
     }
 
     fn request_keyframe(&mut self) -> VideoResult<()> {
-        self.force_keyframe = true;
+        // A fresh process already emits an IDR, including after set_bitrate().
+        self.force_keyframe = self.wrote_frame;
         Ok(())
     }
 
