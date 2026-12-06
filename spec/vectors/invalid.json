@@ -1,0 +1,26 @@
+[
+  {
+    "name": "invalid-unknown-type",
+    "kind": "invalid",
+    "hex": "7f",
+    "notes": "未知消息类型必须丢弃而不是当成合法消息"
+  },
+  {
+    "name": "invalid-empty",
+    "kind": "invalid",
+    "hex": "",
+    "notes": "空 payload"
+  },
+  {
+    "name": "invalid-window-list-title-utf8",
+    "kind": "invalid",
+    "hex": "3301 01000000 00000000 00000000 40000000 40000000 00 0200 fffe",
+    "notes": "窗口标题非法 UTF-8：解码必须拒绝"
+  },
+  {
+    "name": "invalid-caps-truncated",
+    "kind": "invalid",
+    "hex": "080d01000078008000",
+    "notes": "ClientCaps 载荷不足 10 字节"
+  }
+]

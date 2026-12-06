@@ -1,0 +1,12 @@
+{
+  "accessibilityCapabilities": [
+    "ohos.permission.ACCESSIBILITY"
+  ],
+  "accessibilityCapabilityReason": "被控时需要把主控端的点击/滑动注入到本机应用，用户可随时在设置中关闭",
+  "accessibilityEventTypes": [
+    "typeAll"
+  ],
+  "targetBundleNames": [
+    "*"
+  ]
+}

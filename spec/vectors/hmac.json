@@ -1,0 +1,57 @@
+[
+  {
+    "name": "auth-password-hmac",
+    "kind": "hmac",
+    "mode": "password",
+    "password": "correct horse battery staple",
+    "nonce_c": "22222222222222222222222222222222",
+    "nonce_s": "33333333333333333333333333333333",
+    "mac": "6b44e00e819e7fe601771174be167858518c1ae1fddb9fe8de85616d333ee837",
+    "notes": "password 模式：HMAC-SHA256(password, nonce_c || nonce_s)"
+  },
+  {
+    "name": "account-host-proof",
+    "kind": "hmac",
+    "mode": "account",
+    "role": "host",
+    "secret": "abababababababababababababababababababababababababababababababab",
+    "client_id": "11111111111111111111111111111111",
+    "nonce_c": "22222222222222222222222222222222",
+    "nonce_s": "33333333333333333333333333333333",
+    "width": 1920,
+    "height": 1080,
+    "route": "direct_udp",
+    "mac": "e88518b23ae9c99d9e860a438bc2866bb641f8700a2f7c6bd6958c8df85a4174",
+    "notes": "账号模式 HostProof：HMAC(secret, LRC/session/v1/host || SessionHello || ServerHello)"
+  },
+  {
+    "name": "account-controller-proof",
+    "kind": "hmac",
+    "mode": "account",
+    "role": "controller",
+    "secret": "abababababababababababababababababababababababababababababababab",
+    "client_id": "11111111111111111111111111111111",
+    "nonce_c": "22222222222222222222222222222222",
+    "nonce_s": "33333333333333333333333333333333",
+    "width": 1920,
+    "height": 1080,
+    "route": "direct_udp",
+    "mac": "9b0db9f8ff58c03f1466b93030aab2f384813775daf861876bf0a70955bc71fd",
+    "notes": "账号模式 Controller proof：角色标签不同 -> proof 不同"
+  },
+  {
+    "name": "account-host-proof-tunnel",
+    "kind": "hmac",
+    "mode": "account",
+    "role": "host",
+    "secret": "abababababababababababababababababababababababababababababababab",
+    "client_id": "11111111111111111111111111111111",
+    "nonce_c": "22222222222222222222222222222222",
+    "nonce_s": "33333333333333333333333333333333",
+    "width": 1920,
+    "height": 1080,
+    "route": "ssh_tunnel",
+    "mac": "ba5b344b6083b8bda9783a379f6b5af3eb0f36410a200f7f8bf4439fe771ef64",
+    "notes": "route 进转录：tunnel 的 proof 与 direct 不同"
+  }
+]

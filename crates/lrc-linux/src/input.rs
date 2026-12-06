@@ -3,11 +3,6 @@
 //! 对外是**无状态函数**（与 Windows 端的 `lrc_capture` 输入注入同形），内部维护一条
 //! 全局 X11 连接 + keysym→keycode 缓存，第一次调用时惰性建立。
 //!
-//! 键盘表不是常量：切布局、别的客户端改映射都会让缓存的 keycode 失效，所以每次按键前
-//! 顺手排空 X 连接上的事件，收到 `MappingNotify` 就重建（见 `Input::poll_mapping`）。
-//! 会话结束时调 `release_all_keys`，把还按着的键补发抬起——客户端掉线时不会把
-//! Shift/Ctrl 留在按下的位置上。
-//!
 //! 坐标系：XTEST 的 MotionNotify 用**绝对坐标且以 root window 为基准**。
 //! 只推一台显示器时，客户端送来的是"采集区域内的相对坐标"，这里加上区域原点
 //! 换算成 root 坐标（见 set_pointer_origin）。整屏采集时原点就是 (0, 0)。
@@ -16,8 +11,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+use crate::physical_keys::{load_physical_keys, PhysicalKeys};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ConnectionExt as _, Keysym};
+use x11rb::protocol::xproto::{ConnectionExt as _, KeyButMask, Keysym};
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
@@ -44,17 +40,21 @@ struct Input {
     /// 每个 keycode 的 keysyms 数量（改映射时要保持一致）
     keysyms_per_keycode: u8,
     map: HashMap<Keysym, KeyBind>,
+    physical_keys: PhysicalKeys,
     shift_kc: Option<u8>,
+    held: Vec<u8>,
+    shifted: HashSet<Keysym>,
+    synthetic_shift: bool,
     /// 整行都是 NoSymbol 的 keycode，可临时借用
     spare: Vec<u8>,
     /// 已经临时映射过的 keysym → keycode（松开时恢复）
     temp: HashMap<Keysym, u8>,
-    /// 由我们按下、还没抬起的 keycode（掉线时据此补发抬起）
-    pressed: HashSet<u8>,
 }
 
 /// 读一遍服务器当前的键盘表，建 keysym → keycode 索引。
-fn load_keymap(conn: &RustConnection) -> Result<(HashMap<Keysym, KeyBind>, Vec<u8>, u8), String> {
+fn load_keymap(
+    conn: &RustConnection,
+) -> Result<(HashMap<Keysym, KeyBind>, Vec<u8>, u8), String> {
     let min_kc = conn.setup().min_keycode;
     let max_kc = conn.setup().max_keycode;
     let count = max_kc.saturating_sub(min_kc).saturating_add(1);
@@ -71,7 +71,10 @@ fn load_keymap(conn: &RustConnection) -> Result<(HashMap<Keysym, KeyBind>, Vec<u
     let mut spare: Vec<u8> = Vec::new();
     for i in 0..count as usize {
         let base = i * per as usize;
-        let row = reply.keysyms.get(base..base + per as usize).unwrap_or(&[]);
+        let row = reply
+            .keysyms
+            .get(base..base + per as usize)
+            .unwrap_or(&[]);
         let kc = min_kc.wrapping_add(i as u8);
         if row.iter().all(|s| *s == 0) {
             spare.push(kc);
@@ -108,11 +111,15 @@ impl Input {
             .ok_or_else(|| format!("screen {screen_num} 不存在"))?;
         let root = screen.root;
         let (map, spare, per) = load_keymap(&conn)?;
+        let min_kc = conn.setup().min_keycode;
+        let max_kc = conn.setup().max_keycode;
         let shift_kc = map.get(&XK_SHIFT_L).map(|b| b.keycode);
+        let physical_keys = load_physical_keys(&conn).unwrap_or_else(|err| {
+            log::warn!("XKB 物理键位不可用，回退到 keysym 映射: {err}");
+            PhysicalKeys::default()
+        });
         log::debug!(
-            "X11 输入就绪：root={root} keycodes={}..={} per={per} 已映射={} 空闲={}",
-            conn.setup().min_keycode,
-            conn.setup().max_keycode,
+            "X11 输入就绪：root={root} keycodes={min_kc}..={max_kc} per={per} 已映射={} 空闲={}",
             map.len(),
             spare.len()
         );
@@ -121,10 +128,13 @@ impl Input {
             root,
             keysyms_per_keycode: per,
             map,
+            physical_keys,
             shift_kc,
+            held: Vec::new(),
+            shifted: HashSet::new(),
+            synthetic_shift: false,
             spare,
             temp: HashMap::new(),
-            pressed: HashSet::new(),
         })
     }
 
@@ -156,7 +166,6 @@ impl Input {
                 self.map.len(),
                 self.spare.len()
             ),
-            // 重建失败不致命：旧表多半还能用，真按不出来走临时映射
             Err(e) => log::warn!("键盘表重建失败（继续用旧表）：{e}"),
         }
     }
@@ -173,19 +182,53 @@ impl Input {
         Ok(())
     }
 
-    /// 把还按着的键全部抬起，并恢复临时映射。
-    /// 客户端掉线/被踢时调用：否则 Shift/Ctrl 会留在 X 服务器的按下状态里。
-    fn release_all(&mut self) {
-        for kc in std::mem::take(&mut self.pressed) {
-            if let Err(e) = self.fake(EV_KEY_RELEASE, kc, 0, 0) {
-                log::warn!("补发抬起失败（keycode {kc}）：{e}");
+    fn key(&mut self, kc: u8, down: bool) -> Result<(), String> {
+        if Some(kc) == self.shift_kc && down && self.synthetic_shift {
+            // 左 Shift 已经按下，接下来由显式 Shift 键负责释放。
+            self.synthetic_shift = false;
+        } else if Some(kc) == self.shift_kc && !down && !self.shifted.is_empty() {
+            self.synthetic_shift = true;
+        } else {
+            self.fake(if down { EV_KEY_PRESS } else { EV_KEY_RELEASE }, kc, 0, 0)?;
+        }
+        if down {
+            if !self.held.contains(&kc) {
+                self.held.push(kc);
+            }
+        } else {
+            self.held.retain(|key| *key != kc);
+        }
+        Ok(())
+    }
+
+    fn press_for_symbol(&mut self, sym: Keysym) -> Result<(), String> {
+        if self.shifted.is_empty() {
+            if let Some(kc) = self.shift_kc {
+                let state = self
+                    .conn
+                    .query_pointer(self.root)
+                    .map_err(|e| e.to_string())?
+                    .reply()
+                    .map_err(|e| e.to_string())?;
+                if !state.mask.contains(KeyButMask::SHIFT) {
+                    self.fake(EV_KEY_PRESS, kc, 0, 0)?;
+                    self.synthetic_shift = true;
+                }
             }
         }
-        let temps: Vec<Keysym> = self.temp.keys().copied().collect();
-        for keysym in temps {
-            self.release_temp(keysym);
+        self.shifted.insert(sym);
+        Ok(())
+    }
+
+    fn release_for_symbol(&mut self, sym: Keysym) -> Result<(), String> {
+        self.shifted.remove(&sym);
+        if self.synthetic_shift && self.shifted.is_empty() {
+            if let Some(kc) = self.shift_kc {
+                self.fake(EV_KEY_RELEASE, kc, 0, 0)?;
+            }
+            self.synthetic_shift = false;
         }
-        self.flush();
+        Ok(())
     }
 
     /// 读当前指针位置（不带锁，供已持有锁的调用方使用）。
@@ -349,38 +392,21 @@ pub fn send_wheel(notches: i32) {
     inp.flush();
 }
 
-/// 一次按下/抬起要在服务器上做的一个动作。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Op {
-    /// (keycode, 按下?)
-    Key(u8, bool),
-    /// (keycode, 按下?)：Shift 的按下/抬起顺序与主键相反
-    Shift(u8, bool),
-}
-
-/// 一次按下/抬起要发哪些 XTEST 事件。
-///
-/// Shift 必须在**整个按住期间保持按下**：XTEST 注入的键同样会被服务器自动重复，
-/// 中途松开 Shift 既会让重复出来的字符丢掉 Shift，又会在抬起时留下一个按住的
-/// Shift（表现为"修饰键卡住、后面输入的字符全都错"）。
-/// 抬起的顺序与按下相反：先抬主键，最后抬 Shift。
-fn key_ops(keycode: u8, shift_kc: Option<u8>, down: bool) -> Vec<Op> {
-    let mut ops = Vec::with_capacity(3);
-    if down {
-        if let Some(sk) = shift_kc {
-            ops.push(Op::Shift(sk, true));
-        }
-        ops.push(Op::Key(keycode, true));
-    } else {
-        ops.push(Op::Key(keycode, false));
-        if let Some(sk) = shift_kc {
-            ops.push(Op::Shift(sk, false));
-        }
+/// 通过键位名称注入物理键，按下和松开使用同一 X11 键位，由当前布局解释。
+pub fn send_scancode(scancode: u16, extended: bool, down: bool) -> bool {
+    let mut g = global();
+    let Some(inp) = g.as_mut() else { return false };
+    let Some(kc) = inp.physical_keys.keycode(scancode, extended) else {
+        return false;
+    };
+    if let Err(e) = inp.key(kc, down) {
+        log::warn!("{e}");
     }
-    ops
+    inp.flush();
+    true
 }
 
-/// 键盘。`keysym` 是 X11 keysym（不是 scancode）；上层会被控端把 scancode 转 keysym。
+/// 注入显式字符，或在 XKB 物理键位不可用时按 keysym 回退。
 pub fn send_key(keysym: u32, down: bool) {
     let mut g = global();
     let Some(inp) = g.as_mut() else { return };
@@ -392,21 +418,21 @@ pub fn send_key(keysym: u32, down: bool) {
             return;
         }
     };
-    let shift_kc = if need_shift { inp.shift_kc } else { None };
-    for op in key_ops(kc, shift_kc, down) {
-        let (type_, keycode) = match op {
-            Op::Key(kc, down) | Op::Shift(kc, down) => {
-                (if down { EV_KEY_PRESS } else { EV_KEY_RELEASE }, kc)
-            }
-        };
-        if let Err(e) = inp.fake(type_, keycode, 0, 0) {
+
+    if need_shift && down {
+        if let Err(e) = inp.press_for_symbol(keysym) {
+            log::warn!("{e}");
+            return;
+        }
+    }
+    let key_result = inp.key(kc, down);
+    if need_shift && (!down || key_result.is_err()) {
+        if let Err(e) = inp.release_for_symbol(keysym) {
             log::warn!("{e}");
         }
-        if type_ == EV_KEY_PRESS {
-            inp.pressed.insert(keycode);
-        } else {
-            inp.pressed.remove(&keycode);
-        }
+    }
+    if let Err(e) = key_result {
+        log::warn!("{e}");
     }
     inp.flush();
 
@@ -417,14 +443,26 @@ pub fn send_key(keysym: u32, down: bool) {
     }
 }
 
-/// 把还按着的键全部抬起并恢复临时映射（会话结束/掉线时调用）。
-///
-/// 不发这一步的话，客户端在按住 Ctrl/Shift 时掉线，X 服务器会一直认为它们按着，
-/// 直到有人在本机再按一次——现象就是"修饰键卡住"。
-pub fn release_all_keys() {
+/// 本服务一次只接待一个查看端。断开时释放它按住的键并归还临时键位。
+pub fn release_session_keys() {
     let mut g = global();
     let Some(inp) = g.as_mut() else { return };
-    inp.release_all();
+    for kc in std::mem::take(&mut inp.held).into_iter().rev() {
+        if let Err(e) = inp.fake(EV_KEY_RELEASE, kc, 0, 0) {
+            log::warn!("{e}");
+        }
+    }
+    inp.shifted.clear();
+    if inp.synthetic_shift {
+        if let Some(kc) = inp.shift_kc {
+            let _ = inp.fake(EV_KEY_RELEASE, kc, 0, 0);
+        }
+        inp.synthetic_shift = false;
+    }
+    for sym in inp.temp.keys().copied().collect::<Vec<_>>() {
+        inp.release_temp(sym);
+    }
+    inp.flush();
 }
 
 #[cfg(test)]
@@ -438,42 +476,6 @@ mod tests {
         assert_eq!(EV_BUTTON_PRESS, 4);
         assert_eq!(EV_BUTTON_RELEASE, 5);
         assert_eq!(EV_MOTION_NOTIFY, 6);
-    }
-
-    #[test]
-    fn shift_is_held_for_the_whole_press() {
-        // 按下：先 Shift 再主键；抬起：先主键再 Shift —— 整个按住期间 Shift 不能松
-        assert_eq!(
-            key_ops(38, Some(50), true),
-            vec![Op::Shift(50, true), Op::Key(38, true)]
-        );
-        assert_eq!(
-            key_ops(38, Some(50), false),
-            vec![Op::Key(38, false), Op::Shift(50, false)]
-        );
-    }
-
-    #[test]
-    fn shift_press_and_release_always_balance() {
-        let mut shift_down = 0i32;
-        let mut last_shift = None;
-        for down in [true, false] {
-            for op in key_ops(38, Some(50), down) {
-                if let Op::Shift(_, pressed) = op {
-                    shift_down += if pressed { 1 } else { -1 };
-                    last_shift = Some(pressed);
-                }
-            }
-        }
-        // 一按一抬之后 Shift 必须回到未按下状态，且最后一步是抬起
-        assert_eq!(shift_down, 0);
-        assert_eq!(last_shift, Some(false));
-    }
-
-    #[test]
-    fn plain_key_never_touches_shift() {
-        assert_eq!(key_ops(38, None, true), vec![Op::Key(38, true)]);
-        assert_eq!(key_ops(38, None, false), vec![Op::Key(38, false)]);
     }
 
     #[test]

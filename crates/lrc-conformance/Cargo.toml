@@ -1,0 +1,12 @@
+[package]
+name = "lrc-conformance"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "三端协议一致性校验器：读取 spec/vectors 并对 lrc-proto / lrc-transport 做编解码与 HMAC 校验"
+
+[dependencies]
+lrc-proto = { workspace = true }
+lrc-transport = { workspace = true }
+hmac = { workspace = true }
+sha2 = { workspace = true }

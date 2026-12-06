@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use lrc_proto::input::mouse_button;
-use lrc_proto::{FrameAck, InputEvent, Message, Ping, Rect, SelectDisplay};
+use lrc_proto::{FrameAck, InputEvent, Message, Ping, Rect};
 use lrc_render::Presenter;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
@@ -63,6 +63,7 @@ fn window_class() -> PCWSTR {
 /// 创建窗口、启动接收线程、跑消息循环，直到窗口销毁。
 pub fn run(cfg: &Config) -> anyhow::Result<()> {
     let shared = Arc::new(Shared::new());
+    shared.set_managed(cfg.grant.is_some());
     if cfg.grant.is_some() {
         let control = shared.clone();
         std::thread::spawn(move || {
@@ -70,6 +71,13 @@ pub fn run(cfg: &Config) -> anyhow::Result<()> {
             for line in std::io::stdin().lock().lines() {
                 match line {
                     Ok(line) if line == "ended" => control.end_by_remote(),
+                    // 面板的切屏命令：display <序号>（序号含义由被控端定义）
+                    Ok(line) if line.starts_with("display ") => {
+                        match line[8..].trim().parse::<u8>() {
+                            Ok(index) => control.select_display(index),
+                            Err(_) => log::warn!("忽略面板发来的切屏命令：{line}"),
+                        }
+                    }
                     Ok(_) => {}
                     Err(_) => break,
                 }
@@ -349,6 +357,8 @@ struct AppState {
     gpu_disabled: bool,
     /// 首帧 FULL 后按被控端宽高比调整过一次客户区
     aspect_fixed: bool,
+    /// 上次对齐宽高比用的被控端尺寸（切屏换了尺寸要重新对齐）
+    aspect_fixed_size: Option<(u32, u32)>,
     /// 干净的解码帧（被控端像素，BGRA 行连续）—— 光标合成的底图
     clean: Vec<u8>,
     /// 光标合成用的临时缓冲（只有矩形与光标有交集时才用）
@@ -401,6 +411,7 @@ impl AppState {
             need_present: false,
             gpu_disabled: false,
             aspect_fixed: false,
+            aspect_fixed_size: None,
             clean: Vec::new(),
             scratch: Vec::new(),
             cursor: CursorRender::default(),
@@ -457,13 +468,18 @@ impl AppState {
     /// 口径见 DESIGN §4.5：画面是"拉伸铺满"客户区的，把客户区比例对齐后
     /// 常规使用就没有拉伸失真，鼠标也就自然点得准。只做一次。
     fn fit_window_aspect_once(&mut self) {
-        if self.aspect_fixed || !self.shared.has_first_full_frame() {
+        if !self.shared.has_first_full_frame() {
             return;
         }
         let Some(remote) = self.shared.remote_size() else {
             return;
         };
+        // 只在"这一路显示"上对齐过一次：切屏换了尺寸要重新对齐，否则画面被拉伸
+        if self.aspect_fixed && self.aspect_fixed_size == Some(remote) {
+            return;
+        }
         self.aspect_fixed = true;
+        self.aspect_fixed_size = Some(remote);
 
         let client = self.client_size();
         if client.0 == 0 || client.1 == 0 {
@@ -1154,6 +1170,12 @@ path={path} udp_rtt={udp_rtt:.1} udp_loss={udp_loss} render_fps={render_fps:.0}"
     }
 
     fn send_input(&self, event: InputEvent) {
+        // VIEW_ONLY（被控端只投屏/协助）：隐藏键鼠入口等价于本地丢弃输入事件，
+        // 不让"看不见的点击"落到对端（CAPABILITIES.md §2/§3）。
+        if self.shared.view_only() {
+            log::debug!("对端声明 VIEW_ONLY，丢弃本地输入: {event:?}");
+            return;
+        }
         if !self.shared.is_connected() {
             log::debug!("未连接，输入事件仅本地记录: {event:?}");
             return;
@@ -1235,8 +1257,7 @@ path={path} udp_rtt={udp_rtt:.1} udp_loss={udp_loss} render_fps={render_fps:.0}"
             let repeat = (lparam.0 >> 30) & 1 != 0;
             if !repeat {
                 log::info!("快捷键 Ctrl+Alt+{} → 请求切换显示输出 #{index}", index + 1);
-                self.shared
-                    .send(Message::SelectDisplay(SelectDisplay { index }).encode());
+                self.shared.select_display(index);
             }
             self.pending_switch_vk = Some(vk);
             true

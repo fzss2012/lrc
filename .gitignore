@@ -5,6 +5,21 @@
 /tools/**/out
 /captures
 .deploy/
+/dist/
+
+# Monorepo app build outputs / local config
+/apps/pico/.gradle/
+/apps/pico/build/
+/apps/pico/local.properties
+/apps/pico/.idea/
+/apps/pico/.kotlin/
+/apps/harmony/.hvigor/
+/apps/harmony/.idea/
+/apps/harmony/oh_modules/
+/apps/harmony/entry/build/
+/apps/harmony/entry/.cxx/
+/apps/harmony/local.properties
+/apps/harmony/build-profile.json5
 
 # Python 小工具（scripts/*.py）的字节码缓存
 __pycache__/

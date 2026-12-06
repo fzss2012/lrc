@@ -1,0 +1,92 @@
+# lrc 持续集成（Phase 0 §4：Rust Windows/Ubuntu、PICO JDK17、Harmony nightly/self-hosted）
+#
+# 设计取舍：
+# - 依赖 windows crate 的 crate（lrc-host/lrc-client/lrc-capture/lrc-render/lrc-panel/
+#   lrc-supervisor/lrc-audio/lrc-bench）只在 Windows leg 上跑：它们是 Windows 桌面端实现；
+#   Ubuntu leg 只覆盖三端共享的协议/传输/一致性核心（lrc-proto/lrc-transport/lrc-conformance）。
+# - 窗口模式真实桌面验收（C1–C7 + 老客户端兼容）依赖交互式桌面，放在 self-hosted
+#   Windows runner（变量 WINDOWS_DESKTOP_RUNNER=true 时才跑），托管 runner 只跑 cargo test。
+# - Harmony 工具链（DevEco/hvigor）不在托管 runner 上，见 harmony-nightly.yml。
+
+name: ci
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-windows:
+    name: Rust（Windows：全量 workspace）
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      # 说明：仓库历史文件并非全部 rustfmt-clean（见 lrc-adapt），这里只做提示，
+      # 新代码请保持 `rustfmt --edition 2021 <file>` 通过；逐步收口后再改成阻塞门禁。
+      - name: cargo fmt --check（提示，不阻塞）
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+      - name: cargo test --workspace
+        run: cargo test --workspace
+      - name: conformance（读取 spec/vectors）
+        run: cargo run -p lrc-conformance -- verify --dir spec/vectors
+
+  rust-ubuntu:
+    name: Rust（Ubuntu：共享协议/传输/一致性核心）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo test（跨平台 crate）
+        run: cargo test -p lrc-proto -p lrc-transport -p lrc-conformance
+      - name: conformance（读取 spec/vectors）
+        run: cargo run -p lrc-conformance -- verify --dir spec/vectors
+
+  pico:
+    name: PICO（JDK17 + Gradle JVM 单测）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: gradlew testDebugUnitTest
+        working-directory: apps/pico
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon testDebugUnitTest
+
+  vectors-sync:
+    name: conformance 向量与生成文件同步
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: 重新生成 Harmony 向量并检查无漂移
+        run: |
+          node scripts/gen-vectors-ets.mjs
+          git diff --exit-code apps/harmony/entry/src/test/ConformanceVectors.ets
+
+  windows-desktop-e2e:
+    name: 窗口模式真实桌面验收（self-hosted）
+    if: vars.WINDOWS_DESKTOP_RUNNER == 'true'
+    runs-on: [self-hosted, windows, desktop]
+    steps:
+      - uses: actions/checkout@v4
+      - name: verify-window-host.ps1（C1–C7 + legacy）
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/verify-window-host.ps1

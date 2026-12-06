@@ -1,0 +1,239 @@
+[
+  {
+    "name": "window_list-empty",
+    "kind": "message",
+    "message": "window_list",
+    "direction": "H2C",
+    "hex": "3300",
+    "fields": {
+      "count": 0,
+      "windows": []
+    },
+    "notes": "count=0：没有可投送窗口，客户端显示空态并保持桌面模式"
+  },
+  {
+    "name": "window_list-one",
+    "kind": "message",
+    "message": "window_list",
+    "direction": "H2C",
+    "hex": "33010500000080f8ffff000000002003000058020000011700e8aeb0e4ba8be69cac20e2809420e697a0e6a087e9a298",
+    "fields": {
+      "count": 1,
+      "windows": [
+        {
+          "id": 5,
+          "x": -1920,
+          "y": 0,
+          "w": 800,
+          "h": 600,
+          "flags": 1,
+          "title": "记事本 — 无标题"
+        }
+      ]
+    },
+    "notes": "单窗口 + 负坐标 + 中文标题"
+  },
+  {
+    "name": "window_list-three",
+    "kind": "message",
+    "message": "window_list",
+    "direction": "H2C",
+    "hex": "33030100000000000000000000008007000038040000042400e585a8e5b18fe6b58fe8a788e599a820f09f9a80202d20476f6f676c65204368726f6d6502000000640000003200000080020000e00100000a7800e7aa97e7aa97e7aa97e7aa97e7aa97e7aa97e7aa97e7aa97e7aa97e7aa97e7aa97e7aa97e7aa97e7aa97e7aa97e7aa97e7aa97e7aa97e7aa97e7aa97e7aa97e7aa97e7aa97e7aa97e7aa97e7aa97e7aa97e7aa97e7aa97e7aa97e7aa97e7aa97e7aa97e7aa97e7aa97e7aa97e7aa97e7aa97e7aa97e7aa9703000000c80000009cffffff1800000018000000000000",
+    "fields": {
+      "count": 3,
+      "windows": [
+        {
+          "id": 1,
+          "x": 0,
+          "y": 0,
+          "w": 1920,
+          "h": 1080,
+          "flags": 4,
+          "title": "全屏浏览器 🚀 - Google Chrome"
+        },
+        {
+          "id": 2,
+          "x": 100,
+          "y": 50,
+          "w": 640,
+          "h": 480,
+          "flags": 10,
+          "title": "窗窗窗窗窗窗窗窗窗窗窗窗窗窗窗窗窗窗窗窗窗窗窗窗窗窗窗窗窗窗窗窗窗窗窗窗窗窗窗窗"
+        },
+        {
+          "id": 3,
+          "x": 200,
+          "y": -100,
+          "w": 24,
+          "h": 24,
+          "flags": 0,
+          "title": ""
+        }
+      ]
+    },
+    "notes": "emoji / 最小化+跨屏 flags / 超长标题按字符截断到 120 字节"
+  },
+  {
+    "name": "select_window-desktop",
+    "kind": "message",
+    "message": "select_window",
+    "direction": "C2H",
+    "hex": "3400000000",
+    "fields": {
+      "id": 0
+    },
+    "notes": "0 = 回整桌面"
+  },
+  {
+    "name": "select_window-refresh",
+    "kind": "message",
+    "message": "select_window",
+    "direction": "C2H",
+    "hex": "34ffffffff",
+    "fields": {
+      "id": 4294967295
+    },
+    "notes": "0xFFFFFFFF = 刷新列表哨兵"
+  },
+  {
+    "name": "select_window-normal",
+    "kind": "message",
+    "message": "select_window",
+    "direction": "C2H",
+    "hex": "342a000000",
+    "fields": {
+      "id": 42
+    },
+    "notes": "普通窗口 id"
+  },
+  {
+    "name": "capture_rect-switch",
+    "kind": "message",
+    "message": "capture_rect",
+    "direction": "H2C",
+    "hex": "3580f8ffff38ffffff200300005802000000",
+    "fields": {
+      "origin_x": -1920,
+      "origin_y": -200,
+      "width": 800,
+      "height": 600,
+      "reason": 0
+    },
+    "notes": "切换窗口：负 origin 合法（虚拟桌面可为负）"
+  },
+  {
+    "name": "capture_rect-move",
+    "kind": "message",
+    "message": "capture_rect",
+    "direction": "H2C",
+    "hex": "35640000003200000080020000e001000001",
+    "fields": {
+      "origin_x": 100,
+      "origin_y": 50,
+      "width": 640,
+      "height": 480,
+      "reason": 1
+    },
+    "notes": "移动：origin 变、尺寸不变"
+  },
+  {
+    "name": "capture_rect-resize",
+    "kind": "message",
+    "message": "capture_rect",
+    "direction": "H2C",
+    "hex": "35640000003200000000050000d002000002",
+    "fields": {
+      "origin_x": 100,
+      "origin_y": 50,
+      "width": 1280,
+      "height": 720,
+      "reason": 2
+    },
+    "notes": "缩放：尺寸变化"
+  },
+  {
+    "name": "capture_rect-desktop",
+    "kind": "message",
+    "message": "capture_rect",
+    "direction": "H2C",
+    "hex": "350000000000000000800700003804000003",
+    "fields": {
+      "origin_x": 0,
+      "origin_y": 0,
+      "width": 1920,
+      "height": 1080,
+      "reason": 3
+    },
+    "notes": "回桌面：viewport 恢复为整屏"
+  },
+  {
+    "name": "capture_rect-max-viewport",
+    "kind": "message",
+    "message": "capture_rect",
+    "direction": "H2C",
+    "hex": "350000000000000000004000000040000004",
+    "fields": {
+      "origin_x": 0,
+      "origin_y": 0,
+      "width": 16384,
+      "height": 16384,
+      "reason": 4
+    },
+    "notes": "合法上限 16384；超过即客户端忽略"
+  },
+  {
+    "name": "frame_rate-0",
+    "kind": "message",
+    "message": "frame_rate",
+    "direction": "C2H",
+    "hex": "360000",
+    "fields": {
+      "fps": 0
+    },
+    "notes": "0 按 1、999 按 120 处理（消费端钳制，线格式原样）"
+  },
+  {
+    "name": "frame_rate-1",
+    "kind": "message",
+    "message": "frame_rate",
+    "direction": "C2H",
+    "hex": "360100",
+    "fields": {
+      "fps": 1
+    },
+    "notes": "0 按 1、999 按 120 处理（消费端钳制，线格式原样）"
+  },
+  {
+    "name": "frame_rate-60",
+    "kind": "message",
+    "message": "frame_rate",
+    "direction": "C2H",
+    "hex": "363c00",
+    "fields": {
+      "fps": 60
+    },
+    "notes": "0 按 1、999 按 120 处理（消费端钳制，线格式原样）"
+  },
+  {
+    "name": "frame_rate-120",
+    "kind": "message",
+    "message": "frame_rate",
+    "direction": "C2H",
+    "hex": "367800",
+    "fields": {
+      "fps": 120
+    },
+    "notes": "0 按 1、999 按 120 处理（消费端钳制，线格式原样）"
+  },
+  {
+    "name": "frame_rate-999",
+    "kind": "message",
+    "message": "frame_rate",
+    "direction": "C2H",
+    "hex": "36e703",
+    "fields": {
+      "fps": 999
+    },
+    "notes": "0 按 1、999 按 120 处理（消费端钳制，线格式原样）"
+  }
+]

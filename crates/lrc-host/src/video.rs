@@ -16,7 +16,7 @@ use lrc_capture::Frame;
 use lrc_proto::{Message, VideoAu};
 use lrc_video::{EncoderConfig, FfmpegEncoder, VideoEncoder};
 
-use crate::cli::Args;
+use crate::cli::{Args, VideoChoice};
 use crate::session::Shared;
 
 /// 进视频模式：变化块比例 > ENTER_RATIO 连续 ENTER_FRAMES 帧
@@ -322,15 +322,45 @@ impl Drop for VideoStartup {
     }
 }
 
-pub fn start(args: &Args, width: u32, height: u32, shared: Weak<Shared>) -> Option<VideoStartup> {
-    let candidates = args.video.encoders();
+/// 会话建立时在后台探测编码器：块流先跑，不阻塞首帧。
+///
+/// h264/hevc 是能力协商后客户端声明可解码的编码（CAPABILITIES.md §2/§5）：
+/// auto 模式下只有客户端支持的编码才会被选中；显式 --video hevc 但客户端不支持时
+/// 直接返回 None（块模式兜底），不偷偷降成 h264。
+pub fn start(
+    args: &Args,
+    width: u32,
+    height: u32,
+    shared: Weak<Shared>,
+    h264_allowed: bool,
+    hevc_allowed: bool,
+) -> Option<VideoStartup> {
+    let candidates: Vec<&str> = args
+        .video
+        .encoders()
+        .iter()
+        .copied()
+        .filter(|codec| match *codec {
+            "hevc_nvenc" => hevc_allowed,
+            "h264_nvenc" => h264_allowed,
+            _ => false,
+        })
+        .collect();
     if candidates.is_empty() {
+        if !matches!(args.video, VideoChoice::Off) {
+            log::info!(
+                "视频通道按能力协商关闭（--video {}，客户端可解码 h264={} hevc={}）",
+                args.video.label(),
+                h264_allowed,
+                hevc_allowed
+            );
+        }
         return None;
     }
     let fps = args.video_max_fps.max(1);
     let bitrate = args.video_bitrate;
     match VideoStartup::spawn(move |cancelled| {
-        initialize(candidates, (width, height), fps, bitrate, shared, &cancelled)
+        initialize(&candidates, (width, height), fps, bitrate, shared, &cancelled)
     }) {
         Ok(startup) => Some(startup),
         Err(e) => {
@@ -378,6 +408,7 @@ fn initialize(
     }
     let Some((encoder, ffmpeg_codec, tag)) = selected else {
         log::warn!("视频通道不可用（永久使用块模式）");
+
         return None;
     };
     let shared = shared.upgrade()?;

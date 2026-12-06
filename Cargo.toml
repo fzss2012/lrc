@@ -18,11 +18,13 @@ members = [
     "crates/lrc-supervisor",
     "crates/lrc-panel",
     "crates/lrc-directory",
+    "crates/lrc-conformance",
+    "crates/lrc-hdc",
     "crates/lrc-panel-linux",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0-rc.1"
 edition = "2021"
 rust-version = "1.82"
 license = "MIT"
@@ -42,6 +44,8 @@ lrc-relay = { path = "crates/lrc-relay" }
 lrc-supervisor = { path = "crates/lrc-supervisor" }
 lrc-panel = { path = "crates/lrc-panel" }
 lrc-directory = { path = "crates/lrc-directory" }
+lrc-conformance = { path = "crates/lrc-conformance" }
+lrc-hdc = { path = "crates/lrc-hdc" }
 lrc-panel-linux = { path = "crates/lrc-panel-linux" }
 
 anyhow = "1"
@@ -74,6 +78,8 @@ windows = { version = "0.62", features = [
 zstd = "0.14"
 sha2 = "0.10"
 hmac = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [profile.release]
 opt-level = 3

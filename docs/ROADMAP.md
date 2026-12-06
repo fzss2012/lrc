@@ -72,3 +72,16 @@
 - COMPOUND 的 CUDA 内容分割（先用"两矩形 + 阈值"近似）
 - 自建 IddCx 虚拟屏（无头机才需要）
 - 完整复刻 zstd rect/palette/pixel_map 变换（先做 zstd + 左预测）
+
+## M6 HDC 远控通道（Windows → HarmonyOS，2026-12-05 完成实现）
+
+- [x] HdcBridge：设备发现/uitest 版本门禁/组件 md5 推送/fport 36000–36999/daemon 起停与清理（`crates/lrc-hdc`）
+- [x] VideoClient：h2 手写 gRPC（onStart/IDR/onEnd）+ protobuf（实测 payload=field3、valBytes=field5）+ SPS 解析 + FFmpeg H.264 解码
+- [x] InputClient：uitest agent JSON-RPC（串行/2s 超时/节流）+ uinput 按键 + uiInput 文本 + 坐标映射
+- [x] UI：面板设备列表合并 HDC 真远控设备（行后缀「（HDC 真远控，需要开发者模式）」，选中即连接）+ 许可提示 + 独立远控窗口（D3D11）
+- [x] 错误码/状态机/看门狗/重连/静态画面不误判/清理（规范 §3/§4/§7）
+- [x] 真机链路验证：PLA-AL10 / HarmonyOS 7.0.0.111 / uitest 7.0.0.1 / 无线调试，视频首帧 1316×2832 + 输入注入
+- [x] 华为 hosScrcpy/hdc 组件随仓库内置（`tools/`），个人自用开箱可用（`THIRD-PARTY-NOTICES.md`：禁止商用/再分发）
+- [ ] H3 物理旋转、H5 锁屏探测（ROM 差异）、H7 多设备、H8 30 分钟长稳（见实现文档 §6）
+
+验收与限制：[docs/HDC-REMOTE-IMPLEMENTATION.md](HDC-REMOTE-IMPLEMENTATION.md)。

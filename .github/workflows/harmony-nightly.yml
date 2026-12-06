@@ -1,0 +1,43 @@
+# HarmonyOS（ArkTS）每日构建/单测。
+#
+# 托管 runner 没有 DevEco Studio / HarmonyOS SDK，所以这条流水线跑在 self-hosted runner 上：
+#   - 机器需要装 DevEco Studio（或 HarmonyOS SDK + hvigorw）并注册 runner 标签 harmony；
+#   - 用仓库变量 HARMONY_RUNNER=true 打开（否则任务跳过，不排队）。
+# 另外每次都校验 conformance 生成文件与 spec/vectors 同步（托管 runner 也能跑）。
+
+name: harmony-nightly
+
+on:
+  schedule:
+    - cron: '0 18 * * *'   # 每天 18:00 UTC
+  workflow_dispatch:
+
+jobs:
+  vectors-sync:
+    name: conformance 向量同步检查
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - run: |
+          node scripts/gen-vectors-ets.mjs
+          git diff --exit-code apps/harmony/entry/src/test/ConformanceVectors.ets
+
+  harmony:
+    name: HarmonyOS 本地单测（hvigor）
+    if: vars.HARMONY_RUNNER == 'true'
+    runs-on: [self-hosted, harmony]
+    steps:
+      - uses: actions/checkout@v4
+      - name: 校验工具链
+        shell: pwsh
+        run: |
+          $hvigor = Get-Command hvigorw -ErrorAction SilentlyContinue
+          if (-not $hvigor) { Write-Error '缺少 hvigorw（DevEco Studio command-line tools）'; exit 1 }
+          hvigorw --version
+      - name: hvigorw test
+        working-directory: apps/harmony
+        shell: pwsh
+        run: hvigorw --mode module -p module=entry@default -p product=default test --no-daemon

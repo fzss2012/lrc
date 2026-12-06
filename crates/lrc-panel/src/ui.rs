@@ -3,11 +3,11 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
+use std::time::Instant;
 
 use lrc_directory::DeviceStatus;
 use lrc_supervisor::{
     autostart,
-    panel_status::{path_name, PanelStatus},
     personal::{PersonalHandle, PersonalSnapshot},
 };
 use windows::core::PCWSTR;
@@ -18,8 +18,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::devices::{display_name, local_time, row};
-use crate::viewer::{Phase, Viewer};
+use crate::devices::{display_name, local_time, path_name, row};
+use crate::viewer::{Display, Phase, Viewer};
 
 const REFRESH_MS: u32 = 300;
 const WM_TRAY: u32 = WM_USER + 1;
@@ -44,8 +44,9 @@ const DETAIL_BUTTON: usize = 120;
 const DETAIL_TEXT: usize = 121;
 const SSH: usize = 122;
 const CONNECTION: usize = 123;
+const DISPLAYS_LABEL: usize = 124;
+const DISPLAYS: usize = 125;
 const NOTICE: usize = 130;
-const QUIT: usize = 131;
 
 const ID_TRAY_SHOW: usize = 300;
 const ID_TRAY_SETTINGS: usize = 301;
@@ -61,9 +62,24 @@ struct App {
     details: Cell<bool>,
     rows: RefCell<Vec<(String, String)>>,
     last_name: RefCell<String>,
+    /// 下拉框里已经填过的显示列表（列表变了才重建）
+    displays_shown: RefCell<Vec<Display>>,
     pending: RefCell<Option<mpsc::Receiver<Result<(), String>>>>,
     notice: RefCell<String>,
     viewer: RefCell<Option<Viewer>>,
+    /// HDC 真远控设备（并入主设备列表展示；选中行 id 形如 hdc:<sn>）
+    hdc_devices: RefCell<Vec<HdcDevice>>,
+    hdc_pending: RefCell<Option<mpsc::Receiver<Result<Vec<HdcDevice>, String>>>>,
+    hdc_scanned_at: Cell<Option<Instant>>,
+    hdc_error_shown: Cell<bool>,
+}
+
+/// 面板里展示的一台 HDC 远控设备（独立于账号目录会话，见规范 §1.3）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HdcDevice {
+    sn: String,
+    label: String,
+    supported: bool,
 }
 
 fn window_class() -> PCWSTR {
@@ -86,7 +102,12 @@ pub fn run(personal: PersonalHandle, config_path: PathBuf, tray: bool) -> Result
         pending: RefCell::new(None),
         notice: RefCell::new(String::new()),
         last_name: RefCell::new(String::new()),
+        displays_shown: RefCell::new(Vec::new()),
         viewer: std::cell::RefCell::new(None),
+        hdc_devices: RefCell::new(Vec::new()),
+        hdc_pending: RefCell::new(None),
+        hdc_scanned_at: Cell::new(None),
+        hdc_error_shown: Cell::new(false),
     });
     let app_ptr: *const App = app.as_ref();
 
@@ -125,7 +146,7 @@ pub fn run(personal: PersonalHandle, config_path: PathBuf, tray: bool) -> Result
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             640,
-            625,
+            660,
             None,
             None,
             Some(hinstance),
@@ -256,6 +277,126 @@ fn toggle_autostart(hwnd: HWND) {
     }
 }
 
+// ============================ HDC 远控（独立通道） ============================
+
+/// 功能开关（规范 §11 回滚方案）：LRC_HDC_OFF=1 时隐藏 HDC 入口。
+fn hdc_enabled() -> bool {
+    !std::env::var("LRC_HDC_OFF")
+        .map(|v| v == "1")
+        .unwrap_or(false)
+}
+
+/// 后台发现 HDC 设备（hdc list targets + uitest 版本门禁）。
+fn discover_hdc_devices() -> Result<Vec<HdcDevice>, String> {
+    let hdc = lrc_hdc::hdc::Hdc::locate(None).map_err(|e| e.to_string())?;
+    let targets = hdc.list_targets().map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for sn in targets {
+        let version = hdc.uitest_version(&sn).ok();
+        let compatible = version
+            .and_then(|v| lrc_hdc::version::compat_for(v).ok())
+            .is_some();
+        let emulator = hdc.is_emulator(&sn);
+        let supported = compatible && !emulator;
+        let model = hdc
+            .device_info(&sn)
+            .map(|d| d.model)
+            .unwrap_or_default();
+        let mut label = if model.is_empty() {
+            sn.clone()
+        } else {
+            format!("{model} · {sn}")
+        };
+        if emulator {
+            label.push_str("（模拟器不支持）");
+        } else if !compatible {
+            label.push_str("（uitest 版本过低）");
+        }
+        out.push(HdcDevice {
+            sn,
+            label,
+            supported,
+        });
+    }
+    Ok(out)
+}
+
+fn refresh_hdc_devices(hwnd: HWND) {
+    let app = unsafe { app_of(hwnd) };
+    if app.hdc_pending.borrow().is_some() {
+        return;
+    }
+    let (tx, rx) = mpsc::channel();
+    *app.hdc_pending.borrow_mut() = Some(rx);
+    thread::spawn(move || {
+        let _ = tx.send(discover_hdc_devices());
+    });
+    refresh(hwnd);
+}
+
+/// 连接一台 HDC 真远控设备：列出/选中后直接打开独立远控窗口。
+///
+/// 首次连接先展示使用提示（规范 §6/§10，E_LICENSE 门禁）。
+fn open_hdc_viewer(hwnd: HWND, device: &HdcDevice) {
+    let app = unsafe { app_of(hwnd) };
+    if !device.supported {
+        *app.notice.borrow_mut() =
+            "这台设备不支持 HDC 真远控：请升级系统（uitest ≥ 4.1.4.6）或换真机".into();
+        refresh(hwnd);
+        return;
+    }
+    if !lrc_hdc::license::is_accepted() {
+        let text = wide(&format!(
+            "{}\n\n继续使用即表示接受以上说明。",
+            lrc_hdc::license::NOTICE
+        ));
+        let answer = unsafe {
+            MessageBoxW(
+                Some(hwnd),
+                PCWSTR(text.as_ptr()),
+                windows::core::w!("HDC 真远控使用提示"),
+                MB_OKCANCEL | MB_ICONWARNING,
+            )
+        };
+        if answer != IDOK {
+            *app.notice.borrow_mut() = "未接受使用提示，HDC 真远控未启动".into();
+            refresh(hwnd);
+            return;
+        }
+        if let Err(e) = lrc_hdc::license::accept() {
+            *app.notice.borrow_mut() = format!("无法记录使用提示确认：{e}");
+            refresh(hwnd);
+            return;
+        }
+    }
+    let viewer = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|dir| dir.join("lrc-hdc-viewer.exe")));
+    let Some(viewer) = viewer else {
+        *app.notice.borrow_mut() = "找不到 lrc-hdc-viewer.exe（请与面板放在同一目录）".into();
+        refresh(hwnd);
+        return;
+    };
+    if !viewer.is_file() {
+        *app.notice.borrow_mut() = format!("找不到 {}", viewer.display());
+        refresh(hwnd);
+        return;
+    }
+    let mut cmd = std::process::Command::new(&viewer);
+    cmd.arg("--sn").arg(&device.sn);
+    cmd.arg("--title").arg(&device.label);
+    match cmd.spawn() {
+        Ok(_) => {
+            *app.notice.borrow_mut() =
+                format!("已打开 HDC 真远控窗口：{}（关闭窗口即断开）", device.label);
+        }
+        Err(e) => {
+            *app.notice.borrow_mut() = format!("启动 HDC 真远控窗口失败：{e}");
+        }
+    }
+    refresh(hwnd);
+}
+
 fn create_controls(hwnd: HWND) {
     create(hwnd, "STATIC", "账号", 20, 24, 90, 24, ACCOUNT_LABEL);
     create(hwnd, "EDIT", "", 116, 20, 300, 29, ACCOUNT);
@@ -281,16 +422,20 @@ fn create_controls(hwnd: HWND) {
     create(hwnd, "CHECK", "允许本机被控", 20, 106, 168, 28, ALLOW);
     create(hwnd, "BUTTON", "结束当前会话", 192, 104, 133, 31, END);
 
-    create(hwnd, "STATIC", "我的其他电脑", 20, 159, 155, 24, OTHERS);
+    create(hwnd, "STATIC", "我的设备（App 内被控 / HDC 真远控）", 20, 159, 330, 24, OTHERS);
     create(hwnd, "STATIC", "", 175, 158, 425, 34, FRESHNESS);
     create(hwnd, "LISTBOX", "", 20, 197, 580, 105, LIST);
     create(hwnd, "BUTTON", "连接", 20, 311, 139, 33, CONNECT);
     create(hwnd, "STATIC", "", 170, 311, 430, 56, CONNECTION);
     create(hwnd, "BUTTON", "连接详情", 20, 376, 140, 31, DETAIL_BUTTON);
-    create(hwnd, "STATIC", "", 20, 418, 580, 64, DETAIL_TEXT);
-    create(hwnd, "CHECK", "启用 SSH 隧道", 20, 484, 200, 25, SSH);
-    create(hwnd, "STATIC", "", 20, 522, 465, 44, NOTICE);
-    create(hwnd, "BUTTON", "退出程序", 500, 522, 100, 30, QUIT);
+    create(hwnd, "STATIC", "", 20, 418, 580, 50, DETAIL_TEXT);
+    create(hwnd, "CHECK", "启用 SSH 隧道", 20, 469, 200, 25, SSH);
+    // 切屏：只有连上视口、被控端报来多路显示输出时才显示（见 sync_displays）
+    create(hwnd, "STATIC", "显示器", 20, 505, 64, 24, DISPLAYS_LABEL);
+    create(hwnd, "COMBO", "", 90, 501, 330, 240, DISPLAYS);
+    create(hwnd, "STATIC", "", 20, 556, 580, 44, NOTICE);
+    show(hwnd, DISPLAYS_LABEL, false);
+    show(hwnd, DISPLAYS, false);
 }
 
 fn create(parent: HWND, kind: &str, title: &str, x: i32, y: i32, w: i32, h: i32, id: usize) {
@@ -310,6 +455,10 @@ fn create(parent: HWND, kind: &str, title: &str, x: i32, y: i32, w: i32, h: i32,
                 | WS_VSCROLL
                 | WS_TABSTOP
                 | WINDOW_STYLE((LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32),
+        ),
+        "COMBO" => (
+            kind,
+            WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
         ),
         "BUTTON" => (kind, WS_TABSTOP),
         _ => (kind, WINDOW_STYLE(SS_NOPREFIX_STYLE)),
@@ -400,6 +549,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 add_tray_icon(hwnd);
             }
             refresh(hwnd);
+            if hdc_enabled() {
+                refresh_hdc_devices(hwnd);
+            }
         }
         WM_TIMER => refresh(hwnd),
         WM_COMMAND => {
@@ -409,6 +561,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 refresh(hwnd);
             } else if id == LIST && event == LBN_DBLCLK {
                 connect(hwnd, false);
+            } else if id == DISPLAYS && event == CBN_SELCHANGE {
+                switch_display(hwnd);
             } else if event == 0 {
                 action(hwnd, id);
             }
@@ -498,7 +652,7 @@ fn action(hwnd: HWND, id: usize) {
         },
         ID_TRAY_SETTINGS => open_settings(hwnd),
         ID_TRAY_AUTOSTART => toggle_autostart(hwnd),
-        QUIT | ID_TRAY_EXIT => unsafe {
+        ID_TRAY_EXIT => unsafe {
             let _ = DestroyWindow(hwnd);
         },
         _ => {}
@@ -512,6 +666,20 @@ fn selected_id(hwnd: HWND, rows: &[(String, String)]) -> Option<String> {
 
 fn connect(hwnd: HWND, cancel_if_running: bool) {
     let app = unsafe { app_of(hwnd) };
+    // 选中 HDC 行：直接打开独立远控窗口（HDC 真远控，不依赖手机 App）
+    let selected = selected_id(hwnd, &app.rows.borrow());
+    if let Some(sn) = selected.as_deref().and_then(|id| id.strip_prefix("hdc:")) {
+        let device = app
+            .hdc_devices
+            .borrow()
+            .iter()
+            .find(|d| d.sn == sn)
+            .cloned();
+        if let Some(device) = device {
+            open_hdc_viewer(hwnd, &device);
+        }
+        return;
+    }
     let mut slot = app.viewer.borrow_mut();
     if let Some(viewer) = slot.as_mut().filter(|v| v.running()) {
         if cancel_if_running {
@@ -540,13 +708,27 @@ fn connect(hwnd: HWND, cancel_if_running: bool) {
     refresh(hwnd);
 }
 
-fn update_rows(hwnd: HWND, rows: &mut Vec<(String, String)>, snapshot: &PersonalSnapshot) {
-    let next: Vec<_> = snapshot
+fn update_rows(
+    hwnd: HWND,
+    rows: &mut Vec<(String, String)>,
+    snapshot: &PersonalSnapshot,
+    hdc: &[HdcDevice],
+) {
+    let mut next: Vec<_> = snapshot
         .devices
         .iter()
         .filter(|d| d.id != snapshot.device_id)
         .map(|d| (d.id.clone(), row(d, &snapshot.devices)))
         .collect();
+    // HDC 真远控设备并入同一个列表：行 id 用 hdc:<sn> 前缀区分，连接时走 HDC 窗口
+    if hdc_enabled() {
+        for device in hdc {
+            next.push((
+                format!("hdc:{}", device.sn),
+                format!("{}（HDC 真远控，需要开发者模式）", device.label),
+            ));
+        }
+    }
     if *rows == next {
         return;
     }
@@ -565,6 +747,104 @@ fn update_rows(hwnd: HWND, rows: &mut Vec<(String, String)>, snapshot: &Personal
         message(hwnd, LIST, LB_SETCURSEL, index, 0);
     }
     *rows = next;
+}
+
+/// 显示输出下拉框：连接中且被控端报来多路输出时才出现。
+///
+/// 只有一路（普通单屏）时不打扰用户；列表变化才重建条目，避免每 300ms 刷新闪一下。
+fn sync_displays(hwnd: HWND, app: &App, displays: &[Display], active: Option<u8>) {
+    let visible = displays.len() > 1;
+    show(hwnd, DISPLAYS_LABEL, visible);
+    show(hwnd, DISPLAYS, visible);
+    if !visible {
+        if !app.displays_shown.borrow().is_empty() {
+            message(hwnd, DISPLAYS, CB_RESETCONTENT, 0, 0);
+            app.displays_shown.borrow_mut().clear();
+        }
+        return;
+    }
+    if *app.displays_shown.borrow() != displays {
+        message(hwnd, DISPLAYS, CB_RESETCONTENT, 0, 0);
+        for d in displays {
+            let text = wide(&display_label(d));
+            message(hwnd, DISPLAYS, CB_ADDSTRING, 0, text.as_ptr() as isize);
+        }
+        *app.displays_shown.borrow_mut() = displays.to_vec();
+    }
+    let selected = active
+        .and_then(|a| displays.iter().position(|d| d.index == a))
+        .unwrap_or(0);
+    if message(hwnd, DISPLAYS, CB_GETCURSEL, 0, 0) != selected as isize {
+        message(hwnd, DISPLAYS, CB_SETCURSEL, selected, 0);
+    }
+}
+
+fn display_label(d: &Display) -> String {
+    format!(
+        "第 {} 屏 · {}×{}{}",
+        u32::from(d.index) + 1,
+        d.width,
+        d.height,
+        if d.primary { "（主）" } else { "" }
+    )
+}
+
+/// 用户在下拉框里选了另一路显示输出：通过视口转给被控端。
+fn switch_display(hwnd: HWND) {
+    let app = unsafe { app_of(hwnd) };
+    let Ok(pos) = usize::try_from(message(hwnd, DISPLAYS, CB_GETCURSEL, 0, 0)) else {
+        return;
+    };
+    let shown = app.displays_shown.borrow().clone();
+    let Some(display) = shown.get(pos) else {
+        return;
+    };
+    let mut slot = app.viewer.borrow_mut();
+    let Some(viewer) = slot.as_mut() else { return };
+    if !viewer.switch(display.index) {
+        *app.notice.borrow_mut() = "远程画面已断开，切屏请求没有发出去".into();
+    }
+}
+
+/// 后台发现 HDC 真远控设备（并入主设备列表；不再单独占一个区块）。
+fn sync_hdc(hwnd: HWND, app: &App) {
+    // 后台结果
+    let response = app.hdc_pending.borrow().as_ref().map(|rx| rx.try_recv());
+    match response {
+        Some(Ok(Ok(devices))) => {
+            app.hdc_pending.borrow_mut().take();
+            *app.hdc_devices.borrow_mut() = devices;
+            app.hdc_error_shown.set(false);
+        }
+        Some(Ok(Err(e))) => {
+            app.hdc_pending.borrow_mut().take();
+            if !app.hdc_error_shown.get() {
+                app.hdc_error_shown.set(true);
+                *app.notice.borrow_mut() = format!("HDC 设备发现失败：{e}");
+            }
+        }
+        Some(Err(mpsc::TryRecvError::Disconnected)) => {
+            app.hdc_pending.borrow_mut().take();
+            if !app.hdc_error_shown.get() {
+                app.hdc_error_shown.set(true);
+                *app.notice.borrow_mut() = "HDC 设备发现中断，请稍后自动重试".into();
+            }
+        }
+        _ => {}
+    }
+    if !hdc_enabled() || app.hdc_pending.borrow().is_some() {
+        return;
+    }
+    // HDC 设备不依赖账号心跳，自己每 15s 重扫一次（hdc 命令在后台线程，不卡 UI）
+    let due = app
+        .hdc_scanned_at
+        .get()
+        .map(|at| at.elapsed().as_secs() >= 15)
+        .unwrap_or(true);
+    if due {
+        app.hdc_scanned_at.set(Some(Instant::now()));
+        refresh_hdc_devices(hwnd);
+    }
 }
 
 fn refresh(hwnd: HWND) {
@@ -591,8 +871,10 @@ fn refresh(hwnd: HWND) {
         for id in LOCAL..=CONNECTION {
             show(hwnd, id, signed_in);
         }
+        for id in DISPLAYS_LABEL..=DISPLAYS {
+            show(hwnd, id, signed_in);
+        }
         show(hwnd, NOTICE, true);
-        show(hwnd, QUIT, true);
         let password = wide("");
         unsafe {
             let _ = SetWindowTextW(control(hwnd, PASSWORD), PCWSTR(password.as_ptr()));
@@ -611,6 +893,28 @@ fn refresh(hwnd: HWND) {
     }
     if signed_in {
         let local = display_name(&snapshot.device_id, &snapshot.name, &snapshot.devices);
+        let state = if !snapshot.allow {
+            "被控已关闭".into()
+        } else if let Some(name) = &snapshot.incoming_name {
+            format!("正在被{name}控制")
+        } else if let Some(session) = snapshot
+            .sessions
+            .iter()
+            .find(|s| s.target_id == snapshot.device_id && s.phase == "recovering")
+        {
+            let name = snapshot
+                .devices
+                .iter()
+                .find(|d| d.id == session.controller_id)
+                .map(|d| display_name(&d.id, &d.name, &snapshot.devices))
+                .unwrap_or_else(|| "对方".into());
+            format!("等待{name}重新连接")
+        } else if snapshot.host_ready {
+            "等待连接".into()
+        } else {
+            "正在准备".into()
+        };
+        label(hwnd, LOCAL, &format!("{local}（本机）\r\n{state}"));
         if *app.last_name.borrow() != snapshot.name {
             label(hwnd, NAME, &snapshot.name);
             *app.last_name.borrow_mut() = snapshot.name.clone();
@@ -621,22 +925,43 @@ fn refresh(hwnd: HWND) {
         }
         enable(hwnd, ALLOW, !busy);
         enable(hwnd, RENAME, !busy);
-        enable(hwnd, NAME, !busy);
         enable(hwnd, LOGOUT, !busy);
+        let has_incoming = snapshot.incoming_name.is_some()
+            || snapshot
+                .sessions
+                .iter()
+                .any(|s| s.target_id == snapshot.device_id);
+        enable(hwnd, END, !busy && has_incoming);
         enable(hwnd, SSH, !busy && snapshot.ssh_configured);
-        update_rows(hwnd, &mut app.rows.borrow_mut(), &snapshot);
+        update_rows(
+            hwnd,
+            &mut app.rows.borrow_mut(),
+            &snapshot,
+            &app.hdc_devices.borrow(),
+        );
         let freshness = if !snapshot.directory_fresh {
             format!(
                 "设备列表未更新 · 上次更新 {}",
                 local_time(snapshot.updated_at)
             )
         } else if app.rows.borrow().is_empty() {
-            "在另一台电脑登录同一账号，它就会出现在这里".into()
+            "在另一台电脑登录同一账号，或用 USB/无线调试连一台 HarmonyOS 手机".into()
         } else {
             String::new()
         };
         label(hwnd, FRESHNESS, &freshness);
         let selected = selected_id(hwnd, &app.rows.borrow());
+        // 选中 HDC 行时，连接按钮 = 打开 HDC 真远控窗口（不依赖账号/P2P 会话）
+        let hdc_selected = selected
+            .as_deref()
+            .and_then(|id| id.strip_prefix("hdc:"))
+            .and_then(|sn| {
+                app.hdc_devices
+                    .borrow()
+                    .iter()
+                    .find(|d| d.sn == sn)
+                    .cloned()
+            });
         let available = snapshot.directory_fresh
             && snapshot
                 .devices
@@ -647,31 +972,47 @@ fn refresh(hwnd: HWND) {
             v.poll();
         }
         let mut outgoing_path = None;
-        let (button, message, enabled) = match slot.as_ref().map(|v| (&v.phase, v)) {
-            Some((Phase::Connecting, v)) => ("取消连接", format!("正在连接 {}", v.name), true),
-            Some((Phase::Reconnecting, v)) => {
-                ("取消重连", format!("正在重新连接 {}", v.name), true)
-            }
-            Some((Phase::Connected(p), v)) => {
-                outgoing_path = Some(p.as_str());
+        let (button, message, enabled) = if let Some(device) = hdc_selected.as_ref() {
+            if device.supported {
                 (
-                    "关闭远程画面",
-                    format!("正在控制 {} · {}", v.name, path_name(p)),
-                    true,
+                    "打开远控窗口",
+                    "HDC 真远控：不依赖手机 App（需要开发者模式）".to_string(),
+                    !busy,
+                )
+            } else {
+                (
+                    "不支持",
+                    "uitest 版本过低或模拟器，请升级系统".to_string(),
+                    false,
                 )
             }
-            Some((Phase::Cancelling, _)) => ("正在断开", String::new(), false),
-            Some((Phase::Finished(msg), v)) if selected.as_ref() == Some(&v.target) => {
-                ("重新连接", msg.clone(), available && !busy)
+        } else {
+            match slot.as_ref().map(|v| (&v.phase, v)) {
+                Some((Phase::Connecting, v)) => ("取消连接", format!("正在连接{}", v.name), true),
+                Some((Phase::Reconnecting, v)) => {
+                    ("取消重连", format!("正在重新连接{}", v.name), true)
+                }
+                Some((Phase::Connected(p), v)) => {
+                    outgoing_path = Some(path_name(p));
+                    ("关闭远程画面", format!("正在控制{}", v.name), true)
+                }
+                Some((Phase::Cancelling, _)) => ("正在断开", String::new(), false),
+                Some((Phase::Finished(msg), v)) if selected.as_ref() == Some(&v.target) => {
+                    ("重新连接", msg.clone(), available && !busy)
+                }
+                _ => ("连接", String::new(), available && !busy),
             }
-            _ => ("连接", String::new(), available && !busy),
         };
         label(hwnd, CONNECT, button);
         label(hwnd, CONNECTION, &message);
         enable(hwnd, CONNECT, enabled);
-        let status = PanelStatus::new(&snapshot, outgoing_path);
-        label(hwnd, LOCAL, &format!("{local}（本机）\r\n{}", status.local));
-        enable(hwnd, END, !busy && status.end_incoming);
+        let displays = slot
+            .as_ref()
+            .filter(|v| matches!(v.phase, Phase::Connected(_)))
+            .map(|v| v.displays())
+            .unwrap_or_default();
+        let active = slot.as_ref().and_then(|v| v.active());
+        sync_displays(hwnd, app, &displays, active);
         let details = app.details.get();
         show(hwnd, DETAIL_TEXT, details);
         show(hwnd, SSH, details);
@@ -685,18 +1026,42 @@ fn refresh(hwnd: HWND) {
             },
         );
         if details {
-            let mut text = format!("{}\r\n{}", status.paths, status.services);
-            if let Some(metrics) = slot.as_ref().and_then(Viewer::metrics_text) {
-                text.push_str("\r\n");
-                text.push_str(metrics);
-            }
-            label(hwnd, DETAIL_TEXT, &text);
+            let host = if !snapshot.allow {
+                "已关闭"
+            } else if snapshot.host_ready {
+                "就绪"
+            } else {
+                "正在准备"
+            };
+            let tunnel = if !snapshot.ssh_configured {
+                "未配置"
+            } else if !snapshot.ssh_enabled || !snapshot.allow {
+                "已关闭"
+            } else if snapshot.ssh_ready {
+                "就绪"
+            } else {
+                "正在准备"
+            };
+            let paths = match (
+                snapshot.incoming_path.as_deref().map(path_name),
+                outgoing_path,
+            ) {
+                (Some(incoming), Some(outgoing)) => format!("被控 {incoming}　主控 {outgoing}"),
+                (Some(path), None) | (None, Some(path)) => path.into(),
+                (None, None) => "尚无活动会话".into(),
+            };
+            label(
+                hwnd,
+                DETAIL_TEXT,
+                &format!("传输路径　{paths}\r\n本机画面服务　{host}　　 SSH 隧道　{tunnel}"),
+            );
         }
     } else {
         enable(hwnd, LOGIN, !busy);
         enable(hwnd, LOGIN_ALLOW, !busy);
         label(hwnd, LOGIN, if busy { "正在登录…" } else { "登录" });
     }
+    sync_hdc(hwnd, app);
     let notice = app.notice.borrow();
     label(
         hwnd,
@@ -749,17 +1114,17 @@ mod tests {
             ..Default::default()
         };
         let mut rows = Vec::new();
-        update_rows(hwnd, &mut rows, &snapshot);
+        update_rows(hwnd, &mut rows, &snapshot, &[]);
         assert_eq!(rows.len(), 2);
         assert_ne!(rows[0].1, rows[1].1);
         message(hwnd, LIST, LB_SETCURSEL, 1, 0);
         assert_eq!(selected_id(hwnd, &rows).as_deref(), Some("C"));
         snapshot.devices.reverse();
         snapshot.devices[0].name = "新的名称".into();
-        update_rows(hwnd, &mut rows, &snapshot);
+        update_rows(hwnd, &mut rows, &snapshot, &[]);
         assert_eq!(selected_id(hwnd, &rows).as_deref(), Some("C"));
         snapshot.devices.retain(|d| d.id != "C");
-        update_rows(hwnd, &mut rows, &snapshot);
+        update_rows(hwnd, &mut rows, &snapshot, &[]);
         assert_eq!(selected_id(hwnd, &rows), None);
         assert_ne!(
             unsafe { GetWindowLongW(control(hwnd, PASSWORD), GWL_STYLE) } & ES_PASSWORD,

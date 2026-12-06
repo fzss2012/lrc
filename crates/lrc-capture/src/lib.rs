@@ -362,6 +362,27 @@ pub fn list_outputs() -> CaptureResult<Vec<ScreenInfo>> {
         .collect())
 }
 
+/// 同步抓一块屏幕区域（GDI BitBlt + CAPTUREBLT），返回紧凑 BGRA 行（stride = w*4）。
+///
+/// 坐标是**虚拟桌面物理像素**（与 `ScreenInfo::origin_x/origin_y` 同一口径）。
+/// 用途：窗口模式（W-A 裁剪式）切换视口后，对端契约 C2 要求紧跟一帧 FULL，
+/// 而 DXGI 在静止桌面上可能长时间没有新帧——这里直接用 GDI 补一帧，不依赖 DXGI。
+///
+/// 这是"截屏语义"：被遮挡的话拿到的是遮挡内容（与 W-A 采集一致）。
+pub fn grab_region(x: i32, y: i32, width: u32, height: u32) -> CaptureResult<Vec<u8>> {
+    // 与 proto 的 MAX_VIEWPORT 一致；再大只会白白分配内存（窗口模式不会用到）
+    const MAX_SIDE: u32 = 16_384;
+    if width == 0 || height == 0 {
+        return Err(CaptureError::Runtime("grab_region: 尺寸为 0".into()));
+    }
+    if width > MAX_SIDE || height > MAX_SIDE {
+        return Err(CaptureError::Runtime(format!(
+            "grab_region: 尺寸 {width}x{height} 超过上限 {MAX_SIDE}"
+        )));
+    }
+    grab_gdi(x, y, width, height)
+}
+
 /// 一块 CPU 可读的 staging 纹理，DXGI 回读的终点。
 ///
 /// staging 永远是 `D3D11_USAGE_STAGING + CPU_ACCESS_READ`：GPU 不能直接读回桌面纹理，

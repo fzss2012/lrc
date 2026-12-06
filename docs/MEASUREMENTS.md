@@ -164,3 +164,129 @@ powershell -NoProfile -File scripts\verify-e2e-v2.ps1 -HostDisplay 1 -ObserveSec
 # 办公场景带宽（会用测试画面覆盖被采集那块屏）
 powershell -NoProfile -File scripts\measure-phase.ps1 -Mode typing -HostDisplay 1
 ```
+
+## 6. Phase 0 真机联调（2026-12-05，Harmony 主控 → Windows 被控）
+
+> 口径：release 构建的 lrc-host（--managed，经个人账号目录 + relay 信令）→ HarmonyOS 真机
+> HUAWEI Mate 70 Pro+（PLA-AL10，OpenHarmony 7.0.0.111 / API 26，Wi-Fi）。单次会话采样，
+> 不是 30 分钟长跑（长跑见 Phase 1 验收项）。
+
+| 指标 | 桌面模式 1920x1080 | 窗口模式 626x653 |
+|---|---|---|
+| 显示帧率 | 23-33 fps（多数秒 >=30） | 22-30 fps |
+| 解码耗时 | 2.2-7.0 ms/帧 | 2.4-5.6 ms/帧 |
+| 上屏 flush | 2.3-3.8 ms | 2.5-3.2 ms |
+| 绘制 | 0.2-0.7 ms | 0.2-0.6 ms |
+| 接收码率 | 1.1-2.6 Mbps（办公窗口变化） | 1.1-2.6 Mbps |
+| RTT | 12-17 ms | 12-17 ms |
+| 丢包 | 0-1‰（重传 0-1） | 0-1‰ |
+| 链路 | **direct_udp**（打洞成功，媒体不过 relay） | 同左 |
+| 目录心跳 | HTTP 200，约 30-60 ms / 10 s | — |
+
+窗口模式契约（C1-C5 真机验证）：
+
+| 项 | 实测 |
+|---|---|
+| C1 窗口列表 | 展示 6 个窗口，中文标题/尺寸正常，跨屏窗口标「跨显示器（不可选）」 |
+| C2 CaptureRect->FULL | 选择 626x653 窗口后状态栏变「626x653 · 窗口：远程控制服务」，画面只显示该窗口 |
+| C3 视口坐标 | 窗口内容以视口左上角为原点，无错位 |
+| C4 输入 origin | 窗口在 (208,208) 时点手机屏中心 -> Windows 光标 (528,565)；窗口移到 (288,268) 后同一点 -> (602,625)，Δ=(74,60) 约等于窗口位移 (80,60) |
+| C5 关闭/最小化 | 最小化后帧率降到约 4 fps（暂停推流），恢复后回到 29 fps；返回桌面后状态栏恢复「1920x1080 · 桌面」 |
+| C6 节流 | 单测覆盖（移动合并 + 100ms 节流）；真机移动窗口只触发少量 CaptureRect（无刷屏） |
+
+同时验证：能力协商（HostCaps features=0x17f，window=true/viewOnly=false）、账号目录
+登录/心跳/allocate、relay 信令 + UDP 打洞（直连 direct_udp 与打洞失败自动降级 relay_udp 两条路径都验证过，relay 路径 1920×1080 约 29 fps）。控制端越权调用 /v1/active 的问题已修
+（PICO/Harmony 连接后不再上报 active，结束会话用 end）。
+
+### 6.1 真机发现并修复的 Harmony 目录心跳 bug
+
+Harmony 端 DirectoryClient.escape 曾用 util.TextEncoder.create('utf-8').encodeInto(value)：
+真机（API 26）对空字符串返回 undefined，而心跳的 tcp/tunnel/active_* 恰好是空串，
+于是每次心跳都抛 Cannot read property length of undefined，设备一直 offline、控制端
+设备列表永远为空（与基线「Harmony 账号未真实验证」一致）。改为项目自带纯 UTF-8 实现
+（net/Utf8.ets）后心跳恢复，设备状态 offline -> disabled（被控开关关），列表立刻出现其他设备。
+SessionAuth 的 UTF-8 也统一到同一实现，避免同类空串边界。
+
+### 6.2 PICO 真机（2026-12-05）
+
+> 设备：PICO B3110（product swan，PICO OS 6.3.1 / Android 16，Spatial SDK 6.3.4），
+> adb over USB；对端同 Windows lrc-host（--managed，个人账号）。APK：0.2.0-rc.1 debug。
+> 真机 UI 自动化：pico-cli semantic（interact query/perform）+ pico-cli capture；脚本
+> `scripts\verify-pico-device.ps1`。
+
+| 项 | 结果 |
+|---|---|
+| 账号 | 已登录（fzss），设备列表 6 台，目标 `DESKTOP-KB56TG8` 可连接 |
+| 建链 | 多次会话：relay_udp（打洞失败降级）与 **direct_udp**（打洞成功）都跑过 |
+| 握手 + caps | remote=1920x1080；HostCaps features=0x17f、window=true、viewOnly=false |
+| 桌面推流 | **27–43 fps · direct_udp · rtt 9–11ms**（流界面状态栏，主机负载不同）；relay 路径 39fps/rtt18ms |
+| 窗口列表（C1） | 「窗口 7」入口；列表 7 个窗口，中文标题/尺寸/最小化标记/跨屏「不可选」正确，分页 1/2 |
+| 选择窗口（C2/C3） | 选 1920x1080 窗口 → 状态栏 `窗口：… 1920x1080`；选 **IP Connection 824x485** → 状态栏 `视口 824x485 · 切换窗口`，日志 `viewport 824x485 changed=true ... switchMs=211~226` |
+| 返回桌面（C5） | ✅ 点击「返回桌面」后状态栏回到 `桌面 -` |
+| 输入 origin（C4） | ✅ 真机 `adb shell input tap` 经 PVR 虚拟输入映射进应用窗口：tap(900,900)/(1080,1080)/(1250,1250) → Windows 光标 (891,635)/(960,704)/(1024,769)；反推窗口 origin≈(548,295)，与实际窗口 (541,294)+边框≈(548,301) 一致（±1px） |
+| 视口切换延迟（W4） | ✅ **211 / 221 / 224 / 226 ms**（SELECT_WINDOW→CAPTURE_RECT 生效，含视口重建），≤300ms 目标达标 |
+
+真机发现并修复：
+1. 新增 `LrcSession.Listener.onCapabilities` 默认方法在**匿名对象**实现上没有 JVM 桥方法，
+   收到 HostCaps 时 `AbstractMethodError` 崩溃 → 监听器显式 override + `-Xjvm-default=all`。
+2. W3（窗口 720p ≥58fps）受**对端 caps 的 maxFps=30** 限制：host 在 HostCaps 里声明 30，
+   窗口模式请求 60fps 也不会超过 30；Phase 1 需按视口/窗口模式放宽 maxFps（例如窗口模式 60）。
+3. 连续操作时 Spatial UI 每秒刷新，旧 semantic node 会 stale → 自动化改为「现场 query + 立即点击」重试。
+
+> 截图说明：PICO 的「截屏」是空间相机画面（含透视/房间），不是面板内容；功能证据以 semantic
+> 状态 + app 日志为准（captures/pico-verify/*.png 仅作现场参考）。
+
+### 6.2.1 PICO 视频通道（Phase 1 首版，2026-12-05）
+
+| 项 | 实测 |
+|---|---|
+| 解码器 | `c2.qti.avc.decoder`（MediaCodec 硬解，H.264） |
+| 码流 | 16667 B/AU × ~30 AU/s ≈ **4.0 Mbps CBR**（host `--video-bitrate 4M`） |
+| 解码帧率 | **≈30 fps**（与 host 视频帧率一致）；流界面状态 `35 fps · rtt 22ms`（relay 会话） |
+| YUV→ARGB | 单线程 283ms/帧 → bulk copy 三平面 + **4 线程按行切片 = 20–25 ms/帧**（1080p）；三平面/输出 IntArray 已复用 |
+| 尺寸 | 1920x1080（Image stride=1920、slice-height=1080） |
+| 互切 | 静止/块模式与视频模式互切：客户端同时处理 VideoFrame 与 VideoAu；选窗后 host 强制块模式 |
+
+真机踩坑与修复（都已在代码注释里标注）：
+1. **不要用 Surface + ImageReader.getPlanes()**：PICO OS 6.3 上会 JNI abort（
+   `NewDirectByteBuffer nullptr`，`ImageReader$SurfaceImage.getPlanes`）。改为无 Surface 输出 +
+   `COLOR_FormatYUV420Flexible` + `getOutputImage` 读 YUV 平面。
+2. **MediaCodec.start() 不能持业务锁**：start 期间回调线程要拿同一把锁会死锁（表现为 App 卡死、
+   日志停在「解码器启动」）。改为 start() 在锁外执行，started 标志在 start 返回后置位。
+3. **逐字节 `ByteBuffer.get(i)` 太慢**（~140ns/像素）：按行 bulk copy 到 ByteArray + 多线程转换。
+
+已知待优化：每帧分配 IntArray(8MB)+三个平面 ByteArray（~11MB/帧，30fps 约 330MB/s GC 压力）；
+下一步改成环形复用 + 可选 NDK NEON 转换；音频（Opus→AudioTrack）尚未实现。
+
+### 6.2.2 PICO 音频通道（Phase 1 暂停，2026-12-05）
+
+| 项 | 实现 / 实测 |
+|---|---|
+| host 编码 | ffmpeg Ogg Opus，32kbps，每 20ms 一个 **Ogg 页**；前两页 OpusHead/OpusTags |
+| 客户端解码 | 拆 Ogg 页 → OpusHead 作 csd-0 → `c2.android.opus.decoder` → PCM |
+| 播放 | AudioTrack 48k/2ch PCM16，抖动队列 3 帧预缓冲，积压 >500ms 丢旧帧 |
+| 单测 | AudioProtoTest（AudioFrame 线格式）+ caps 断言 ✅ |
+| 真机出声 | ⏸ **暂停**：OpusHead（`4f70…0000`，48k/2ch）、解码器启动、输入回调 50 包/s 都正常；`c2.android.opus.decoder` 与 `OMX.google.opus.decoder` 都无 output callback，AudioTrack 未创建。已试 48000Hz 配置/csd-0±csd-1/OMX，均无输出；下一步 NDK libopus |
+
+踩坑：AudioFrame.data 不是裸 Opus 包而是 Ogg 页，直接喂解码器会 `Error 0xe`；必须先提取 OpusHead 作
+csd-0 并拆出音频页载荷。解码器 / AudioTrack 的启动也必须避免持业务锁调用 MediaCodec.start()。
+
+### 6.3 Harmony 被控（投屏/协助）真机数据（2026-12-05）
+
+> 设备：HUAWEI Mate 70 Pro+（采集 1316×2832，编码长边上限 1280 → 帧空间 595×1280）；
+> 主控：Windows `lrc-client`（`--managed`，账号模式）；链路：relay_udp（打洞失败自动降级）。
+
+| 指标 | 实测 |
+|---|---|
+| 上线发现 | 心跳 allow/ready=1 后目录 `available`；控制端 allocate 后本机快照出现 pending session |
+| 受管握手 | `/v1/incoming` 200 → REGISTER_OK → 握手 `ok=true managed=true` → `/v1/active` 200 |
+| 能力协商 | ClientCaps `features=0x17e` → HostCaps 回 `VIEW_ONLY`（日志「已回 HostCaps（VIEW_ONLY）」） |
+| 首帧 | 差分 10×20 块，47.8 KB 载荷 / 49.6 KB 帧消息（595×1280） |
+| 发送码率 | 约 1.5–2.0 Mbps（10 fps 目标下） |
+| 主控端显示 | Windows viewer 窗口正常显示 Harmony 屏幕（截图 viewer5.png，颜色/布局正确） |
+| 断开释放 | 关闭 viewer 后目录 `available`（会话行删除）；被控端回到等待下一次连接 |
+| 帧率问题 | 自适应把 fps/质量压到 4 fps/q40：桌面客户端块模式不发 VIDEO_ACK，host 按 0 收到处理；已改为被控端固定 fps/质量（adaptive=false） |
+| 画质限制（已解决） | 连续 `screenshot()` 会触发 HarmonyOS 屏幕隐私白罩（整屏泛白）。已改 **AVScreenCapture 原始 RGBA 流**：真机验证设备屏幕不再泛白，Windows 主控端画面颜色正确；状态栏显示系统录屏指示（红点 + “lrc”，系统强制）。 |
+| AV 采集 | 594×1280（stride 2560），首帧约 3.2s；静态画面 1fps/约 44–53kbps（差分零发送）；停止后录屏指示消失、`/v1/end` 释放。 |
+
+注：本表是功能联调口径；帧率/延迟/长跑等量化指标等 AVScreenCapture 采集通路接入后再测。
