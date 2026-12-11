@@ -12,6 +12,9 @@ Windows 版的 `lrc-host` / `lrc-client` 依赖 DXGI/D3D11/Win32，不能直接�
 
 ## 实测环境：yanfa2
 
+> 这台机器的进程拓扑、账号模式、构建目录（`~/lrc-build` + `~/build.sh`）、
+> 部署/回滚与排障见 **[YANFA2.md](YANFA2.md)**；本节只保留平台相关的实测数据。
+
 | 项 | 值 |
 |---|---|
 | 系统 | Ubuntu 24.04.4 LTS，内核 6.17，**X11**（Xorg 在 `:1`） |
@@ -24,19 +27,26 @@ Windows 版的 `lrc-host` / `lrc-client` 依赖 DXGI/D3D11/Win32，不能直接�
 
 ## 部署（yanfa2 已装好）
 
-两个 **systemd 用户服务**（`~/.config/systemd/user/`）：
+**现状是账号模式**：开机自启的常驻面板 `lrc-panel-linux` 登录个人目录后按需拉起
+`--managed` 的 host；旧的密码模式单元 `lrc-host-linux.service` 已停用（保持 disabled）。
+完整拓扑与命令见 [YANFA2.md](YANFA2.md) §2。
 
-| 服务 | 作用 | 端口 |
+| 组件 | 作用 | 端口 |
 |---|---|---|
-| `lrc-host-linux` | 被控端，采集 `:1` 推流 | `127.0.0.1:7800` |
+| `lrc-panel-linux`（autostart） | 常驻面板：登录账号、管理 host、发起连接 | — |
+| `lrc-host-linux`（按需，managed） | 被控端，采集 `:1` 推流 | `127.0.0.1:7800` |
 | `lrc-x11vnc` | 图形通道（VNC，可选） | `127.0.0.1:5900` |
 
-二进制在 `~/lrc/bin/`，日志 `~/lrc/host.log` / `~/lrc/x11vnc.log`。
-两个端口都**只绑 127.0.0.1**，外部访问一律走 SSH 隧道。
+二进制在 `~/lrc/bin/`，host 日志 `~/lrc/host.log` / `~/lrc/host-debug.log`，vnc 日志 `~/lrc/x11vnc.log`。
+所有端口都**只绑 127.0.0.1**，外部访问一律走 SSH 隧道或 relay。
 
 ## 怎么用
 
 ### 从 Windows 控 yanfa2（日常用法）
+
+**推荐：账号模式**——打开 `lrc-panel`，设备列表选中 `yanfa2` → 连接（详见 [YANFA2.md](YANFA2.md)）。
+
+旧密码模式仍可用（需要 yanfa2 上跑着密码模式 host）：
 
 ```powershell
 cd D:\lrc
@@ -46,6 +56,9 @@ ssh -F C:\Users\sss\.ssh\lrc-ssh-config -N -L 7800:127.0.0.1:7800 yanfa2
 # 2) 另一个窗口起客户端
 target\release\lrc-client.exe --password 1234 --connect 127.0.0.1:7800 --stats
 ```
+
+> 注意：账号模式的 host 带 `--managed`，只接受个人目录授权的控制器；
+> 直接 `--password` 连它会得到「对端在 ServerHello 之前关闭连接」。
 
 ### 只推一台显示器（双屏被 X 合并时）
 
@@ -117,6 +130,24 @@ sudo ip rule add sport 7801 lookup main pref 8998
 已固化为 `/etc/systemd/system/lrc-relay-routing.service`（开机自动生效）。
 **如果以后 VPS 上换了代理方案，这条规则要重新确认。**
 
+## ⚠️ `p2p=direct` 会关掉 relay 回退
+
+面板配置 `~/.config/lrc/config.txt` 里的 `p2p=` 会原样传给 host：
+
+| 取值 | 托管链路的行为 |
+|---|---|
+| `auto`（推荐） | 打洞失败自动降级 `relay_udp`，任何 NAT 组合都能连 |
+| `direct` | `direct_only=true`：打洞失败就丢弃这条链路重新登记，**永远不回退 relay** |
+| `relay` | 不打洞，直接走 relay |
+
+移动端（PICO/Harmony）在对称 NAT、同 NAT 无 hairpin 等环境下打洞必然失败，只能靠 relay。
+所以服务端如果要给移动端连，**必须用 `auto`**；配成 `direct` 时现象是：客户端日志显示
+`link established path=relay_udp` 之后就再没有 `handshake ok`，6 秒后报
+「对端 6 秒无响应（NAT 映射可能已过期）」。
+
+另外 `peer_wait` 建议给大一点（如 10 秒）：host 每个等待窗口结束都会关掉 socket 重新登记，
+窗口太短会让客户端偶发错过配对的 `PEER_WANTS`（relay 侧已补发兜底，但少换几次更稳）。
+
 ## 本期没做
 
 - **音频**（lrc-audio 是 WASAPI，Linux 要重写 PulseAudio/PipeWire）
@@ -169,6 +200,16 @@ ibus engine xkb:us::eng && ibus engine
 ```bash
 xvfb-run -a sh -c 'LRC_TEST_X11_DISPLAY="$DISPLAY" cargo test -p lrc-linux --test keyboard_x11 -- --ignored'
 ```
+
+文本（非 ASCII 字符）走的是另一条路径，单独有一个测试：临时借用空闲 keycode 写下
+Unicode keysym（`0x01000000|码点`），按下后立刻归还。所以**字符只在 KeyPress 那一刻可查**：
+
+```bash
+xvfb-run -a sh -c 'LRC_TEST_X11_DISPLAY="$DISPLAY" cargo test -p lrc-linux --test unicode_key_x11 -- --ignored'
+```
+
+> 没有 Xvfb 的机器可以直接对真实 `:1` 跑：测试会把自己的窗口设为输入焦点、
+> 结束后还原原焦点，因此不会把字符打进用户正在用的窗口。
 
 ### 已排除的原因（本次排查记录）
 
