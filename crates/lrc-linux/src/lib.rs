@@ -11,6 +11,7 @@
 //! - `bin/lrc-host-linux.rs`                        → host-app
 //! - `bin/lrc-client-linux.rs`                      → client-app
 
+pub mod build_info;
 pub mod capture;
 pub mod clipboard;
 pub mod cursor;

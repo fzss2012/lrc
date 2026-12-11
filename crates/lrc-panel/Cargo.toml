@@ -13,4 +13,6 @@ lrc-supervisor.workspace = true
 lrc-directory.workspace = true
 log.workspace = true
 env_logger.workspace = true
+
+[target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = ["Win32_System_Time"] }

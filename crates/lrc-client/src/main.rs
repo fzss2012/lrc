@@ -5,20 +5,30 @@
 //! lrc-client --connect 127.0.0.1:7800 --password 1234 [--title "lrc viewer"] [--stats]
 //! ```
 
+#[cfg(windows)]
 mod audio;
+#[cfg(windows)]
 mod cli;
+#[cfg(windows)]
 mod mapping;
+#[cfg(windows)]
 mod media;
+#[cfg(windows)]
 mod net;
+#[cfg(windows)]
 mod state;
+#[cfg(windows)]
 mod window;
 
+#[cfg(windows)]
 use std::process::ExitCode;
 
+#[cfg(windows)]
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 
+#[cfg(windows)]
 fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
@@ -68,4 +78,10 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("lrc-client 仅支持 Windows");
+    std::process::exit(1);
 }

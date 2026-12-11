@@ -5,11 +5,15 @@
 //! --move：用 SetCursorPos 做一次脚本化移动（会真的动一下鼠标），
 //!         用来验证"动了 → Some、不动 → None"。
 
+#[cfg(windows)]
 use std::sync::Arc;
+#[cfg(windows)]
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use lrc_capture::{CursorShape, CursorWatcher};
 
+#[cfg(windows)]
 struct Args {
     seconds: f64,
     interval_ms: u64,
@@ -18,6 +22,7 @@ struct Args {
     art: bool,
 }
 
+#[cfg(windows)]
 impl Default for Args {
     fn default() -> Self {
         Self {
@@ -30,6 +35,7 @@ impl Default for Args {
     }
 }
 
+#[cfg(windows)]
 fn parse_args() -> Result<Args, String> {
     let mut a = Args::default();
     let mut it = std::env::args().skip(1);
@@ -71,6 +77,7 @@ fn parse_args() -> Result<Args, String> {
     Ok(a)
 }
 
+#[cfg(windows)]
 fn main() {
     // 必须先设：否则 GetCursorInfo 返回 DPI 虚拟化后的逻辑坐标，和采集画面像素对不上
     lrc_capture::set_dpi_aware();
@@ -89,11 +96,13 @@ fn main() {
 }
 
 /// 当前进程的 GDI 对象数（验证 GetIconInfo 的位图没泄漏）。
+#[cfg(windows)]
 fn gdi_objects() -> u32 {
     use windows::Win32::System::Threading::{GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS};
     unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) }
 }
 
+#[cfg(windows)]
 fn shape_digest(s: &CursorShape) -> String {
     let opaque = s.bgra.chunks_exact(4).filter(|p| p[3] != 0).count();
     format!(
@@ -103,6 +112,7 @@ fn shape_digest(s: &CursorShape) -> String {
 }
 
 /// 把光标位图的 alpha 画成 ASCII，肉眼确认"形状真的是个箭头/I 字"。
+#[cfg(windows)]
 fn print_art(s: &CursorShape) {
     if s.width > 64 || s.height > 64 {
         return;
@@ -127,6 +137,7 @@ fn print_art(s: &CursorShape) {
     }
 }
 
+#[cfg(windows)]
 fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     let mut watcher = CursorWatcher::new();
     let gdi_before = gdi_objects();
@@ -274,4 +285,10 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         println!("最后形状            : 还没抓到（可能光标不可见/无形状）");
     }
     Ok(())
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("cursor-probe 仅支持 Windows");
+    std::process::exit(1);
 }

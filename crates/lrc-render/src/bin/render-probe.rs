@@ -2,22 +2,31 @@
 //!
 //! 用法：cargo run --release -p lrc-render --bin render-probe -- [--seconds 3] [--size WxH]
 
+#[cfg(windows)]
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use lrc_render::{CursorBitmap, Presenter};
 
+#[cfg(windows)]
 use windows::core::w;
+#[cfg(windows)]
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+#[cfg(windows)]
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::UpdateWindow;
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW, PostQuitMessage,
     RegisterClassW, ShowWindow, TranslateMessage, MSG, PM_REMOVE, SW_SHOW, WNDCLASSW,
     WS_OVERLAPPEDWINDOW,
 };
 
+#[cfg(windows)]
 const CLASS_NAME: windows::core::PCWSTR = w!("lrc_render_probe");
 
+#[cfg(windows)]
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     const WM_DESTROY: u32 = 0x0002;
     if msg == WM_DESTROY {
@@ -27,6 +36,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+#[cfg(windows)]
 fn create_window(w: i32, h: i32) -> Result<HWND, Box<dyn std::error::Error>> {
     let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None) }?.into();
     let wc = WNDCLASSW {
@@ -68,6 +78,7 @@ fn create_window(w: i32, h: i32) -> Result<HWND, Box<dyn std::error::Error>> {
     Ok(hwnd)
 }
 
+#[cfg(windows)]
 fn fill_gradient(buf: &mut [u8], w: u32, h: u32, stride: usize) {
     for y in 0..h as usize {
         for x in 0..w as usize {
@@ -82,6 +93,7 @@ fn fill_gradient(buf: &mut [u8], w: u32, h: u32, stride: usize) {
     }
 }
 
+#[cfg(windows)]
 fn pump() -> bool {
     let mut msg = MSG::default();
     loop {
@@ -100,6 +112,7 @@ fn pump() -> bool {
     }
 }
 
+#[cfg(windows)]
 fn main() {
     let mut seconds = 3.0f64;
     let mut rw = 640u32;
@@ -130,6 +143,7 @@ fn main() {
     }
 }
 
+#[cfg(windows)]
 fn run(width: u32, height: u32, seconds: f64) -> Result<(), Box<dyn std::error::Error>> {
     let hwnd = create_window(800, 450)?;
     println!("[render-probe] 窗口 hwnd={:?}", hwnd);
@@ -205,4 +219,10 @@ fn run(width: u32, height: u32, seconds: f64) -> Result<(), Box<dyn std::error::
         t_present as f64 / n
     );
     Ok(())
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("render-probe 仅支持 Windows");
+    std::process::exit(1);
 }

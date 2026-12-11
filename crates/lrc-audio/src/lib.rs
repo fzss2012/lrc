@@ -36,6 +36,7 @@
 //! 采集/播放都走 WASAPI 共享模式，使用设备的**混音格式**（通常是 48kHz 立体声
 //! float32），内部转换成 48kHz/16bit/2ch。设备采样率不是 48kHz、或没有渲染
 //! 端点时返回 AudioError::Device / Unsupported，调用方据此关闭音频通道。
+#![cfg(windows)]
 
 use std::fmt;
 

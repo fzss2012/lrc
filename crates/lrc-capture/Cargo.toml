@@ -6,7 +6,9 @@ license.workspace = true
 
 [dependencies]
 lrc-proto.workspace = true
-windows.workspace = true
 xxhash-rust.workspace = true
 log.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

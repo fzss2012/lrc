@@ -131,4 +131,4 @@ v2 不再扩展 ClientCaps/HostCaps，而是新增双向 MediaCaps(0x0A)，完�
 - features_ext 是能力上限，flags 是本会话启用状态；不得只凭 flags 启用对端未声明的能力。
 - 4:4:4/HDR/10-bit 由对应 codec 位 + flags 双重门控；v2.0 的 MEDIA_ENCRYPTION 必须 0。
 
-实现状态（2026-12-11）：lrc-proto 已有 MediaCaps 编解码、协商函数与单测；spec/vectors/caps-v2.json 与 lrc-conformance 已纳入三端同一组向量；Rust Windows host/client 已默认 v2 会话（v2 优先、失败降级 v1 一次），Linux/PICO/Harmony 仍走 v1。
+实现状态（2026-12-11）：lrc-proto 已有 MediaCaps 编解码、协商函数与单测；spec/vectors/caps-v2.json 与 lrc-conformance 已纳入三端同一组向量；Rust Windows host/client 与 **Linux host** 已默认 v2 会话（v2 优先；仅对端明确不支持或 v2 媒体初始化失败时对该次连接降级 v1 一次，瞬时错误继续 v2 重试，见 REALTIME-MEDIA.md §5.1），Linux 控制端与 PICO/Harmony 仍走 v1。

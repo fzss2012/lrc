@@ -6,12 +6,24 @@
 
 ## 未发布（2026-12-11：v2 实时媒体管线 · 默认启用）
 
-- 协议版本：**PROTO_VERSION = 2**（客户端默认以 2 发起；host 接受 1/2，ServerHello.version=min(client,2)；老 host/协商异常时客户端降级 v1 重试一次并在本进程标记兼容模式）。v1 线格式与行为不变。
+- 协议版本：**PROTO_VERSION = 2**（客户端默认以 2 发起；host 接受 1/2，ServerHello.version=min(client,2)；仅当对端明确拒绝 v2（ServerHello.version=1 / AuthResult.reason=2）或 v2 媒体初始化失败时，对**本次连接**降级 v1 重试一次；瞬时超时/IO 继续 v2 重试，重连重新协商，v2 成功后清除兼容模式标记）。v1 线格式与行为不变。
 - 握手与能力：AuthResult(ok) 后双端切 v2 framing（TCP 控制 0x80|len|payload、媒体 kind|len|payload；UDP 控制包外层 0x80、媒体数据报首字节 kind）；交换 MediaCaps(0x0A)/ContentHint(0x39)，协商 H.264+补丁层与 fps/fec 上限；ClockSync(0x38)、KeyframeRequest(0x19)、MediaControl(0x3A) 已接。
-- 媒体路径：视频 AU→MediaPacket(0x81)+XOR FEC(0x83)；块模式→补丁 blob(0x82)+ANCHOR 基底（补丁模式编码线程只放 ANCHOR，避免 P 帧推进 client base）；client 重组/FEC/latest-wins/H.264 解码/补丁合成；50ms MediaFeedback(0x84) → host CC（仅 UDP VIDEO 态；TCP 按 §5.3 关闭 CC；PATCH 态不受视频 CC 惩罚）；补丁突发 pacing（>64KB 按 8Mbps 摊开）。
+- 媒体路径：视频 AU→MediaPacket(0x81)+XOR FEC(0x83)；块模式→补丁 blob(0x82)+ANCHOR 基底（补丁模式编码线程只放 ANCHOR，避免 P 帧推进 client base）；client 重组/FEC/latest-wins/H.264 解码/补丁合成；50ms MediaFeedback(0x84) → host CC（仅 UDP VIDEO 态；TCP 按 §5.3 关闭 CC；PATCH 态不受视频 CC 惩罚）；补丁/ANCHOR 大帧 pacing（Windows/Linux 默认 8Mbps，Linux 可用 `LRC_V2_PACE_MBPS` 调 8–20）；Linux PATCH 态 FEC 自适应（10% 起步、丢包升高、无丢包回落）；dirty_pending 未确认快照 100ms 重发。
 - 本机 e2e（Windows，同机 display 1 避递归）：TCP 与 UDP direct 均 proto=2、ANCHOR=1、静止/小动画补丁持续增长（v2_patch 数百）、v2_late=0、ClockSync offset/rtt 正常；UDP 持续运动场景 video_fps≈31。
-- 测试：cargo test -p lrc-host 142、-p lrc-client 94、-p lrc-proto 46、-p lrc-transport 13、-p lrc-udp 34+5、conformance verify 114；examples 与 lrc-linux 固定 v1，避免误用 v2 framing。
-- 已知限制：v2 不支持窗口模式/`--video off|hevc`（降级 v1）；CC 的分辨率/帧率档只记日志；PATCH 补丁码率自适应与 text_tiles 优先未接；硬件编解码/采集/flip 呈现仍待 §12.2/§12.5；Linux/PICO/Harmony 仍走 v1；client 暂用“本地首片到达 deadline + 关键帧 500ms 宽限”适配当前 ffmpeg 子进程延迟。
+- 测试：lrc-client 105、lrc-host 88、lrc-media 45、lrc-udp 48（Windows）/49（Linux）、lrc-proto 46、lrc-transport 15、lrc-linux 82（Linux）、conformance verify 114；Windows `cargo check --workspace --all-targets` + `cargo test --workspace -- --test-threads=1`、Ubuntu `cargo check --workspace` + 跨平台/Linux 测试均通过；CI 已加对应门槛；examples 固定 v1。
+- 已知限制：v2 不支持窗口模式/`--video off|hevc`（降级 v1）；Linux 端 CC 只控 FEC（LRC-010 决策），分辨率/帧率档只记日志；PATCH 补丁码率自适应与 text_tiles 优先未接；硬件编解码/采集/flip 呈现仍待 §12.2/§12.5；Linux host 已走 v2，Linux 控制端/PICO/Harmony 仍走 v1；client 暂用“本地首片到达 deadline + 关键帧 500ms 宽限”适配当前 ffmpeg 子进程延迟。
+
+### 2026-12-11 问题台账修复（docs/ISSUES.md）
+
+- **LRC-001**：客户端 v2 阶段 A 等 ServerHello 由 500ms 放宽到 1.5s；认证阶段 5s；超时/IO/解码失败归瞬时错误，继续 v2 重试（同路径最多一次），只有对端明确拒绝 v2 或媒体初始化失败才降级 v1；降级只在本次连接建立内生效，重连重新协商，v2 成功后清除兼容模式标记。
+- **LRC-002**：Linux PATCH 态 FEC 进入补丁模式重置 10%，按 feedback 丢包每 200ms 升降（≥2% +5%、1–2% +2%），无丢包 3s 后回落，下限 5%、上限 `min(fec_max,50)`；只动 FEC，不动 target/step。
+- **LRC-003**：Linux 补丁/ANCHOR 大帧按 8Mbps（`LRC_V2_PACE_MBPS` 可调 8–20）令牌桶摊开，发包前改写真实 `send_ts_us`；客户端补丁/ANCHOR deadline 计入 pacing 传输预算，避免正常 pacing 被误判 `late_drop`。
+- **LRC-004/005**：`window_smoke` 加平台门；6 个 Windows-only crate 的 `windows` 依赖移入 target cfg，lib/bin 加非 Windows 空壳；CI 增加 Windows `cargo check --workspace --all-targets` 与 Ubuntu `cargo check --workspace` 门槛。
+- **LRC-007**：同步 spec §15、RELEASES、YANFA2、CAPABILITIES 的 v2/Linux 现状表述。
+- **LRC-009**：PATCH 维护自基底未确认 dirty tile 集合，每 100ms 重发完整快照，feedback 确认后清除；ANCHOR 未确认按规范重发，不再提前切基底。
+- **LRC-010**：明确 Linux 端 CC 只控 FEC，编码码率/分辨率保持启动参数（规范与 YANFA2 同步）。
+- **LRC-011**：`~/lrc-build` 转为 git 工作树（原 tar 快照已归档）；新增 `scripts/deploy-yanfa2.sh` 与 Windows 包装脚本；host 启动日志打印 git commit/构建时间；部署记录 commit/sha256/构建时间。
+
 ## 未发布（2026-12-10：v2 实时媒体管线 · 协议层与传输纯逻辑）
 
 > 2026-12-11 已切换为默认 v2 会话（见上一条）；本条保留为协议层/传输层实现记录。

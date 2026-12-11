@@ -6,6 +6,10 @@ license.workspace = true
 
 [dependencies]
 lrc-proto.workspace = true
+anyhow.workspace = true
+log.workspace = true
+
+[target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
     "Win32_Media_Audio",
     "Win32_System_Com",
@@ -14,5 +18,3 @@ windows = { workspace = true, features = [
     "Win32_System_Pipes",
     "Win32_System_Threading",
 ] }
-anyhow.workspace = true
-log.workspace = true

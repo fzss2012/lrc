@@ -1,6 +1,7 @@
 //! Windows 屏幕采集（DXGI Desktop Duplication，GDI 兜底）。
 //!
 //! 契约见 `docs/DESIGN.md` §4。**接口签名是三方共享契约**，改动先跟 Lead 对齐。
+#![cfg(windows)]
 
 use std::fmt;
 use std::time::Instant;

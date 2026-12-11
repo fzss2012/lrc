@@ -51,15 +51,41 @@ enum SessionEnd {
     Disconnected(String),
 }
 
-/// 握手失败：认证/版本问题不重试，IO/时序问题可以重连。
+/// 握手失败分类（决定重连/降级策略，LRC-001）。
 #[derive(Debug)]
 enum HandshakeError {
-    /// 认证失败、协议版本不匹配等：再试也没用
+    /// 认证失败等：再试也没用
     Terminal(String),
-    /// 网络类问题：退避后重连
+    /// 网络/IO/超时/解码类问题：不降级，同路径重试一次后仍以 v2 退避重连
     Transient(String),
-    /// v2 握手/媒体协商不可用：同一路径立即以 v1 重连一次（进程内记住降级）
+    /// 对端明确不支持 v2（ServerHello.version != 2 或 AuthResult VERSION_MISMATCH），
+    /// 或 v2 媒体协商不可用：本次"连接建立"内改用 v1，下一次重连重新协商
     Downgrade(String),
+}
+
+/// 一条路径握手失败后的处置。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PathFailureAction {
+    /// 瞬时失败：同一路径再以 v2 重试一次（每次路径尝试最多一次，避免无限重试）
+    RetryV2,
+    /// 对端明确不支持 v2：本次连接建立内改用 v1，同一路径重拨一次
+    DowngradeV1,
+    /// 其它：交给上层换路径/退避重连
+    Continue,
+}
+
+/// 分类一次路径尝试的结果：只有明确不支持 v2 才降级；瞬时失败每路径最多重试 v2 一次。
+fn path_failure_action(
+    result: &Result<HandshakeOk, HandshakeError>,
+    want_v2: bool,
+    v2_retried: bool,
+) -> PathFailureAction {
+    match result {
+        Ok(_) => PathFailureAction::Continue,
+        Err(HandshakeError::Transient(_)) if want_v2 && !v2_retried => PathFailureAction::RetryV2,
+        Err(HandshakeError::Downgrade(_)) if want_v2 => PathFailureAction::DowngradeV1,
+        Err(_) => PathFailureAction::Continue,
+    }
 }
 
 /// 握手成功后的会话参数（v1 时 media 为 None）。
@@ -198,13 +224,14 @@ fn supervise(params: ConnParams, audio_on: bool, audio_dump: Option<String>, sha
     } else {
         P2pPath::Tcp
     };
-    // v2 在本进程内失败过一次就固定用 v1：避免窗口模式等场景反复 v2→v1 抖动。
-    let mut force_v1 = false;
     let mut audio = AudioSink::start(audio_on, shared.clone(), audio_dump);
     loop {
         if shared.is_quit() {
             return;
         }
+        // 每次连接建立都重新以 v2 协商（LRC-001）：降级只在本次建立内生效，
+        // 断线/失败后的下一次重连不继承上一连接/进程的降级状态。
+        let mut force_v1 = false;
         if deadline.is_some_and(|end| Instant::now() >= end) {
             let message = format!("暂时连不上{}", params.target_name);
             println!("failed {message}");
@@ -227,59 +254,81 @@ fn supervise(params: ConnParams, audio_on: bool, audio_dump: Option<String>, sha
             if shared.is_quit() || deadline.is_some_and(|end| Instant::now() >= end) {
                 break;
             }
-            let (writer, reader) = match open_path(kind, &params, deadline) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    log::warn!("路径 {} 不可用：{e}", path_label(kind));
-                    continue;
-                }
-            };
-            let path = if kind == P2pPath::Tunnel {
-                "ssh_tunnel"
-            } else {
-                writer.path()
-            };
-            // A dialable address is only a candidate. Try the next target-bound
-            // path when this peer cannot prove possession of the session secret.
-            let attempt_deadline =
-                deadline.map(|end| end.min(Instant::now() + Duration::from_secs(8)));
-            let want_v2 = !force_v1;
-            let mut result = handshake(
-                writer,
-                reader,
-                &params,
-                shared,
-                attempt_deadline,
-                path,
-                want_v2,
-            );
-            // v2 不可用：同一路径立即用 v1 重连一次，并记住本进程后续只用 v1。
-            if want_v2 {
-                if let Err(HandshakeError::Downgrade(reason)) = &result {
-                    log::warn!("v2 握手不可用（{reason}）；同一路径立即改用 v1 重连一次");
-                    force_v1 = true;
-                    shared.set_compat_mode(true);
-                    result = match open_path(kind, &params, deadline) {
-                        Ok((writer, reader)) => {
-                            let retry_path = if kind == P2pPath::Tunnel {
-                                "ssh_tunnel"
-                            } else {
-                                writer.path()
-                            };
-                            handshake(
-                                writer,
-                                reader,
-                                &params,
-                                shared,
-                                attempt_deadline,
-                                retry_path,
-                                false,
-                            )
+            // 每条路径最多重试一次：v2 瞬时失败 → 同路径再试一次 v2；
+            // 对端明确不支持 v2 → 本次连接建立内同路径改用 v1。
+            let mut v2_retried = false;
+            let result: Result<HandshakeOk, HandshakeError> = loop {
+                let (writer, reader) = match open_path(kind, &params, deadline) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        log::warn!("路径 {} 不可用：{e}", path_label(kind));
+                        break Err(HandshakeError::Transient(e));
+                    }
+                };
+                let path = if kind == P2pPath::Tunnel {
+                    "ssh_tunnel"
+                } else {
+                    writer.path()
+                };
+                // A dialable address is only a candidate. Try the next target-bound
+                // path when this peer cannot prove possession of the session secret.
+                let attempt_deadline =
+                    deadline.map(|end| end.min(Instant::now() + Duration::from_secs(8)));
+                let want_v2 = !force_v1;
+                let mut result = handshake(
+                    writer,
+                    reader,
+                    &params,
+                    shared,
+                    attempt_deadline,
+                    path,
+                    want_v2,
+                );
+                match path_failure_action(&result, want_v2, v2_retried) {
+                    PathFailureAction::RetryV2 => {
+                        v2_retried = true;
+                        if let Err(HandshakeError::Transient(reason)) = &result {
+                            log::warn!(
+                                "路径 {} v2 握手瞬时失败（{reason}）；同路径再以 v2 重试一次",
+                                path_label(kind)
+                            );
                         }
-                        Err(e) => Err(HandshakeError::Transient(format!("v1 降级重连失败：{e}"))),
-                    };
+                        continue;
+                    }
+                    PathFailureAction::DowngradeV1 => {
+                        let reason = match &result {
+                            Err(HandshakeError::Downgrade(reason)) => reason.clone(),
+                            _ => String::new(),
+                        };
+                        log::warn!("v2 握手不可用（{reason}）；本次连接建立内同一路径改用 v1");
+                        force_v1 = true;
+                        shared.set_compat_mode(true);
+                        result = match open_path(kind, &params, deadline) {
+                            Ok((writer, reader)) => {
+                                let retry_path = if kind == P2pPath::Tunnel {
+                                    "ssh_tunnel"
+                                } else {
+                                    writer.path()
+                                };
+                                handshake(
+                                    writer,
+                                    reader,
+                                    &params,
+                                    shared,
+                                    attempt_deadline,
+                                    retry_path,
+                                    false,
+                                )
+                            }
+                            Err(e) => {
+                                Err(HandshakeError::Transient(format!("v1 降级重连失败：{e}")))
+                            }
+                        };
+                    }
+                    PathFailureAction::Continue => {}
                 }
-            }
+                break result;
+            };
             match result {
                 Ok(ok) if !deadline.is_some_and(|end| Instant::now() >= end) => {
                     preferred = kind;
@@ -512,8 +561,12 @@ fn disconnect_reason(err: &io::Error) -> String {
 
 /// 握手单条消息的等待上限（UDP 下对端可能刚打完洞，给宽一点）。
 const HANDSHAKE_MSG_TIMEOUT: Duration = Duration::from_secs(10);
-/// v2 阶段 A（ServerHello/AuthResult）每步等待上限：v1 host 不认 v2 时快速降级。
-const V2_HANDSHAKE_STEP_TIMEOUT: Duration = Duration::from_millis(500);
+/// v2 阶段 A 等 ServerHello 的窗口：1.5s（relay 实测 RTT 65–82ms，500ms 在主机忙时
+/// 会误判成"对端不支持 v2"，见 LRC-001）。超时归类 Transient，不降级。
+const V2_SERVER_HELLO_WAIT: Duration = Duration::from_millis(1500);
+/// 已收到 `ServerHello.version=2` 后的认证阶段（HostProof/AuthResult）上限：
+/// spec §5.1 要求 5s；超时按 v2 断线重连，不得误降 v1。
+const V2_AUTH_STEP_TIMEOUT: Duration = Duration::from_secs(5);
 /// v2 媒体能力交换：HostCaps 300ms（沿用 v1），Host MediaCaps 500ms。
 const V2_MEDIA_CAPS_WAIT: Duration = Duration::from_millis(500);
 /// MediaFeedback 聚合/发送间隔（§5.6：20Hz）。
@@ -523,6 +576,10 @@ const V2_KEYFRAME_REQUEST_MIN: Duration = Duration::from_secs(1);
 /// 关键帧 deadline 宽限：host 按需 IDR 走 ffmpeg 重启时 capture→send 可能 >100ms，
 /// 严格 deadline 会把所有 IDR 丢掉、陷入 KeyframeRequest 循环。P 帧仍用严格 deadline。
 const V2_KEYFRAME_GRACE_MS: u32 = 500;
+/// Linux host 对 v2 补丁/ANCHOR 的最小 pacing 速率（LRC-003：默认 8Mbps，
+/// `LRC_V2_PACE_MBPS` 可在 8–20 调高）。客户端按该下界估算大帧传输预算，
+/// 否则 700KB 补丁在 8Mbps 下要 ~717ms，会被固定 deadline 误判 late_drop。
+const V2_HOST_MIN_PACE_BPS: u64 = 8_000_000;
 
 /// 在统一链路上发一条握手消息。
 fn send_link(writer: &mut LinkWriter, payload: &[u8]) -> Result<(), HandshakeError> {
@@ -597,23 +654,33 @@ fn handshake(
 
     let mut buf = Vec::with_capacity(4096);
     let server_wait = if want_v2 {
-        step_deadline(deadline, V2_HANDSHAKE_STEP_TIMEOUT)
+        step_deadline(deadline, V2_SERVER_HELLO_WAIT)
     } else {
         deadline
     };
     let server = match recv_link_msg(&mut reader, &mut buf, server_wait) {
         Ok(Some(Message::ServerHello(hello))) => hello,
+        // v1 host 不认 v2 ClientHello 时按 spec §5.1 直接回 AuthResult(reason=2) 并关闭：
+        // 这是"对端明确不支持 v2"，必须降级，不能当瞬时错误反复重试 v2。
+        Ok(Some(Message::AuthResult(auth)))
+            if want_v2 && !auth.ok && auth.reason == auth_reason::VERSION_MISMATCH =>
+        {
+            return Err(HandshakeError::Downgrade(format!(
+                "认证被拒：{}",
+                auth_reason_text(auth.reason)
+            )))
+        }
+        // 期望 ServerHello 却收到别的消息：协议异常，按瞬时失败处理，不据此降级。
         Ok(Some(other)) => {
-            let message = format!("期望 ServerHello，收到消息类型 {:#x}", other.msg_type());
-            return Err(if want_v2 {
-                HandshakeError::Downgrade(message)
-            } else {
-                HandshakeError::Transient(message)
-            });
+            return Err(HandshakeError::Transient(format!(
+                "期望 ServerHello，收到消息类型 {:#x}",
+                other.msg_type()
+            )))
         }
         Ok(None) if want_v2 => {
-            return Err(HandshakeError::Downgrade(String::from(
-                "500ms 内未收到 ServerHello",
+            return Err(HandshakeError::Transient(format!(
+                "{}ms 内未收到 ServerHello（主机忙/relay 抖动，稍后仍以 v2 重试）",
+                V2_SERVER_HELLO_WAIT.as_millis()
             )))
         }
         Ok(None) => {
@@ -621,12 +688,11 @@ fn handshake(
                 "对端在 ServerHello 之前关闭连接/超时",
             )))
         }
-        Err(e) if want_v2 => {
-            return Err(HandshakeError::Downgrade(format!(
-                "v2 握手读 ServerHello 失败：{e:?}"
+        Err(e) => {
+            return Err(HandshakeError::Transient(format!(
+                "读 ServerHello 失败：{e:?}"
             )))
         }
-        Err(e) => return Err(e),
     };
     if want_v2 {
         if server.version != PROTO_VERSION_V2 {
@@ -651,7 +717,7 @@ fn handshake(
 
     let mac = if params.grant.is_some() {
         let proof_wait = if want_v2 {
-            step_deadline(deadline, V2_HANDSHAKE_STEP_TIMEOUT)
+            step_deadline(deadline, V2_AUTH_STEP_TIMEOUT)
         } else {
             deadline
         };
@@ -674,33 +740,28 @@ fn handshake(
     )?;
 
     let auth_wait = if want_v2 {
-        step_deadline(deadline, V2_HANDSHAKE_STEP_TIMEOUT)
+        step_deadline(deadline, V2_AUTH_STEP_TIMEOUT)
     } else {
         deadline
     };
     let auth = match recv_link_msg(&mut reader, &mut buf, auth_wait) {
         Ok(Some(Message::AuthResult(result))) => result,
+        // 协议异常/读失败/超时都是瞬时问题：不降级（spec §5.1：v2 认证超时按 v2 重连）。
         Ok(Some(other)) => {
-            let message = format!("期望 AuthResult，收到消息类型 {:#x}", other.msg_type());
-            return Err(if want_v2 {
-                HandshakeError::Downgrade(message)
-            } else {
-                HandshakeError::Transient(message)
-            });
+            return Err(HandshakeError::Transient(format!(
+                "期望 AuthResult，收到消息类型 {:#x}",
+                other.msg_type()
+            )))
         }
         Ok(None) if want_v2 => {
-            return Err(HandshakeError::Downgrade(String::from(
-                "500ms 内未收到 AuthResult",
+            return Err(HandshakeError::Transient(format!(
+                "{}s 内未收到 AuthResult（按 v2 断线重连，不降级）",
+                V2_AUTH_STEP_TIMEOUT.as_secs()
             )))
         }
         Ok(None) => {
             return Err(HandshakeError::Transient(String::from(
                 "对端在 AuthResult 之前关闭连接",
-            )))
-        }
-        Err(e) if want_v2 => {
-            return Err(HandshakeError::Downgrade(format!(
-                "v2 握手读 AuthResult 失败：{e:?}"
             )))
         }
         Err(e) => return Err(e),
@@ -941,7 +1002,7 @@ fn await_v2_caps(
             }
             Ok(None) => {}
             Err(e) => {
-                return Err(HandshakeError::Downgrade(format!(
+                return Err(HandshakeError::Transient(format!(
                     "v2 能力交换读失败：{e:?}"
                 )));
             }
@@ -965,25 +1026,26 @@ fn finish_v2_handshake(
     let local_media = MediaCaps::v2_client_default();
     let hint = ContentHint::v2_default(params.display_hz, params.target_fps);
     if let Err(e) = send_link(&mut writer, &Message::ClientCaps(our_caps).encode()) {
-        return Err(HandshakeError::Downgrade(format!(
+        return Err(HandshakeError::Transient(format!(
             "v2 发送 ClientCaps 失败：{e:?}"
         )));
     }
     if let Err(e) = send_link(&mut writer, &Message::MediaCaps(local_media).encode()) {
-        return Err(HandshakeError::Downgrade(format!(
+        return Err(HandshakeError::Transient(format!(
             "v2 发送 MediaCaps 失败：{e:?}"
         )));
     }
     if let Err(e) = send_link(&mut writer, &Message::ContentHint(hint).encode()) {
-        return Err(HandshakeError::Downgrade(format!(
+        return Err(HandshakeError::Transient(format!(
             "v2 发送 ContentHint 失败：{e:?}"
         )));
     }
     let mut pending: Vec<Vec<u8>> = Vec::new();
     let (host_caps, host_media) = await_v2_caps(&mut reader, buf, deadline, &mut pending)?;
     let Some(host_media) = host_media else {
+        // spec §5.1：500ms 内缺少 Host MediaCaps = v2 媒体不可用，客户端重连 v1 一次。
         return Err(HandshakeError::Downgrade(String::from(
-            "500ms 内未收到 Host MediaCaps",
+            "500ms 内未收到 Host MediaCaps（v2 媒体初始化失败）",
         )));
     };
     match host_caps {
@@ -1008,6 +1070,7 @@ fn finish_v2_handshake(
     let host_max_fps = host_caps.map(|caps| caps.max_fps).unwrap_or(0);
     let media = match negotiate_v2_media(&local_media, &host_media, host_max_fps, &hint) {
         Ok(media) => media,
+        // spec §5.1/§5.2：媒体初始化失败必须记录原因并关闭，客户端固定重试 v1 一次。
         Err(reason) => return Err(HandshakeError::Downgrade(reason)),
     };
     let media_id = media_id_from_nonce(&server.nonce_s);
@@ -1021,6 +1084,8 @@ fn finish_v2_handshake(
         media.fec_max_pct,
         media_id
     );
+    // v2 握手成功建立：清掉上一次 v1 回退留下的"兼容模式"标记，窗口标题恢复（LRC-001）。
+    shared.set_compat_mode(false);
     Ok(HandshakeOk {
         writer,
         reader,
@@ -1346,6 +1411,9 @@ impl V2Session {
         feedback.note_target_fps(target_fps);
         let mut receiver = MediaReceiver::new(media_id, target_fps, 0);
         receiver.set_keyframe_grace_ms(V2_KEYFRAME_GRACE_MS);
+        // 补丁/ANCHOR 在 host 侧按 pacing 发送（LRC-003）：deadline 叠加按帧字节数的
+        // 传输预算；普通 P 帧/普通关键帧仍严格 deadline（见 media/recv.rs）。
+        receiver.set_min_transfer_bps(V2_HOST_MIN_PACE_BPS);
         // 临时取舍（待 host 编码延迟下降后切回 spec 的 capture_ts deadline）：当前 host
         // 视频走 ffmpeg 子进程，capture→send 的管线延迟可达 200ms+，按 capture_ts 判 deadline
         // 会把所有视频/补丁都当过期丢掉。这里改用本地首片到达时刻；会话时钟仍用于每帧 e2e
@@ -2623,6 +2691,205 @@ mod tests {
     }
 
     #[test]
+    fn v2_handshake_downgrades_when_v1_host_rejects_version_before_server_hello() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut conn = Conn::accept(&listener).unwrap();
+            let mut buf = Vec::new();
+            conn.recv(&mut buf).unwrap().unwrap();
+            let Message::ClientHello(hello) = Message::decode(&buf).unwrap() else {
+                panic!("expected client hello")
+            };
+            assert_eq!(hello.version, PROTO_VERSION_V2);
+            // v1 host 老行为：不认 v2，连 ServerHello 都不发，直接回 AuthResult(reason=2)
+            // （spec §5.1）。这属于"对端明确不支持 v2"，必须降级。
+            conn.send(
+                &Message::AuthResult(lrc_proto::AuthResult {
+                    ok: false,
+                    reason: auth_reason::VERSION_MISMATCH,
+                })
+                .encode(),
+            )
+            .unwrap();
+        });
+
+        let shared = Arc::new(Shared::new());
+        let params = test_v2_params("1234");
+        let (writer, reader) = link::from_tcp(Conn::connect(&addr.to_string()).unwrap()).unwrap();
+        let result = handshake(
+            writer,
+            reader,
+            &params,
+            &shared,
+            Some(Instant::now() + Duration::from_secs(3)),
+            "tcp",
+            true,
+        );
+        assert!(
+            matches!(result, Err(HandshakeError::Downgrade(_))),
+            "v1 host 的 AuthResult(reason=2) 必须触发降级错误，不能按瞬时失败重试 v2"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn v2_server_hello_timeout_is_transient_not_downgrade() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut conn = Conn::accept(&listener).unwrap();
+            let mut buf = Vec::new();
+            conn.recv(&mut buf).unwrap().unwrap();
+            assert!(matches!(
+                Message::decode(&buf).unwrap(),
+                Message::ClientHello(_)
+            ));
+            // 主机忙：窗口内不回 ServerHello。等客户端超时/断开后再退出。
+            std::thread::sleep(Duration::from_millis(600));
+        });
+
+        let shared = Arc::new(Shared::new());
+        let params = test_v2_params("1234");
+        let (writer, reader) = link::from_tcp(Conn::connect(&addr.to_string()).unwrap()).unwrap();
+        // 用较短的会话 deadline 注入超时，避免真的等满 1.5s。
+        let result = handshake(
+            writer,
+            reader,
+            &params,
+            &shared,
+            Some(Instant::now() + Duration::from_millis(200)),
+            "tcp",
+            true,
+        );
+        match result {
+            Err(HandshakeError::Transient(reason)) => {
+                assert!(reason.contains("ServerHello"), "reason={reason}");
+            }
+            Err(other) => panic!("ServerHello 超时必须归类 Transient，实际 {other:?}"),
+            Ok(_) => panic!("ServerHello 超时不应握手成功"),
+        }
+        assert!(!shared.compat_mode(), "瞬时超时不得置兼容模式（LRC-001）");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn v2_auth_phase_timeout_or_eof_is_transient_not_downgrade() {
+        use std::net::TcpListener;
+
+        for close_after_auth_request in [false, true] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let mut conn = Conn::accept(&listener).unwrap();
+                let mut buf = Vec::new();
+                conn.recv(&mut buf).unwrap().unwrap();
+                assert!(matches!(
+                    Message::decode(&buf).unwrap(),
+                    Message::ClientHello(_)
+                ));
+                conn.send(
+                    &Message::ServerHello(lrc_proto::ServerHello {
+                        version: PROTO_VERSION_V2,
+                        width: 640,
+                        height: 480,
+                        rotation: 0,
+                        nonce_s: [5; 16],
+                    })
+                    .encode(),
+                )
+                .unwrap();
+                conn.recv(&mut buf).unwrap().unwrap();
+                assert!(matches!(
+                    Message::decode(&buf).unwrap(),
+                    Message::AuthRequest(_)
+                ));
+                if close_after_auth_request {
+                    // 认证阶段断链：客户端只能归为 Transient，不得据此降级 v1。
+                    drop(conn);
+                } else {
+                    // 认证阶段超时：主机忙/relay 抖动，5s 内没回 AuthResult。
+                    std::thread::sleep(Duration::from_millis(700));
+                }
+            });
+
+            let shared = Arc::new(Shared::new());
+            let params = test_v2_params("1234");
+            let (writer, reader) =
+                link::from_tcp(Conn::connect(&addr.to_string()).unwrap()).unwrap();
+            // 用较短的会话 deadline 注入认证超时，避免真的等满 5s。
+            let result = handshake(
+                writer,
+                reader,
+                &params,
+                &shared,
+                Some(Instant::now() + Duration::from_millis(400)),
+                "tcp",
+                true,
+            );
+            match result {
+                Err(HandshakeError::Transient(reason)) => {
+                    assert!(!reason.is_empty(), "Transient 必须带原因");
+                }
+                Err(other) => panic!("认证阶段超时/断链必须归为 Transient，实际 {other:?}"),
+                Ok(_) => panic!("认证阶段超时/断链不应握手成功"),
+            }
+            assert!(
+                !shared.compat_mode(),
+                "认证阶段超时/断链不得置兼容模式（close={close_after_auth_request}）"
+            );
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn v2_handshake_timeouts_match_spec() {
+        // LRC-001：ServerHello 窗口 500ms → 1.5s；收到 v2 ServerHello 后认证阶段 5s（spec §5.1）。
+        assert_eq!(V2_SERVER_HELLO_WAIT, Duration::from_millis(1500));
+        assert_eq!(V2_AUTH_STEP_TIMEOUT, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn path_failure_classification_retries_v2_once_and_downgrades_only_explicitly() {
+        let transient = || HandshakeError::Transient(String::from("timeout"));
+        let downgrade = || HandshakeError::Downgrade(String::from("server v1"));
+
+        assert_eq!(
+            path_failure_action(&Err(transient()), true, false),
+            PathFailureAction::RetryV2,
+            "瞬时失败先同路径以 v2 重试一次"
+        );
+        assert_eq!(
+            path_failure_action(&Err(transient()), true, true),
+            PathFailureAction::Continue,
+            "同一路径最多重试一次 v2，避免无限重试"
+        );
+        assert_eq!(
+            path_failure_action(&Err(downgrade()), true, false),
+            PathFailureAction::DowngradeV1,
+            "只有明确不支持 v2 才降级"
+        );
+        assert_eq!(
+            path_failure_action(&Err(downgrade()), false, false),
+            PathFailureAction::Continue,
+            "已经在 v1 时不再降级"
+        );
+        assert_eq!(
+            path_failure_action(
+                &Err(HandshakeError::Terminal(String::from("auth"))),
+                true,
+                false
+            ),
+            PathFailureAction::Continue,
+            "认证失败不属于 v2 降级"
+        );
+    }
+
+    #[test]
     fn v2_handshake_negotiates_media_and_runs_session() {
         use std::net::TcpListener;
 
@@ -2707,6 +2974,8 @@ mod tests {
         });
 
         let shared = Arc::new(Shared::new());
+        // 模拟上一连接降级到 v1 留下的兼容模式标记：v2 握手成功必须复位。
+        shared.set_compat_mode(true);
         let params = test_v2_params("1234");
         let (writer, reader) = link::from_tcp(Conn::connect(&addr.to_string()).unwrap()).unwrap();
         let handshake_result = handshake(
@@ -2723,6 +2992,10 @@ mod tests {
             server_result.expect("server thread must not panic");
         }
         let handshake = handshake_result.expect("v2 handshake");
+        assert!(
+            !shared.compat_mode(),
+            "v2 握手成功建立必须清除兼容模式（LRC-001）"
+        );
         assert_eq!(handshake.version, PROTO_VERSION_V2);
         assert_eq!(handshake.media_id, media_id_from_nonce(&[9; 16]));
         let media = handshake.media.expect("v2 media negotiated");

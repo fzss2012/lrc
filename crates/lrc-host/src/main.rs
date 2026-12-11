@@ -9,33 +9,58 @@
 //!
 //! 单流点对点：同一时刻只服务一个观看者，断开后再接受下一条连接。
 
+#[cfg(windows)]
 mod audio;
+#[cfg(windows)]
 mod auth;
+#[cfg(windows)]
 mod cli;
+#[cfg(windows)]
 mod integrity;
+#[cfg(windows)]
 mod input;
+#[cfg(windows)]
 mod path;
 
+#[cfg(windows)]
 use lrc_transport::managed;
 
 /// v2 媒体纯逻辑已抽到 `lrc-media`，这里保留 `crate::media::…` 的旧路径。
+#[cfg(windows)]
 pub use lrc_media as media;
 
+#[cfg(windows)]
 mod session;
+#[cfg(windows)]
 mod stats;
+#[cfg(windows)]
 mod video;
+#[cfg(windows)]
 mod window;
 
+#[cfg(windows)]
 use std::net::TcpListener;
+#[cfg(windows)]
 use std::process::ExitCode;
+#[cfg(windows)]
 use std::time::Duration;
 
+#[cfg(windows)]
 use crate::cli::{Args, Cli};
 
+#[cfg(windows)]
 fn main() -> ExitCode {
     // 必须最先做：之后所有坐标都当物理像素处理，否则 GetCursorPos / SendInput 会被缩放
     enable_dpi_awareness();
     init_logger();
+    // 线上问题追溯：commit/构建时间由 crates/lrc-host/build.rs 在编译期注入（LRC-011）。
+    log::info!(
+        "lrc-host v{} commit={} state={} built={}",
+        env!("CARGO_PKG_VERSION"),
+        env!("LRC_GIT_COMMIT"),
+        env!("LRC_GIT_DIRTY"),
+        env!("LRC_BUILD_TIME")
+    );
 
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let env_password = std::env::var("LRC_PASSWORD").ok();
@@ -66,10 +91,12 @@ fn main() -> ExitCode {
 ///
 /// 采集和光标坐标都要求物理像素：不设的话 GetCursorInfo 拿到的是 DPI 虚拟化坐标，
 /// 多屏时 CursorPos 会错位。统一走 lrc-capture 的实现，保证全进程只设一次同一口径。
+#[cfg(windows)]
 fn enable_dpi_awareness() {
     lrc_capture::set_dpi_aware();
 }
 
+#[cfg(windows)]
 fn init_logger() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 }
@@ -77,6 +104,7 @@ fn init_logger() {
 /// 接入链路并逐条服务会话（永不返回，除非配置要求失败即退出）。
 ///
 /// 路径优先级：P2P 直连 → relay → TCP（具体取舍见 crate::path）。
+#[cfg(windows)]
 fn serve(args: &Args) -> Result<(), String> {
     // 进程完整性级别（UIPI 边界）：只读一次，进 --stats 也进日志。
     // medium = 普通用户启动 → 任务管理器/UAC 窗口点不动；high = 已提权。
@@ -178,4 +206,10 @@ fn serve(args: &Args) -> Result<(), String> {
         drop(slot);
         log::info!("第 {accepted} 条链路结束（path={path_name}），继续接入");
     }
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("lrc-host 仅支持 Windows");
+    std::process::exit(1);
 }

@@ -214,7 +214,7 @@ pub struct Shared {
     host_media_caps: Mutex<Option<MediaCaps>>,
     /// v2 协商后的媒体能力（给窗口/统计用）
     session_media: Mutex<Option<NegotiatedMedia>>,
-    /// 是否因 v2 不可用而降级到 v1（进程级，不随重连清除）
+    /// 是否因 v2 不可用而降级到 v1（由握手结果设置；断线时不清，下一次 v2 成功复位）
     compat_mode: AtomicBool,
     /// v2 会话统计
     pub v2_patch_frames: AtomicU64,
@@ -385,7 +385,7 @@ impl Shared {
         *lock_or_recover(&self.host_caps) = None;
         *lock_or_recover(&self.negotiated) = None;
         self.view_only.store(false, Ordering::Relaxed);
-        // v2 会话状态随连接走（display_hz / compat_mode 是进程级，不清）
+        // v2 会话状态随连接走；display_hz 是进程级，compat_mode 由握手结果复位，这里都不清
         self.session_version.store(0, Ordering::Relaxed);
         self.media_id.store(0, Ordering::Relaxed);
         *lock_or_recover(&self.host_media_caps) = None;
@@ -1063,12 +1063,12 @@ mod tests {
         assert_eq!(shared.decode_ms(), 4);
         assert_eq!(shared.present_ms(), 2);
 
-        // 断线清理只清会话态，保留进程级的 compat_mode / display_hz。
+        // 断线清理只清会话态；compat_mode 由下一次握手结果复位，display_hz 是配置级。
         shared.clear_session_state();
         assert_eq!(shared.session_version(), 0);
         assert!(shared.session_media().is_none());
         assert!(shared.clock_offset_us().is_none());
-        assert!(shared.compat_mode(), "降级标记是进程级");
+        assert!(shared.compat_mode(), "降级标记由握手结果复位，不由断线清理");
         assert_eq!(shared.display_hz(), 144, "刷新率是配置级");
     }
 

@@ -10,7 +10,8 @@
 //! - 分片按 index 放回；同帧所有分片的 frame_bytes/frag_count/fec_m/flags/base 必须一致；
 //! - FEC 块内单丢片用 XOR parity 恢复，双丢片整帧丢弃；
 //! - 补丁单独重组，base_frame_id 必须非 0 且等于当前基底，否则请求关键帧；
-//! - 帧 deadline = `frame_deadline_ms(fps, rtt, jitter)`；超期计入 late_drop。
+//! - 帧 deadline = `frame_deadline_ms(fps, rtt, jitter)`；补丁/ANCHOR 另加按
+//!   `frame_bytes` 的传输预算（host pacing 下界，LRC-003），超期计入 late_drop。
 
 use std::time::Instant;
 
@@ -28,6 +29,18 @@ const JITTER_ALPHA: f64 = 0.1;
 const JITTER_CAP_MS: u32 = 50;
 /// queue_ms EWMA 系数。
 const QUEUE_ALPHA: f64 = 0.2;
+/// 大帧传输预算余量：pacing 传输时间的 120% 再 +5ms（分片头/调度抖动，LRC-003）。
+const TRANSFER_BUDGET_PCT: u64 = 120;
+const TRANSFER_BUDGET_EXTRA_US: u64 = 5_000;
+
+/// 需要按 `frame_bytes` 叠加大帧传输预算的帧：补丁，以及 ANCHOR 关键帧。
+///
+/// Linux host 只对补丁/ANCHOR 做 pacing（§6.5），普通视频帧仍瞬时发送，
+/// 必须保持严格 deadline（LRC-003 验收：v2_late 不因大补丁上升）。
+fn needs_transfer_budget(kind: u8, flags: u8) -> bool {
+    kind == datagram::MEDIA_PATCH
+        || (kind == datagram::MEDIA_VIDEO && flags & packet_flags::ANCHOR != 0)
+}
 
 /// 收包重组事件。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,8 +132,8 @@ impl FrameAssembly {
         self.received == self.frag_count
     }
 
-    fn expired(&self, now_us: u64, deadline_ms: u32) -> bool {
-        now_us.saturating_sub(self.start_us) > u64::from(deadline_ms) * 1000
+    fn expired(&self, now_us: u64, deadline_us: u64) -> bool {
+        now_us.saturating_sub(self.start_us) > deadline_us
     }
 
     /// 插入一个数据分片；同帧头字段不一致 → Invalid（整帧丢弃）。
@@ -301,6 +314,9 @@ pub struct MediaReceiver {
     /// 关键帧额外宽限（毫秒）：host 侧按需 IDR 可能因编码器启动/重配晚到，
     /// 无基底时丢掉它会让客户端陷入 KeyframeRequest 循环；P 帧不受影响。
     keyframe_grace_ms: u32,
+    /// 大帧（补丁/ANCHOR）的传输预算速率（bps）：0 = 不加预算（纯逻辑默认）。
+    /// 生产路径由 net.rs 按 host pacing 下界传入（LRC-003：默认 8Mbps）。
+    min_transfer_bps: u64,
     /// deadline 是否用 capture_ts（跨机时钟）而不是本地首片到达时刻。
     /// host 编码管线延迟远大于网络 deadline 时应关掉，否则所有帧都会被判过期。
     capture_deadline: bool,
@@ -335,6 +351,7 @@ impl MediaReceiver {
             fps: fps.max(1),
             rtt_ms,
             keyframe_grace_ms: 0,
+            min_transfer_bps: 0,
             capture_deadline: true,
             late_dropped_frame: None,
             clock_offset_us: None,
@@ -459,7 +476,13 @@ impl MediaReceiver {
 
     fn start_video(&mut self, packet: &MediaPacket<'_>, now_us: u64) -> Option<ReceiverEvent> {
         let start_us = self.frame_start_us(packet.capture_ts_us, now_us);
-        if now_us.saturating_sub(start_us) > self.deadline_for(packet.is_key()) {
+        let deadline_us = self.deadline_us_for(
+            packet.is_key(),
+            packet.kind,
+            packet.flags,
+            packet.frame_bytes,
+        );
+        if now_us.saturating_sub(start_us) > deadline_us {
             return self.late_frame(packet.frame_id);
         }
         let mut assembly = FrameAssembly::new(packet, start_us, now_us);
@@ -516,7 +539,13 @@ impl MediaReceiver {
     }
 
     fn finish_video(&mut self, assembly: FrameAssembly, now_us: u64) -> Option<ReceiverEvent> {
-        if now_us.saturating_sub(assembly.start_us) > self.deadline_for(assembly.key()) {
+        let deadline_us = self.deadline_us_for(
+            assembly.key(),
+            assembly.kind,
+            assembly.flags,
+            assembly.frame_bytes,
+        );
+        if now_us.saturating_sub(assembly.start_us) > deadline_us {
             self.late_drop = self.late_drop.saturating_add(1);
             return Some(ReceiverEvent::LateDrop {
                 frame_id: assembly.frame_id,
@@ -555,7 +584,9 @@ impl MediaReceiver {
             return self.feed_patch(index, packet);
         }
         let start_us = self.frame_start_us(packet.capture_ts_us, now_us);
-        if now_us.saturating_sub(start_us) > self.deadline_us() {
+        let deadline_us =
+            self.deadline_us_for(false, packet.kind, packet.flags, packet.frame_bytes);
+        if now_us.saturating_sub(start_us) > deadline_us {
             return self.late_frame(packet.frame_id);
         }
         if self.patches.len() >= MAX_PENDING_PATCHES {
@@ -774,17 +805,18 @@ impl MediaReceiver {
     }
 
     fn expire(&mut self, now_us: u64) -> Vec<ReceiverEvent> {
-        let deadline_ms = self.deadline_ms();
         let mut events = Vec::new();
-        // 关键帧用宽限 deadline：按需 IDR 可能因 host 编码器启动晚到。
+        // 关键帧用宽限 deadline：按需 IDR 可能因 host 编码器启动晚到；
+        // 补丁/ANCHOR 另加按帧字节数的传输预算（LRC-003）。
         if self.video.as_ref().is_some_and(|assembly| {
             assembly.expired(
                 now_us,
-                deadline_ms.saturating_add(if assembly.key() {
-                    self.keyframe_grace_ms
-                } else {
-                    0
-                }),
+                self.deadline_us_for(
+                    assembly.key(),
+                    assembly.kind,
+                    assembly.flags,
+                    assembly.frame_bytes,
+                ),
             )
         }) {
             if let Some(assembly) = self.video.take() {
@@ -797,11 +829,12 @@ impl MediaReceiver {
         if self.held_key.as_ref().is_some_and(|assembly| {
             assembly.expired(
                 now_us,
-                deadline_ms.saturating_add(if assembly.key() {
-                    self.keyframe_grace_ms
-                } else {
-                    0
-                }),
+                self.deadline_us_for(
+                    assembly.key(),
+                    assembly.kind,
+                    assembly.flags,
+                    assembly.frame_bytes,
+                ),
             )
         }) {
             if let Some(assembly) = self.held_key.take() {
@@ -813,7 +846,19 @@ impl MediaReceiver {
         }
         let mut index = 0;
         while index < self.patches.len() {
-            if self.patches[index].expired(now_us, deadline_ms) {
+            let expired = {
+                let assembly = &self.patches[index];
+                assembly.expired(
+                    now_us,
+                    self.deadline_us_for(
+                        assembly.key(),
+                        assembly.kind,
+                        assembly.flags,
+                        assembly.frame_bytes,
+                    ),
+                )
+            };
+            if expired {
                 let assembly = self.patches.remove(index);
                 self.late_drop = self.late_drop.saturating_add(1);
                 events.push(ReceiverEvent::LateDrop {
@@ -853,18 +898,35 @@ impl MediaReceiver {
         now_us
     }
 
-    fn deadline_us(&self) -> u64 {
-        u64::from(self.deadline_ms()) * 1000
+    /// 大帧（补丁/ANCHOR）的传输预算（微秒）：`frame_bytes*8 / min_transfer_bps`，
+    /// 另加 20% + 5ms 余量；未配置速率（0）时返回 0。
+    ///
+    /// 预算只按帧字节数算一次、叠加到有效 deadline 上，不参与起点选择：
+    /// `capture_deadline=false` 时起点是首片到达，预算覆盖后续 pacing 传输，不会重复叠加。
+    fn transfer_budget_us(&self, frame_bytes: u32) -> u64 {
+        if self.min_transfer_bps == 0 {
+            return 0;
+        }
+        // frame_bytes 协议上限 8MiB，frame_bytes*8*1e6 远小于 u64 上限；全部饱和运算防溢出。
+        let bits = u64::from(frame_bytes).saturating_mul(8);
+        let base_us = bits.saturating_mul(1_000_000) / self.min_transfer_bps;
+        base_us.saturating_mul(TRANSFER_BUDGET_PCT) / 100 + TRANSFER_BUDGET_EXTRA_US
     }
 
-    /// 关键帧额外宽限（无基底/恢复时仍值得应用），P 帧保持严格 deadline。
-    fn deadline_for(&self, key: bool) -> u64 {
-        let ms = if key {
-            self.deadline_ms().saturating_add(self.keyframe_grace_ms)
+    /// 帧的有效 deadline（微秒）：基础 deadline + 关键帧宽限 + 大帧传输预算。
+    ///
+    /// 只有补丁和 ANCHOR 关键帧享受传输预算；普通 P 帧/普通关键帧仍用严格 deadline。
+    fn deadline_us_for(&self, key: bool, kind: u8, flags: u8, frame_bytes: u32) -> u64 {
+        let mut ms = self.deadline_ms();
+        if key {
+            ms = ms.saturating_add(self.keyframe_grace_ms);
+        }
+        let deadline_us = u64::from(ms).saturating_mul(1_000);
+        if needs_transfer_budget(kind, flags) {
+            deadline_us.saturating_add(self.transfer_budget_us(frame_bytes))
         } else {
-            self.deadline_ms()
-        };
-        u64::from(ms) * 1000
+            deadline_us
+        }
     }
 
     // ------------------------------------------------------------ 公共状态/统计
@@ -907,6 +969,19 @@ impl MediaReceiver {
     /// 关键帧额外宽限（毫秒）：0 = 严格 deadline（默认，保持纯逻辑单测语义）。
     pub fn set_keyframe_grace_ms(&mut self, grace_ms: u32) {
         self.keyframe_grace_ms = grace_ms;
+    }
+
+    /// 大帧（补丁/ANCHOR）传输预算的最小 pacing 速率（bps）；0 = 关闭（纯逻辑默认）。
+    ///
+    /// host 侧对补丁/ANCHOR 按不低于该速率 pacing（LRC-003：默认 8Mbps，
+    /// `LRC_V2_PACE_MBPS` 可调 8–20）。deadline 需叠加传输时间，
+    /// 否则 700KB 补丁在 8Mbps 下要 ~717ms，会被误判 late_drop。
+    pub fn set_min_transfer_bps(&mut self, bps: u64) {
+        self.min_transfer_bps = bps;
+    }
+
+    pub fn min_transfer_bps(&self) -> u64 {
+        self.min_transfer_bps
     }
 
     /// deadline 基准：true = capture_ts 换算到 client 域（规范默认）；
@@ -1078,6 +1153,24 @@ mod tests {
                 .expect("encode patch")
             })
             .collect()
+    }
+
+    /// 大帧测试尺寸：700KB（8Mbps pacing 下 ~717ms 传完）。
+    const LARGE_FRAME_BYTES: usize = 700 * 1024;
+
+    /// 按 pacing 节奏推入一帧：除最后一片外按 `step_us` 间隔到达，最后一片在 `complete_us`。
+    fn push_paced_frame(
+        receiver: &mut MediaReceiver,
+        packets: &[Vec<u8>],
+        start_us: u64,
+        step_us: u64,
+        complete_us: u64,
+    ) -> Vec<ReceiverEvent> {
+        let (last, head) = packets.split_last().expect("non-empty frame");
+        for (index, packet) in head.iter().enumerate() {
+            receiver.push_datagram_at(packet, start_us + index as u64 * step_us);
+        }
+        receiver.push_datagram_at(last, complete_us)
     }
 
     fn fec_datagrams(frame_id: u32, payload: &[u8], fec_m: u16) -> Vec<Vec<u8>> {
@@ -1386,6 +1479,204 @@ mod tests {
             fresh.push_datagram_at(&p_packets[0], 1_200_000),
             vec![ReceiverEvent::LateDrop { frame_id: 61 }]
         );
+    }
+
+    #[test]
+    fn large_patch_gets_pacing_transfer_budget() {
+        let blob = payload_of(LARGE_FRAME_BYTES);
+        let packets = patch_datagrams(300, 100, &blob);
+        let mut receiver = MediaReceiver::new(MEDIA_ID, 60, 20);
+        receiver.set_clock_offset(Some(0));
+        receiver.set_base_frame_id(100);
+        receiver.set_min_transfer_bps(8_000_000);
+        // 716800B × 8 / 8Mbps = 716.8ms，+20% +5ms = 865.16ms 传输预算。
+        assert_eq!(
+            receiver.transfer_budget_us(LARGE_FRAME_BYTES as u32),
+            865_160
+        );
+        // capture_ts=1s；700KB 在 8Mbps 下 ~717ms 才传完，固定 50ms deadline 必然误判，
+        // 叠加传输预算后必须接受（LRC-003 验收：v2_late 不因大补丁上升）。
+        let events = push_paced_frame(&mut receiver, &packets, 1_000_000, 100, 1_717_000);
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                ReceiverEvent::AssembledPatch {
+                    frame_id: 300,
+                    blob: got,
+                    ..
+                } if got == &blob
+            )),
+            "700KB 补丁在 ~717ms 收齐必须接受：{events:?}"
+        );
+        assert_eq!(receiver.late_drop(), 0);
+        assert_eq!(receiver.patch_frames(), 1);
+    }
+
+    #[test]
+    fn patch_beyond_deadline_plus_budget_is_late_drop() {
+        let blob = payload_of(LARGE_FRAME_BYTES);
+        let packets = patch_datagrams(301, 100, &blob);
+        let mut receiver = MediaReceiver::new(MEDIA_ID, 60, 20);
+        receiver.set_clock_offset(Some(0));
+        receiver.set_base_frame_id(100);
+        receiver.set_min_transfer_bps(8_000_000);
+        // deadline 50ms + 预算 865.16ms = 915.16ms；1.2s 后才收齐必须丢。
+        let events = push_paced_frame(&mut receiver, &packets, 1_000_000, 100, 2_200_000);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ReceiverEvent::LateDrop { frame_id: 301 })),
+            "超过 deadline+预算必须 LateDrop：{events:?}"
+        );
+        assert_eq!(receiver.patch_frames(), 0);
+    }
+
+    #[test]
+    fn large_p_frame_stays_on_strict_deadline() {
+        let payload = payload_of(LARGE_FRAME_BYTES);
+        let packets = video_datagrams(400, 0, &payload, 0);
+        let mut receiver = MediaReceiver::new(MEDIA_ID, 60, 20);
+        receiver.set_clock_offset(Some(0));
+        receiver.set_keyframe_grace_ms(500);
+        receiver.set_min_transfer_bps(8_000_000);
+        // 与补丁相同的 717ms 收齐：普通 P 帧没有传输预算，仍按严格 deadline 丢弃。
+        let events = push_paced_frame(&mut receiver, &packets, 1_000_000, 10, 1_717_000);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ReceiverEvent::LateDrop { frame_id: 400 })),
+            "普通大 P 帧不得因预算被放宽：{events:?}"
+        );
+        assert_eq!(receiver.recv_frames(), 0);
+        assert_eq!(receiver.late_drop(), 1);
+    }
+
+    #[test]
+    fn anchor_keyframe_gets_grace_plus_transfer_budget() {
+        let payload = payload_of(LARGE_FRAME_BYTES);
+        let flags = packet_flags::KEY | packet_flags::ANCHOR;
+        let packets = video_datagrams(500, flags, &payload, 0);
+        let mut receiver = MediaReceiver::new(MEDIA_ID, 60, 20);
+        receiver.set_clock_offset(Some(0));
+        receiver.set_keyframe_grace_ms(500);
+        receiver.set_min_transfer_bps(8_000_000);
+        // 50ms deadline + 500ms 宽限 = 550ms，没有预算时 717ms 会丢；叠加 865ms 预算后接受。
+        let events = push_paced_frame(&mut receiver, &packets, 1_000_000, 100, 1_717_000);
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                ReceiverEvent::CompletedVideo {
+                    frame_id: 500,
+                    key: true,
+                    anchor: true,
+                    ..
+                }
+            )),
+            "ANCHOR 关键帧必须享受 宽限+传输预算：{events:?}"
+        );
+        assert_eq!(receiver.recv_frames(), 1);
+
+        // 对照：同样 717ms 收齐的 ANCHOR，关闭预算后应被 550ms 的有效 deadline 丢掉。
+        let mut no_budget = MediaReceiver::new(MEDIA_ID, 60, 20);
+        no_budget.set_clock_offset(Some(0));
+        no_budget.set_keyframe_grace_ms(500);
+        let events = push_paced_frame(&mut no_budget, &packets, 1_000_000, 100, 1_717_000);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ReceiverEvent::LateDrop { frame_id: 500 })),
+            "无传输预算时 717ms 的 ANCHOR 应被丢弃：{events:?}"
+        );
+        assert_eq!(no_budget.recv_frames(), 0);
+    }
+
+    #[test]
+    fn arrival_based_patch_deadline_adds_budget_once() {
+        let blob = payload_of(LARGE_FRAME_BYTES);
+        let packets = patch_datagrams(302, 100, &blob);
+        // capture_deadline=false：起点是首片到达（无 capture_ts 校准），
+        // 预算只加在有效 deadline 上、不重复：首片 0ms 到、最后一片 717ms 到仍应接受。
+        let mut receiver = MediaReceiver::new(MEDIA_ID, 60, 20);
+        receiver.set_capture_deadline(false);
+        receiver.set_base_frame_id(100);
+        receiver.set_min_transfer_bps(8_000_000);
+        let events = push_paced_frame(&mut receiver, &packets, 0, 100, 717_000);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ReceiverEvent::AssembledPatch { frame_id: 302, .. })),
+            "首片到达起点的预算模式必须接受 717ms 的 700KB 补丁：{events:?}"
+        );
+        assert_eq!(receiver.patch_frames(), 1);
+
+        // 对照：1.2s 收齐超过 50ms+865ms 预算，仍必须丢。
+        let mut late = MediaReceiver::new(MEDIA_ID, 60, 20);
+        late.set_capture_deadline(false);
+        late.set_base_frame_id(100);
+        late.set_min_transfer_bps(8_000_000);
+        let events = push_paced_frame(&mut late, &packets, 0, 100, 1_200_000);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ReceiverEvent::LateDrop { frame_id: 302 })),
+            "超过 deadline+预算仍必须丢：{events:?}"
+        );
+        assert_eq!(late.patch_frames(), 0);
+    }
+
+    #[test]
+    fn transfer_budget_is_saturating_and_only_for_large_frames() {
+        let mut receiver = MediaReceiver::new(MEDIA_ID, 60, 20);
+        assert_eq!(
+            receiver.transfer_budget_us(LARGE_FRAME_BYTES as u32),
+            0,
+            "未配置 pacing 速率时不加预算（纯逻辑默认）"
+        );
+        receiver.set_min_transfer_bps(8_000_000);
+        assert_eq!(
+            receiver.transfer_budget_us(LARGE_FRAME_BYTES as u32),
+            865_160
+        );
+        assert_eq!(receiver.min_transfer_bps(), 8_000_000);
+        let base = u64::from(receiver.deadline_ms()) * 1_000;
+        let large = LARGE_FRAME_BYTES as u32;
+        // 普通 P 帧/普通关键帧不加预算；补丁/ANCHOR 加预算。
+        assert_eq!(
+            receiver.deadline_us_for(false, datagram::MEDIA_VIDEO, 0, large),
+            base
+        );
+        assert_eq!(
+            receiver.deadline_us_for(true, datagram::MEDIA_VIDEO, packet_flags::KEY, large),
+            base
+        );
+        assert_eq!(
+            receiver.deadline_us_for(false, datagram::MEDIA_PATCH, 0, large),
+            base + 865_160
+        );
+        assert_eq!(
+            receiver.deadline_us_for(
+                true,
+                datagram::MEDIA_VIDEO,
+                packet_flags::KEY | packet_flags::ANCHOR,
+                large
+            ),
+            base + 865_160
+        );
+        // 关键帧宽限与传输预算叠加。
+        receiver.set_keyframe_grace_ms(500);
+        assert_eq!(
+            receiver.deadline_us_for(
+                true,
+                datagram::MEDIA_VIDEO,
+                packet_flags::KEY | packet_flags::ANCHOR,
+                large
+            ),
+            base + 500_000 + 865_160
+        );
+        // 溢出安全：非法超大 frame_bytes / 极大速率都不 panic。
+        assert!(receiver.transfer_budget_us(u32::MAX) > 0);
+        receiver.set_min_transfer_bps(u64::MAX);
+        assert_eq!(receiver.transfer_budget_us(large), 5_000);
     }
 
     #[test]

@@ -118,8 +118,9 @@ ssh -F C:\Users\sss\.ssh\lrc-ssh-config -N -L 7800:127.0.0.1:7800 yanfa2   # 本
 
 | 项 | 值 |
 |---|---|
-| 源码目录 | `~/lrc-build`（**不是 git 仓库**，是同步过去的源码快照） |
+| 源码目录 | `~/lrc-build`：**git 工作树**（`origin/feat/linux-v2`；`target/` 保留构建缓存） |
 | 构建脚本 | `~/build.sh` |
+| 部署脚本 | `scripts/deploy-yanfa2.sh`（仓库内；备份→安装→重启→写 deploy.log 一次完成） |
 | 工具链 | cargo / rustc 1.99.1，位于 `~/.cargo/bin`（非登录 shell 不在 PATH） |
 
 `~/build.sh` 做了两件必要的事：
@@ -136,20 +137,26 @@ exec cargo "$@"
 
 **不要在这台机器上直接跑 `cargo`**：会命中代理配置，或者找不到工具链。
 
-### 5.1 同步源码
+### 5.1 同步源码（git 工作树）
 
-从 Windows 开发机同步（排除构建产物）：
+`~/lrc-build` 已是 git 工作树（`origin/feat/linux-v2`）。不要再 rsync 覆盖：无法追溯的
+tar 快照正是 LRC-011 的根因。升级源码：
 
-```powershell
-# 在 D:\lrc 下执行
-rsync -az --delete \
-  --exclude target --exclude .git --exclude dist --exclude captures \
-  --exclude .dsh-tmp \
-  -e "ssh -F C:\Users\sss\.ssh\lrc-ssh-config" \
-  ./ yanfa2:~/lrc-build/
+```bash
+cd ~/lrc-build
+git fetch --prune origin
+git checkout --force --detach origin/feat/linux-v2   # 或任意 commit/tag
+git status --porcelain                              # 必须为空
+git rev-parse HEAD                                  # 部署日志会记录
 ```
 
-> 没有 rsync 时用 `scp -r` 或 `git bundle`；关键是**不要覆盖 `~/lrc/bin`**。
+从 Windows 开发机（源码必须已 push 到 origin）：
+
+```powershell
+ssh -F C:\Users\sss\.ssh\lrc-ssh-config yanfa2 "cd ~/lrc-build && git fetch --prune origin && git checkout --force --detach origin/feat/linux-v2"
+```
+
+> 旧 tar 快照与 `~/mxx/lrc` 旁支的处理见 §5.3；`~/lrc/bin` 永远不跟随源码同步。
 
 ### 5.2 构建
 
@@ -160,23 +167,55 @@ rsync -az --delete \
 
 产物在 `~/lrc-build/target/release/`。
 
+### 5.3 可追溯与可复现构建
+
+- **构建信息注入**：`crates/lrc-host/build.rs` 与 `crates/lrc-linux/build.rs` 在编译期写入
+  `LRC_GIT_COMMIT` / `LRC_GIT_DIRTY` / `LRC_BUILD_TIME`（若设置 `SOURCE_DATE_EPOCH` 则优先用它）。
+  host 启动日志会打印 `lrc-host-linux <version> commit=<sha> state=clean|dirty built=<UTC>`；
+  `strings ~/lrc/bin/lrc-host-linux.real | grep commit=` 也能核对。
+- **部署流水**：`scripts/deploy-yanfa2.sh` 会把 `commit / dirty / sha256 / built / ref` 追加到
+  `~/lrc/bin/deploy.log`；回滚用同一脚本（`--rollback`），不再手工 `cp`。
+- **复现同一 sha256**：同一 commit + 同一工具链 + 同一 `~/lrc-build` 路径下，固定
+  `SOURCE_DATE_EPOCH=`commit 时间` 构建两次应一致：
+
+  ```bash
+  cd ~/lrc-build
+  export SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)
+  rm -rf /tmp/lrc-repro-a /tmp/lrc-repro-b
+  CARGO_TARGET_DIR=/tmp/lrc-repro-a ~/build.sh build --release -p lrc-linux --bin lrc-host-linux
+  CARGO_TARGET_DIR=/tmp/lrc-repro-b ~/build.sh build --release -p lrc-linux --bin lrc-host-linux
+  sha256sum /tmp/lrc-repro-a/release/lrc-host-linux /tmp/lrc-repro-b/release/lrc-host-linux
+  ```
+
+  > release 带 `debug=1`，二进制内嵌源码**路径**；跨路径/跨工具链不保证逐字节相同。
+  > 15:04 部署的 v2 二进制早于本机制（无 commit/build 字段），其源码快照已归档在
+  > `~/lrc-build-snapshot-20261211.tgz` 与 `~/lrc-build.snapshot-20261211/`（不含 target）。
+- **旁支仓库**：`~/mxx/lrc` 是另一份开发 checkout（`master`，比 `origin/feat/linux-v2`
+  多 9 个未推送提交，含 Linux 控制端 v2 / 补丁重发 / CC 码率等）。已归档
+  `~/yanfa2-master-20261211.bundle`；这些提交**不在** `~/lrc-build` 里，部署前需先 push/merge 到 origin。
+
 ## 6. 部署与回滚
 
+推荐用仓库内脚本（在 yanfa2 上执行；只替换 `.real`，包装脚本不动）：
+
 ```bash
-cd ~/lrc/bin
-
-# 1) 备份当前二进制
-cp -a lrc-host-linux.real lrc-host-linux.real.bak-$(date +%Y%m%d-%H%M)
-
-# 2) 替换（只换 .real，包装脚本不动）
-install -m 755 ~/lrc-build/target/release/lrc-host-linux lrc-host-linux.real
-
-# 3) 重启面板（会连带重启 managed host）
-systemctl --user restart 'app-lrc\x2dpanel\x2dlinux@autostart.service'
-# 或者在面板里「退出程序」再从应用菜单打开
+cd ~/lrc-build
+bash scripts/deploy-yanfa2.sh --ref origin/feat/linux-v2   # fetch → 构建 → 备份 → 安装 → 重启
+bash scripts/deploy-yanfa2.sh --rollback                   # 回到最近一次 .bak-*
+bash scripts/deploy-yanfa2.sh --rollback ~/lrc/bin/lrc-host-linux.real.bak-YYYYmmdd-HHMMSS
 ```
 
-回滚：
+从 Windows 开发机：
+
+```powershell
+pwsh -File scripts/remote/deploy-yanfa2.ps1 -Ref origin/feat/linux-v2
+pwsh -File scripts/remote/deploy-yanfa2.ps1 -Rollback
+```
+
+脚本会打印并记录 commit / 构建时间 / 前后 sha256；`--repro` 用 commit 时间作为
+`SOURCE_DATE_EPOCH`，`--no-restart` 只换二进制不重启面板。
+
+手动回退（脚本不可用时）：
 
 ```bash
 cd ~/lrc/bin
@@ -206,6 +245,7 @@ tail -n 30 ~/lrc/host-debug.log
 日志里一次成功会话应有的关键字：
 
 ```
+lrc-host-linux <版本> commit=<git sha> state=clean|dirty built=<UTC>   # 启动首行（LRC-011）
 lrc-host-linux 监听 TCP 127.0.0.1:7800
 P2P 打开：信令 118.24.79.47:7801，房间 <room>，模式 auto
 --monitor DP-1 → DP-1 1920x1080+0+0 (primary)
@@ -231,17 +271,17 @@ Windows 面板连接后窗口标题就是 **`yanfa2`**（不再有「兼容模�
 - v2 分支：`enter_v2` → 发 Host `MediaCaps` → 500ms/300ms 窗口收 ClientCaps（回 `HostCaps`）
   /MediaCaps/ContentHint → 协商 H.264 + 补丁层；窗口内到达的 Input/Ping/剪贴板会排队，不丢。
 - 媒体：视频 AU → MediaPacket(0x81)+FEC(0x83)；块模式 → 补丁(0x82)+ANCHOR 基底；
-  客户端 feedback(0x84) 驱动锚点确认、CC（仅 UDP 视频态）、FEC 比例。
+  客户端 feedback(0x84) 驱动锚点确认、CC（仅 UDP 视频态）、FEC 比例；PATCH 态 FEC 单独自适应，
+  补丁按 dirty_pending 每 100ms 重发未确认快照，补丁/ANCHOR 大帧按 8Mbps（可配）pacing。
 - v1 兼容：`negotiated==1` 时所有 v2 分支不进入，线上字节与旧版一致。
 
 ### 8.2 再次升级的步骤（同步源码 → 构建 → 部署）
 
-1. 开发机：`cargo check -p lrc-linux --all-targets`、`cargo test -p lrc-linux`。
-2. 打包同步：`tar -cf /tmp/src.tar Cargo.toml Cargo.lock crates spec docs scripts`
-   → `scp` 到 yanfa2 → 在 `~/lrc-build` 里 `tar -xf`（**不要覆盖 `~/lrc/bin`**）。
-3. 构建：`~/build.sh build --release -p lrc-linux`。
-4. 部署：备份 `lrc-host-linux.real` → `install -m 755` 新二进制 → 重启面板（§6）。
-5. 验收：§7；另确认 `--managed` 可用（新二进制必须支持，否则面板拉不起来）。
+1. 开发机：`cargo check -p lrc-linux --all-targets`、`cargo test -p lrc-linux`，提交并 push。
+2. yanfa2：`cd ~/lrc-build && git fetch --prune origin`（源码走 git，不再 tar/scp 覆盖）。
+3. 构建+部署：`bash scripts/deploy-yanfa2.sh --ref origin/feat/linux-v2`
+   （fetch、构建、备份、安装、重启面板、写 deploy.log 一次完成；见 §6）。
+4. 验收：§7；另确认启动日志首行 `commit=… state=… built=…` 与会话 `proto=2`。
 
 > 回滚随时可用：`~/lrc/bin/lrc-host-linux.real.bak-*` + §6 的回滚命令。
 > 已确认可用的回滚点：`lrc-host-linux.real.bak-20261211-1504`（v1 managed）、
@@ -253,11 +293,12 @@ Windows 面板连接后窗口标题就是 **`yanfa2`**（不再有「兼容模�
 
 **已知限制（v2 on yanfa2）**
 
-- 运行中切显示/窗口模式、采集尺寸变化会结束 v2 会话（客户端回退 v1）；窗口模式 v2 暂未接。
+- 运行中切显示/窗口模式、采集尺寸变化会结束 v2 会话（客户端回退 v1）；窗口模式 v2 暂未接（LRC-008 待定）。
 - v2 只用 H.264；`--video off` 时 v2 会话关闭。
-- CC 的 target/step 只记日志（不重启编码器、不调分辨率）；FEC 比例会跟随反馈。
-- 补丁模式若遇到大片变化会切视频，来回切换时会重新发 ANCHOR（正常现象，偶有 1-2 帧停顿）。
-- 补丁丢包没有 dirty_pending 重发，靠下一次像素变化或客户端 `KeyframeRequest` 恢复。
+- **Linux CC 只控 FEC（LRC-010 决策）**：`target_bps`/`step` 只记日志，不改编码码率/分辨率；PATCH 态 FEC 从 10% 起，按 feedback 丢包升高、无丢包约 3s 后回落（下限 5%，上限 `min(fec_max,50)`）。
+- 补丁/ANCHOR 发送按 8Mbps 摊开；`LRC_V2_PACE_MBPS=8..20` 可调（默认 8）。普通视频帧不 pacing。
+- PATCH dirty_pending：补丁每 100ms 重发完整未确认快照；ANCHOR 未确认会重发（最多 4 次）后才结束会话。
+- Windows 客户端的 v2 降级只针对「对端明确不支持 / 媒体初始化失败」，瞬时超时继续 v2；Linux 控制端仍是 v1（LRC-006 待定）。
 
 ## 9. 排障
 
@@ -295,6 +336,6 @@ DISPLAY=:1 xrandr --query
 
 - [LINUX.md](LINUX.md)：Linux 平台实现（采集/输入/光标）与通用部署
 - [../spec/PROTOCOL.md](../spec/PROTOCOL.md)：线格式与握手
-- [../spec/REALTIME-MEDIA.md](../spec/REALTIME-MEDIA.md)：v2 媒体管线（yanfa2 尚未启用）
+- [../spec/REALTIME-MEDIA.md](../spec/REALTIME-MEDIA.md)：v2 媒体管线与实现状态（yanfa2 已启用）
 - [VPS-DEPLOY.md](VPS-DEPLOY.md)：relay 所在 VPS 的部署与路由规则
 - [PERSONAL-DIRECTORY-DEPLOY.md](PERSONAL-DIRECTORY-DEPLOY.md)：账号/个人目录模式

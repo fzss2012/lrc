@@ -7,11 +7,15 @@
 //! 环境变量 `LRC_SMOKE_SECS`（默认 15）限制最长运行时间；收到 WM_DELETE_WINDOW
 //! 或 Esc 立即退出。正式面板的绘制在 panel.rs/text.rs，这里只做窗口冒烟。
 
+#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
 use lrc_panel_linux::draw::Color;
+#[cfg(target_os = "linux")]
 use lrc_panel_linux::window::{Event, Key, Window, WindowConfig};
 
+#[cfg(target_os = "linux")]
 fn main() -> Result<(), String> {
     let run_secs = std::env::var("LRC_SMOKE_SECS")
         .ok()
@@ -47,7 +51,13 @@ fn main() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(target_os = "linux"))]
+fn main() {
+    eprintln!("window_smoke 仅支持 Linux");
+}
+
 /// 画一屏测试图：底色 + 矩形 + 圆角 + 描边 + 圆 + 半透明 + alpha 掩码。
+#[cfg(target_os = "linux")]
 fn draw(window: &mut Window) -> Result<(), String> {
     {
         let mut canvas = window.canvas();

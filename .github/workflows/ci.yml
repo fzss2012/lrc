@@ -3,7 +3,9 @@
 # 设计取舍：
 # - 依赖 windows crate 的 crate（lrc-host/lrc-client/lrc-capture/lrc-render/lrc-panel/
 #   lrc-supervisor/lrc-audio/lrc-bench）只在 Windows leg 上跑：它们是 Windows 桌面端实现；
-#   Ubuntu leg 只覆盖三端共享的协议/传输/一致性核心（lrc-proto/lrc-transport/lrc-conformance）。
+#   Ubuntu leg 现在会 `cargo check --workspace`：这些 crate 在非 Windows 上编译为空壳
+#   （windows 依赖在 target.'cfg(windows)' 下，bin 有非 Windows 占位 main），同时覆盖
+#   Linux 媒体/补丁核心（lrc-media/lrc-linux）的测试。
 # - 窗口模式真实桌面验收（C1–C7 + 老客户端兼容）依赖交互式桌面，放在 self-hosted
 #   Windows runner（变量 WINDOWS_DESKTOP_RUNNER=true 时才跑），托管 runner 只跑 cargo test。
 # - Harmony 工具链（DevEco/hvigor）不在托管 runner 上，见 harmony-nightly.yml。
@@ -35,20 +37,26 @@ jobs:
       - name: cargo fmt --check（提示，不阻塞）
         continue-on-error: true
         run: cargo fmt --all -- --check
+      - name: cargo check --workspace --all-targets（含 example/probe bin）
+        run: cargo check --workspace --all-targets
       - name: cargo test --workspace
         run: cargo test --workspace
       - name: conformance（读取 spec/vectors）
         run: cargo run -p lrc-conformance -- verify --dir spec/vectors
 
   rust-ubuntu:
-    name: Rust（Ubuntu：共享协议/传输/一致性核心）
+    name: Rust（Ubuntu：全量 workspace + 跨平台/Linux 测试）
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: cargo test（跨平台 crate）
-        run: cargo test -p lrc-proto -p lrc-transport -p lrc-conformance
+      # LRC-005 门槛：Windows-only crate 必须在非 Windows 上编译成空壳，而不是因
+      # windows-future/IMarshal 之类的问题让 Linux workspace 整体不可检查。
+      - name: cargo check --workspace
+        run: cargo check --workspace
+      - name: cargo test（跨平台 crate + Linux 媒体/补丁核心）
+        run: cargo test -p lrc-proto -p lrc-transport -p lrc-conformance -p lrc-media -p lrc-linux
       - name: conformance（读取 spec/vectors）
         run: cargo run -p lrc-conformance -- verify --dir spec/vectors
 

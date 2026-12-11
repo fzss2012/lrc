@@ -5,6 +5,7 @@
 //! M1 实现取向：backbuffer 尺寸 = 被控端分辨率，每帧把「完整桌面纹理」CopyResource 到
 //! backbuffer 再由 DWM 缩放到窗口。这样不需要编译 HLSL（也就不需要 d3dcompiler/fxc feature），
 //! 且块更新只走 UpdateSubresource + D3D11_BOX，没有额外全屏 blit。
+#![cfg(windows)]
 
 use std::fmt;
 

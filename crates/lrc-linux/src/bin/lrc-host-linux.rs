@@ -23,6 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, Mac};
 use lrc_codec::frame::{pixel_offset, BlockEncoder, BlockFrame, EncodedBlock};
+use lrc_media::patch::{DirtyTracker, PATCH_RESEND_MS};
 use lrc_media::sender::FrameSender;
 use lrc_proto::media::{
     clock_sync_kind, datagram, encode_patch_blob, frame_id_cmp, keyframe_reason,
@@ -38,7 +39,7 @@ use lrc_proto::{
 use lrc_transport::account::{self, Role};
 use lrc_transport::link::{self, LinkPacket, LinkReader, LinkWriter};
 use lrc_transport::managed::{self, Managed};
-use lrc_udp::media::{Cc, CcConfig, CcDecision, FeedbackInbox};
+use lrc_udp::media::{Cc, CcConfig, CcDecision, FeedbackInbox, Pacer};
 use lrc_window::{RectI, WindowHost};
 use lrc_udp::UdpConn;
 use lrc_video::{FfmpegEncoder, VideoEncoder};
@@ -75,8 +76,12 @@ const PUNCH_TIMEOUT: Duration = Duration::from_secs(2);
 /// v2 会话：等客户端 MediaCaps（500ms）与 ContentHint（300ms）的上限（spec §5.1）。
 const V2_MEDIA_CAPS_WAIT: Duration = Duration::from_millis(500);
 const V2_CONTENT_HINT_WAIT: Duration = Duration::from_millis(300);
-/// v2 ANCHOR 已发出但 feedback 迟迟不确认时的兜底等待；超时后先按已发送基底继续补丁。
-const V2_ANCHOR_CONFIRM_TIMEOUT: Duration = Duration::from_secs(2);
+/// ANCHOR 确认窗口下限（§6.4：500ms 未确认视为丢包，必须重发锚点，不得提前开补丁）。
+const V2_ANCHOR_CONFIRM_MIN_US: u64 = 500_000;
+/// ANCHOR 确认窗口在 pacing 传输时间之外的余量（客户端重组/解码/feedback 周期 + RTT）。
+const V2_ANCHOR_CONFIRM_MARGIN_US: u64 = 400_000;
+/// 单轮 ANCHOR 最多发送次数（含首发）；仍未确认则结束会话（客户端回退 v1）。
+const V2_ANCHOR_MAX_ATTEMPTS: u32 = 4;
 /// ANCHOR 确认后等 100ms 再发补丁：给客户端留出锚点解码/基底切换时间。
 const V2_PATCH_START_DELAY: Duration = Duration::from_millis(100);
 /// 等编码器产出 ANCHOR 的上限；超时结束会话（客户端会回退 v1）。
@@ -86,6 +91,33 @@ const V2_BASE_QP: u8 = 26;
 const V2_MAX_QP: u8 = 40;
 /// v2 端点在 v1 Caps 里报的真实帧率下限（§5.1：≥60，除非硬件上限更低）。
 const V2_ADVERTISED_MIN_FPS: u32 = 60;
+
+/// v2 补丁 / ANCHOR keyframe 的 pacing 预算（§6.5；与 Windows host 一致默认 8Mbps）。
+/// 可用环境变量 `LRC_V2_PACE_MBPS`（8–20）覆盖；调高只影响大帧的首包延迟，不影响普通视频帧。
+const V2_MEDIA_PACE_BPS: u64 = 8_000_000;
+/// pacing 速率可配置区间（Mbps）：低于 8 会让 700KB 帧超过客户端补丁 deadline 预算。
+const V2_PACE_MBPS_MIN: u64 = 8;
+const V2_PACE_MBPS_MAX: u64 = 20;
+/// 整批媒体超过该字节数才摊开发送：小补丁不值得引入额外延迟（与 Windows host 一致）。
+const V2_PACE_THRESHOLD_BYTES: usize = 64 * 1024;
+/// pacing 单次 sleep 上限（微秒）：逐包检查 stop，不长时间占住发送线程。
+const V2_PACE_MAX_SLEEP_US: u64 = 5_000;
+/// PATCH 态 FEC 控制器节拍（§6.6/LRC-002）：只调 FEC，不动 target/step/编码器。
+const V2_PATCH_FEC_TICK_MS: u64 = 200;
+/// PATCH 态 FEC 下限（%）。
+const V2_PATCH_FEC_FLOOR_PCT: u16 = 5;
+/// 高丢包档每拍增加（%）。
+const V2_PATCH_FEC_UP_HIGH_PCT: u16 = 5;
+/// 中丢包档每拍增加（%）。
+const V2_PATCH_FEC_UP_MID_PCT: u16 = 2;
+/// 安静窗口每拍回落（%）。
+const V2_PATCH_FEC_DECAY_PCT: u16 = 1;
+/// loss ≥ 该值（‰）走 +5% 档（20‰ = 2%）。
+const V2_PATCH_FEC_LOSS_HIGH: u16 = 20;
+/// loss ≥ 该值（‰）走 +2% 档；低于该值视为安静窗口（10‰ = 1%）。
+const V2_PATCH_FEC_LOSS_MID: u16 = 10;
+/// 连续安静窗口达到该时长后开始回落（§6.6「无丢包约 3s」）。
+const V2_PATCH_FEC_QUIET_MS: u64 = 3_000;
 
 // ─────────────────────────── CLI ───────────────────────────
 
@@ -358,6 +390,8 @@ fn normalize_display(raw: &str) -> String {
 
 fn main() -> std::process::ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    // 线上问题追溯：commit/构建时间由 crates/lrc-linux/build.rs 在编译期注入（LRC-011）。
+    log::info!("{}", lrc_linux::build_info::startup_line("lrc-host-linux"));
 
     let args = match parse_args(std::env::args().skip(1).collect()) {
         Ok(a) => a,
@@ -994,25 +1028,80 @@ impl Shared {
         *lock_mutex(&self.client_media_caps) = Some(caps);
     }
 
-    /// 发送一批 v2 媒体数据报（≤1200B；不可靠、不重连）；整批一次持锁。
+    /// 校验 v2 媒体数据报长度（外层 kind 起总长 ≤1200B，§5.3）。
+    fn check_media_datagram(datagram: &[u8]) -> std::io::Result<()> {
+        if datagram.len() > lrc_proto::media::MEDIA_DATAGRAM_MAX {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "v2 媒体数据报 {}B 超过 {}B",
+                    datagram.len(),
+                    lrc_proto::media::MEDIA_DATAGRAM_MAX
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 发送一批 v2 媒体数据报（≤1200B；不可靠、不重连）。
+    ///
+    /// 每包单独取写锁：分片之间允许控制消息/光标插入，不会把写端锁一占到底。
     fn send_media_batch(&self, datagrams: &[Vec<u8>]) -> std::io::Result<()> {
         let mut total = 0u64;
-        let mut writer = self.writer_guard();
         for datagram in datagrams {
-            if datagram.len() > lrc_proto::media::MEDIA_DATAGRAM_MAX {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!(
-                        "v2 媒体数据报 {}B 超过 {}B",
-                        datagram.len(),
-                        lrc_proto::media::MEDIA_DATAGRAM_MAX
-                    ),
-                ));
-            }
-            writer.send_media(datagram)?;
+            Self::check_media_datagram(datagram)?;
+            self.writer_guard().send_media(datagram)?;
             total = total.saturating_add(datagram.len() as u64);
         }
         self.sent_bytes.fetch_add(total, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// 补丁 / ANCHOR 的批量发送：整批超过 `V2_PACE_THRESHOLD_BYTES` 时按 `pace_bps` 摊开（§6.5）。
+    ///
+    /// - 逐包取令牌，sleep 时不持写锁（控制消息/光标可在包间隙发送）；
+    /// - 单次 sleep ≤5ms，期间检查 stop，会话结束不会卡在 pacing 里；
+    /// - 发包前把 `send_ts_us` 改写成真实的 pacing 后时刻（§5.4：send_ts 必须是发送时刻）。
+    fn send_media_batch_paced(
+        &self,
+        datagrams: &mut [Vec<u8>],
+        pace_bps: u64,
+        key: bool,
+    ) -> std::io::Result<()> {
+        let total: usize = datagrams.iter().map(Vec::len).sum();
+        if !should_pace_media(total, pace_bps) {
+            return self.send_media_batch(datagrams);
+        }
+        let Some(v2) = self.v2.get() else {
+            return self.send_media_batch(datagrams);
+        };
+        let mut sent = 0u64;
+        for datagram in datagrams.iter_mut() {
+            Self::check_media_datagram(datagram)?;
+            loop {
+                if self.stop() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "会话已停止，取消 pacing 发送",
+                    ));
+                }
+                let now_us = self.elapsed_us();
+                let wait_us = {
+                    let mut pacer = lock_mutex(&v2.pacer);
+                    pace_media_try(&mut pacer, now_us, datagram.len(), key).err()
+                };
+                match wait_us {
+                    None => break,
+                    Some(wait_us) => {
+                        std::thread::sleep(Duration::from_micros(wait_us.max(1)));
+                    }
+                }
+            }
+            rewrite_send_ts(datagram, self.elapsed_us());
+            self.writer_guard().send_media(datagram)?;
+            sent = sent.saturating_add(datagram.len() as u64);
+        }
+        self.sent_bytes.fetch_add(sent, Ordering::Relaxed);
         Ok(())
     }
 
@@ -1029,7 +1118,7 @@ impl Shared {
             return Err("v2 媒体上下文未初始化".to_string());
         };
         let send_ts_us = self.elapsed_us();
-        let frame = {
+        let mut frame = {
             let mut sender = lock_mutex(&v2.sender);
             let fec_pct = sender.fec_pct();
             let fps = v2.negotiated.max_fps.max(1);
@@ -1037,8 +1126,15 @@ impl Shared {
                 .build_video_frame(au, key, anchor, capture_ts_us, send_ts_us, fec_pct, fps)
                 .map_err(|e| e.to_string())?
         };
-        self.send_media_batch(&frame.packets)
-            .map_err(|e| format!("发送媒体包失败：{e}"))?;
+        if anchor {
+            // ANCHOR 关键帧也过 pacer（§6.5）：大关键帧不瞬时打满链路。
+            self.send_media_batch_paced(&mut frame.packets, v2.pace_bps, true)
+                .map_err(|e| format!("发送媒体包失败：{e}"))?;
+        } else {
+            // 普通视频帧不 pacing：避免给实时画面加固定延迟。
+            self.send_media_batch(&frame.packets)
+                .map_err(|e| format!("发送媒体包失败：{e}"))?;
+        }
         lock_mutex(&v2.sender).mark_sent(&frame);
         v2.video_frames.fetch_add(1, Ordering::Relaxed);
         v2.media_bytes
@@ -1050,6 +1146,9 @@ impl Shared {
         if anchor {
             // 先存锚点画面（采集线程据此刷新“客户端已知哈希”），最后才发布 base。
             *lock_mutex(&v2.anchor_frame) = Some((frame.frame_id, Arc::clone(capture_frame)));
+            // 先记帧大小再发布 base：采集线程按它算 ANCHOR 确认窗口（pacing 传输预算）。
+            v2.anchor_bytes
+                .store(u32::try_from(frame.bytes).unwrap_or(u32::MAX), Ordering::Relaxed);
             v2.base.store(frame.frame_id, Ordering::Release);
             v2.anchors.fetch_add(1, Ordering::Relaxed);
             log::info!(
@@ -1073,13 +1172,14 @@ impl Shared {
             return Err("v2 媒体上下文未初始化".to_string());
         };
         let send_ts_us = self.elapsed_us();
-        let frame = {
+        let mut frame = {
             let mut sender = lock_mutex(&v2.sender);
             sender
                 .build_patch_frame(blob, base_frame_id, capture_ts_us, send_ts_us)
                 .map_err(|e| e.to_string())?
         };
-        self.send_media_batch(&frame.packets)
+        // 补丁是突发大帧：按 8Mbps 预算摊开（§6.5），不瞬时打满链路。
+        self.send_media_batch_paced(&mut frame.packets, v2.pace_bps, false)
             .map_err(|e| format!("发送补丁包失败：{e}"))?;
         lock_mutex(&v2.sender).mark_sent(&frame);
         v2.patches.fetch_add(1, Ordering::Relaxed);
@@ -1182,6 +1282,12 @@ impl Shared {
             .unwrap_or(0)
     }
 
+    /// 最新一条 MediaFeedback 的丢包率（‰）；PATCH 态 FEC 控制器用（LRC-002）。
+    fn v2_latest_loss_permille(&self) -> Option<u16> {
+        let v2 = self.v2.get()?;
+        lock_mutex(&v2.feedback).latest().map(|f| f.loss_permille)
+    }
+
     /// 接收线程登记客户端的 KeyframeRequest：普通 IDR；无基底/补丁态再请求 ANCHOR。
     fn v2_request_keyframe(&self, reason: u8, base_frame_id: u32) {
         let Some(v2) = self.v2.get() else {
@@ -1231,6 +1337,22 @@ impl Shared {
         lock_mutex(&v2.anchor_frame).take()
     }
 
+    /// 最近一次 ANCHOR 的线上字节数（确认窗口按 pacing 传输时间加预算，LRC-009）。
+    fn v2_anchor_bytes(&self) -> u32 {
+        self.v2
+            .get()
+            .map(|v| v.anchor_bytes.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    /// 当前会话的 pacing 速率（bps；LRC_V2_PACE_MBPS 8–20，默认 8Mbps）。
+    fn v2_pace_bps(&self) -> u64 {
+        self.v2
+            .get()
+            .map(|v| v.pace_bps)
+            .unwrap_or(V2_MEDIA_PACE_BPS)
+    }
+
     /// v2 会话统计摘要（会话结束日志）。
     fn v2_summary(&self) -> Option<String> {
         let v2 = self.v2.get()?;
@@ -1258,6 +1380,81 @@ fn lock_mutex<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     }
 }
 
+/// 解析 `LRC_V2_PACE_MBPS`：只接受 8–20，其它值回退默认 8Mbps（便于复现验收的 10Mbps 档）。
+fn parse_pace_mbps(raw: Option<&str>) -> u64 {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|v| (V2_PACE_MBPS_MIN..=V2_PACE_MBPS_MAX).contains(v))
+        .map(|v| v.saturating_mul(1_000_000))
+        .unwrap_or(V2_MEDIA_PACE_BPS)
+}
+
+fn v2_pace_bps() -> u64 {
+    let raw = std::env::var("LRC_V2_PACE_MBPS").ok();
+    parse_pace_mbps(raw.as_deref())
+}
+
+/// ANCHOR 确认窗口（微秒）：max(500ms, 帧字节*8/pace_bps + 余量)（§6.4/LRC-009）。
+///
+/// pacing 后大锚点的传输时间必须计入确认窗口，否则 700KB 锚点在 8Mbps 下还没发完
+/// 就会被当成「未确认」而重发。keyframe 走 2× 突发只会更早发完，这里按标称速率保守估算；
+/// `pace_bps=0` 时只保留最小窗口。
+fn anchor_confirm_window_us(frame_bytes: u64, pace_bps: u64) -> u64 {
+    let tx_us = if pace_bps == 0 {
+        0
+    } else {
+        frame_bytes
+            .saturating_mul(8)
+            .saturating_mul(1_000_000)
+            / pace_bps
+    };
+    tx_us
+        .saturating_add(V2_ANCHOR_CONFIRM_MARGIN_US)
+        .max(V2_ANCHOR_CONFIRM_MIN_US)
+}
+
+/// 超时未确认时是否还能再发一次 ANCHOR（最多 `V2_ANCHOR_MAX_ATTEMPTS` 次，含首发）。
+fn anchor_retry_allowed(attempts: u32) -> bool {
+    attempts < V2_ANCHOR_MAX_ATTEMPTS
+}
+
+/// 媒体批量是否值得 pacing：小批直接发，避免给普通小补丁增加固定延迟。
+fn should_pace_media(total_bytes: usize, pace_bps: u64) -> bool {
+    pace_bps > 0 && total_bytes > V2_PACE_THRESHOLD_BYTES
+}
+
+/// 从令牌桶尝试为 `bytes` 取令牌；不足时返回下一次 sleep 的微秒数（≤5ms，方便检查 stop）。
+fn pace_media_try(pacer: &mut Pacer, now_us: u64, bytes: usize, key: bool) -> Result<(), u64> {
+    if pacer.can_send(now_us, bytes, key) {
+        Ok(())
+    } else {
+        // delay_us 只会返回正数（rate>0 时）；clamp 兜底到 1..=5ms。
+        Err(pacer
+            .delay_us(now_us, bytes, key)
+            .clamp(1, V2_PACE_MAX_SLEEP_US))
+    }
+}
+
+/// MediaPacket/FEC 数据报里 `send_ts_us` 的字节偏移（§5.4/§5.5）。
+fn send_ts_offset(kind: u8) -> Option<usize> {
+    match kind {
+        datagram::MEDIA_VIDEO | datagram::MEDIA_PATCH => Some(30),
+        datagram::MEDIA_FEC => Some(20),
+        _ => None,
+    }
+}
+
+/// pacing 后、发送前改写 `send_ts_us`：客户端按它算延迟梯度，必须是真实发送时刻（§5.4）。
+fn rewrite_send_ts(datagram: &mut [u8], send_ts_us: u64) -> bool {
+    let Some(offset) = datagram.first().copied().and_then(send_ts_offset) else {
+        return false;
+    };
+    let Some(slot) = datagram.get_mut(offset..offset + 8) else {
+        return false;
+    };
+    slot.copy_from_slice(&send_ts_us.to_le_bytes());
+    true
+}
+
 /// v2 会话的媒体发送/接收状态（写端仍由 Shared 持有）。
 struct V2Media {
     media_id: u32,
@@ -1268,6 +1465,10 @@ struct V2Media {
     feedback: Mutex<FeedbackInbox>,
     /// 延迟梯度拥塞控制（PATCH 模式不 tick）。
     cc: Mutex<Cc>,
+    /// 补丁 / ANCHOR 大帧的令牌桶（§6.5）；普通视频帧不走它。
+    pacer: Mutex<Pacer>,
+    /// pacing 速率（bps；`LRC_V2_PACE_MBPS` 8–20，默认 8Mbps）。
+    pace_bps: u64,
     /// 当前 FEC 百分比（CC 决策落地，stats/诊断用）。
     fec_pct: AtomicU16,
     /// feedback 确认的最新已应用媒体帧（补丁基底确认用）。
@@ -1292,6 +1493,8 @@ struct V2Media {
     last_frame_key: AtomicBool,
     /// ANCHOR 对应的采集画面（采集线程取走刷新块哈希）。
     anchor_frame: Mutex<Option<(u32, Arc<lrc_linux::Frame>)>>,
+    /// 最近一次 ANCHOR 的线上字节数（确认窗口按 pacing 传输时间加预算，LRC-009）。
+    anchor_bytes: AtomicU32,
 }
 
 impl V2Media {
@@ -1299,8 +1502,9 @@ impl V2Media {
         let fec_max_pct = negotiated.fec_max_pct.min(50);
         let fec_pct = DEFAULT_FEC_PCT.min(fec_max_pct);
         let cc = Cc::new_at(CcConfig::from_media(&negotiated, V2_BASE_QP, V2_MAX_QP), 0);
+        let pace_bps = v2_pace_bps();
         log::info!(
-            "v2 媒体上下文：media_id={:#010x} {}x{} 视频={} fps≤{} fec≤{}% cc_target={}kbps",
+            "v2 媒体上下文：media_id={:#010x} {}x{} 视频={} fps≤{} fec≤{}% cc_target={}kbps pace={}Mbps",
             media_id,
             display_size.0,
             display_size.1,
@@ -1311,6 +1515,7 @@ impl V2Media {
             negotiated.max_fps,
             negotiated.fec_max_pct,
             cc.target_bps() / 1000,
+            pace_bps / 1_000_000,
         );
         Self {
             media_id,
@@ -1318,6 +1523,8 @@ impl V2Media {
             sender: Mutex::new(FrameSender::new(media_id, fec_pct, fec_max_pct)),
             feedback: Mutex::new(FeedbackInbox::new()),
             cc: Mutex::new(cc),
+            pacer: Mutex::new(Pacer::new(pace_bps)),
+            pace_bps,
             fec_pct: AtomicU16::new(fec_pct),
             applied: AtomicU32::new(0),
             highest: AtomicU32::new(0),
@@ -1333,6 +1540,7 @@ impl V2Media {
             last_frame_bits: AtomicU64::new(0),
             last_frame_key: AtomicBool::new(false),
             anchor_frame: Mutex::new(None),
+            anchor_bytes: AtomicU32::new(0),
         }
     }
 }
@@ -1647,7 +1855,102 @@ fn decode_media_feedback(kind: u8, buf: &[u8]) -> Result<MediaFeedback, String> 
     ))
 }
 
-/// v2 补丁模式在采集线程里的状态机（ANCHOR 门控 + 确认 + CC 落地记录）。
+/// PATCH 态 FEC 控制器（§6.6/LRC-002）：只按 feedback 丢包率调 FEC，不动 target/step/编码器。
+///
+/// - 进入 PATCH 重置为 `min(DEFAULT_FEC_PCT, fec_max)`（默认 10%）；
+/// - 每 200ms 看最新 feedback：loss≥20‰ → +5%，10–20‰ → +2%；
+/// - loss<10‰ 连续 3s 后每 200ms -1%，下限 5%；
+/// - 上限 min(fec_max, 50%)。
+struct PatchFecController {
+    fec_pct: u16,
+    floor_pct: u16,
+    max_pct: u16,
+    last_tick_ms: u64,
+    quiet_since_ms: Option<u64>,
+}
+
+impl PatchFecController {
+    fn new(fec_max_pct: u16) -> Self {
+        let max_pct = fec_max_pct.min(50);
+        Self {
+            fec_pct: DEFAULT_FEC_PCT.min(max_pct),
+            floor_pct: V2_PATCH_FEC_FLOOR_PCT.min(max_pct),
+            max_pct,
+            last_tick_ms: 0,
+            quiet_since_ms: None,
+        }
+    }
+
+    fn fec_pct(&self) -> u16 {
+        self.fec_pct
+    }
+
+    /// 进入 PATCH：FEC 重置 10%（按 fec_max 截断），清空安静窗口计时。
+    fn reset(&mut self, now_ms: u64) {
+        self.fec_pct = DEFAULT_FEC_PCT.min(self.max_pct);
+        self.last_tick_ms = now_ms;
+        self.quiet_since_ms = None;
+    }
+
+    /// 200ms 节拍；有变化时返回新 FEC 百分比。`loss_permille` 来自最新 MediaFeedback。
+    fn tick(&mut self, now_ms: u64, loss_permille: u16) -> Option<u16> {
+        if now_ms.saturating_sub(self.last_tick_ms) < V2_PATCH_FEC_TICK_MS {
+            return None;
+        }
+        self.last_tick_ms = now_ms;
+        let before = self.fec_pct;
+        if loss_permille >= V2_PATCH_FEC_LOSS_HIGH {
+            self.quiet_since_ms = None;
+            self.fec_pct = self
+                .fec_pct
+                .saturating_add(V2_PATCH_FEC_UP_HIGH_PCT)
+                .min(self.max_pct);
+        } else if loss_permille >= V2_PATCH_FEC_LOSS_MID {
+            self.quiet_since_ms = None;
+            self.fec_pct = self
+                .fec_pct
+                .saturating_add(V2_PATCH_FEC_UP_MID_PCT)
+                .min(self.max_pct);
+        } else {
+            let quiet_since = *self.quiet_since_ms.get_or_insert(now_ms);
+            if now_ms.saturating_sub(quiet_since) >= V2_PATCH_FEC_QUIET_MS {
+                self.fec_pct = self
+                    .fec_pct
+                    .saturating_sub(V2_PATCH_FEC_DECAY_PCT)
+                    .max(self.floor_pct);
+            }
+        }
+        (self.fec_pct != before).then_some(self.fec_pct)
+    }
+}
+
+/// dirty_pending 的发送节拍（§6.4）：有新脏 tile 立即发；否则 100ms 重发同一份待确认快照。
+#[derive(Default)]
+struct PatchResendGate {
+    last_sent_ms: Option<u64>,
+}
+
+impl PatchResendGate {
+    fn due(&self, now_ms: u64, new_dirty: bool) -> bool {
+        if new_dirty {
+            return true;
+        }
+        match self.last_sent_ms {
+            None => true,
+            Some(last) => now_ms.saturating_sub(last) >= PATCH_RESEND_MS,
+        }
+    }
+
+    fn note_sent(&mut self, now_ms: u64) {
+        self.last_sent_ms = Some(now_ms);
+    }
+
+    fn reset(&mut self) {
+        self.last_sent_ms = None;
+    }
+}
+
+/// v2 补丁模式在采集线程里的状态机（ANCHOR 门控 + 确认 + dirty_pending + CC/FEC 落地记录）。
 struct V2CaptureState {
     /// 客户端已知的补丁基底（ANCHOR frame_id；0 = 还没有）。
     base_seen: u32,
@@ -1657,6 +1960,8 @@ struct V2CaptureState {
     anchor_confirm: Option<u32>,
     anchor_wait_start: Option<Instant>,
     anchor_sent_at: Option<Instant>,
+    /// 本轮 ANCHOR 已发送次数（含首发；上限 V2_ANCHOR_MAX_ATTEMPTS）。
+    anchor_attempts: u32,
     /// ANCHOR 确认后 100ms 内不发补丁（等客户端完成基底切换）。
     patch_start_at: Instant,
     last_applied: u32,
@@ -1667,16 +1972,23 @@ struct V2CaptureState {
     cc_enabled: bool,
     /// 等 ANCHOR 时驱动编码器的节拍（避免按采集帧率猛塞单槽邮箱）。
     next_drive: Instant,
+    /// 自锚点基底以来尚未被 feedback 确认的脏 tile（§6.4，LRC-009）。
+    tracker: DirtyTracker,
+    /// 未确认补丁的重发节拍（§6.4：100ms）。
+    resend: PatchResendGate,
+    /// PATCH 态 FEC 控制器（LRC-002）。
+    fec: PatchFecController,
 }
 
 impl V2CaptureState {
-    fn new(cc_enabled: bool) -> Self {
+    fn new(cc_enabled: bool, grid: Grid, width: u32, height: u32, fec_max_pct: u16) -> Self {
         Self {
             base_seen: 0,
             anchor_wait: false,
             anchor_confirm: None,
             anchor_wait_start: None,
             anchor_sent_at: None,
+            anchor_attempts: 0,
             patch_start_at: Instant::now(),
             last_applied: 0,
             last_fec: u16::MAX,
@@ -1684,11 +1996,35 @@ impl V2CaptureState {
             last_step: u8::MAX,
             cc_enabled,
             next_drive: Instant::now(),
+            tracker: DirtyTracker::new(grid, width, height),
+            resend: PatchResendGate::default(),
+            fec: PatchFecController::new(fec_max_pct),
         }
     }
 
+    /// 进入 PATCH：FEC 重置（LRC-002）、清空旧脏集合（LRC-009）、请求新 ANCHOR。
+    fn enter_patch(&mut self, shared: &Shared) {
+        shared.v2_set_patching(true);
+        self.fec.reset(shared.elapsed_ms());
+        let pct = self.fec.fec_pct();
+        self.last_fec = pct;
+        shared.v2_set_fec_pct(pct);
+        self.tracker.clear_pending();
+        self.resend.reset();
+        self.begin_anchor(shared, true);
+        log::info!(
+            "v2 PATCH: 进入补丁态（FEC 重置为 {pct}%，dirty_pending 清空，请求 ANCHOR 基底）"
+        );
+    }
+
     /// 请求一帧新 ANCHOR，并进入“等编码器产出”状态。
-    fn begin_anchor(&mut self, shared: &Shared) {
+    ///
+    /// `new_cycle=true` 时清零本轮重发计数（进入补丁态/客户端请求新锚点）；
+    /// 确认超时后的重试传 false，让计数累计到 V2_ANCHOR_MAX_ATTEMPTS。
+    fn begin_anchor(&mut self, shared: &Shared, new_cycle: bool) {
+        if new_cycle {
+            self.anchor_attempts = 0;
+        }
         self.base_seen = shared.v2_base_frame_id();
         self.anchor_wait = true;
         self.anchor_confirm = None;
@@ -3461,7 +3797,7 @@ fn capture_loop(
     let session_start = Instant::now();
 
     // ---- v2 补丁/锚点/CC 状态（None = v1 会话） ----
-    let mut v2_state = v2.as_ref().map(|_media| {
+    let mut v2_state = v2.as_ref().map(|media| {
         let cc_enabled = path != link::PATH_TCP;
         if cc_enabled {
             log::info!("v2: CC 启用（UDP 路径；target/step 本轮只记日志，动态码率未接）");
@@ -3471,9 +3807,14 @@ fn capture_loop(
                 args.video_bitrate / 1000
             );
         }
-        let mut st = V2CaptureState::new(cc_enabled);
-        shared.v2_set_patching(true);
-        st.begin_anchor(&shared);
+        let mut st = V2CaptureState::new(
+            cc_enabled,
+            grid,
+            out_w,
+            out_h,
+            media.negotiated.fec_max_pct,
+        );
+        st.enter_patch(&shared);
         log::info!("v2: 以补丁模式启动（首帧 KEY|ANCHOR keyframe 建立补丁基底；运动后切视频）");
         st
     });
@@ -3481,6 +3822,8 @@ fn capture_loop(
     let mut seq: u32 = 0;
     let mut block_encoder = BlockEncoder::new();
     let mut changed: Vec<(u32, u64)> = Vec::new();
+    // 本帧所有 tile 的当前哈希（v2 dirty_pending 编码时给每 tile 取当前内容）。
+    let mut current_hashes: Vec<u64> = Vec::new();
     let mut frame_chunks: Vec<Vec<u8>> = Vec::new();
     let mut total = Stats::default();
     let mut sec = Stats::default();
@@ -3518,9 +3861,22 @@ fn capture_loop(
             break;
         }
 
-        // ---------- v2：CC 200ms 决策（只在 UDP + 视频模式；PATCH 不推进 step） ----------
+        // ---------- v2：CC 200ms 决策（UDP + 视频模式）/ PATCH 态只看 loss 调 FEC ----------
         if let (Some(media), Some(st)) = (v2.as_ref(), v2_state.as_mut()) {
-            if st.cc_enabled && !media.patching.load(Ordering::Acquire) {
+            let patching = media.patching.load(Ordering::Acquire);
+            if st.cc_enabled && patching {
+                // PATCH 态不喂视频 CC（补丁突发不代表编码过载），只按最新 feedback 丢包率调 FEC
+                // （§6.6/LRC-002：只动 FEC，不动 target/step/编码器）。TCP 路径无 CC，FEC 保持重置值。
+                if let Some(loss_permille) = shared.v2_latest_loss_permille() {
+                    if let Some(fec_pct) = st.fec.tick(shared.elapsed_ms(), loss_permille) {
+                        st.last_fec = fec_pct;
+                        shared.v2_set_fec_pct(fec_pct);
+                        log::info!(
+                            "v2 PATCH FEC: loss={loss_permille}‰ → {fec_pct}%（只调 FEC，不动 target/step）"
+                        );
+                    }
+                }
+            } else if st.cc_enabled {
                 let now_ms = shared.elapsed_ms() as i64;
                 if let Some(decision) = shared.v2_cc_tick(now_ms, shared.udp_rtt_ms()) {
                     if decision.fec_pct != st.last_fec {
@@ -3893,13 +4249,22 @@ fn capture_loop(
                 st.last_applied = applied;
                 log::debug!("v2: feedback 应用进度 frame_id={applied}");
             }
+            // 每帧用 feedback 确认 dirty_pending（§6.4）：frame_id=0/乱序由 DirtyTracker
+            // 的 frame_id_cmp 语义忽略；确认后对应 tile 才停止重发。
+            let confirmed_tiles = st.tracker.confirmed(applied);
+            if confirmed_tiles > 0 {
+                log::debug!(
+                    "v2: dirty_pending 确认 applied={applied}，清除 {confirmed_tiles} 个 tile（剩 {}）",
+                    st.tracker.pending_len()
+                );
+            }
             // 补丁态收到客户端关键帧请求：普通 keyframe 会被编码线程丢弃，必须转成新 ANCHOR。
             if shared.v2_patching()
                 && !st.anchor_wait
                 && st.anchor_confirm.is_none()
                 && shared.v2_anchor_requested()
             {
-                st.begin_anchor(&shared);
+                st.begin_anchor(&shared, true);
                 log::info!("v2: 补丁模式收到关键帧请求 → 请求新 ANCHOR");
             }
             if st.anchor_wait {
@@ -3938,13 +4303,19 @@ fn capture_loop(
                     st.anchor_wait_start = None;
                     st.anchor_sent_at = Some(Instant::now());
                     st.anchor_confirm = Some(base);
+                    st.anchor_attempts = st.anchor_attempts.saturating_add(1);
                     // 丢掉编码器邮箱里剩下的旧世代帧，避免 P 帧推进客户端基底。
                     if let Some(v) = video.as_ref() {
                         video_gen = v.new_generation();
                     }
                     have_prev = true;
                     force_full = false;
-                    log::info!("v2: ANCHOR frame_id={base} 已发出，等待 feedback 确认后开始补丁");
+                    log::info!(
+                        "v2: ANCHOR frame_id={base} 已发出（{}B，第 {}/{} 次尝试），等待 feedback 确认后开始补丁",
+                        shared.v2_anchor_bytes(),
+                        st.anchor_attempts,
+                        V2_ANCHOR_MAX_ATTEMPTS
+                    );
                     next_grab_at = grab_done + frame_interval;
                     continue;
                 }
@@ -3981,26 +4352,52 @@ fn capture_loop(
                 let confirmed =
                     applied != 0 && frame_id_cmp(applied, fid) != std::cmp::Ordering::Less;
                 if confirmed {
+                    let attempts = st.anchor_attempts;
                     st.anchor_confirm = None;
                     st.anchor_sent_at = None;
+                    st.anchor_attempts = 0;
                     st.patch_start_at = Instant::now() + V2_PATCH_START_DELAY;
+                    // 锚点确认后才切基底并清空 dirty_pending（§6.4：确认前不清）。
+                    st.tracker.set_base(fid);
+                    st.resend.reset();
                     log::info!(
-                        "v2: ANCHOR frame_id={fid} 已确认，{}ms 后开始补丁",
+                        "v2: ANCHOR frame_id={fid} 已确认（第 {attempts} 次尝试），{}ms 后开始补丁",
                         V2_PATCH_START_DELAY.as_millis()
                     );
                 } else {
+                    // 确认窗口 = max(500ms, pacing 传输时间 + 余量)：大锚点不能还没发完就判丢。
+                    let window_us = anchor_confirm_window_us(
+                        u64::from(shared.v2_anchor_bytes()),
+                        shared.v2_pace_bps(),
+                    );
                     let timed_out = st
                         .anchor_sent_at
-                        .map(|sent| sent.elapsed() >= V2_ANCHOR_CONFIRM_TIMEOUT)
+                        .map(|sent| sent.elapsed() >= Duration::from_micros(window_us))
                         .unwrap_or(false);
                     if timed_out {
+                        // 不切 base、不开补丁：清 dirty_pending 后重发新 ANCHOR（§6.4）。
+                        st.tracker.clear_pending();
+                        st.resend.reset();
+                        if !anchor_retry_allowed(st.anchor_attempts) {
+                            log::warn!(
+                                "v2: ANCHOR frame_id={fid} 未确认（{}B，窗口 {}ms），已连续发送 {} 次（上限 {}），结束会话（客户端会回退 v1）",
+                                shared.v2_anchor_bytes(),
+                                window_us / 1000,
+                                st.anchor_attempts,
+                                V2_ANCHOR_MAX_ATTEMPTS
+                            );
+                            return Ok(());
+                        }
+                        let next_attempt = st.anchor_attempts.saturating_add(1);
                         log::warn!(
-                            "v2: ANCHOR frame_id={fid} {:.1}s 未确认，先按已发送基底继续补丁（客户端基底不匹配时会请求关键帧）",
-                            V2_ANCHOR_CONFIRM_TIMEOUT.as_secs_f64()
+                            "v2: ANCHOR frame_id={fid} 未确认（{}B，窗口 {}ms），清 dirty_pending 后重发新 ANCHOR（第 {next_attempt}/{} 次尝试）",
+                            shared.v2_anchor_bytes(),
+                            window_us / 1000,
+                            V2_ANCHOR_MAX_ATTEMPTS
                         );
                         st.anchor_confirm = None;
                         st.anchor_sent_at = None;
-                        st.patch_start_at = Instant::now();
+                        st.begin_anchor(&shared, false);
                     }
                 }
                 next_grab_at = grab_done + frame_interval;
@@ -4014,6 +4411,8 @@ fn capture_loop(
 
         // 全网格哈希 + 差分（Linux 只能全扫）
         changed.clear();
+        current_hashes.clear();
+        current_hashes.resize(grid.count() as usize, 0);
         for idx in 0..grid.count() {
             let Some(rect) = grid.block_rect(idx, frame.width, frame.height) else {
                 continue;
@@ -4025,6 +4424,7 @@ fn capture_loop(
                 continue;
             }
             let h = hash_block(&frame.bgra[offset..], frame.stride, rect.w, rect.h);
+            current_hashes[idx as usize] = h;
             let known = hashes.get(idx as usize).copied().unwrap_or(0);
             if send_full || !have_prev || known != h {
                 changed.push((idx, h));
@@ -4061,6 +4461,9 @@ fn capture_loop(
                             st.anchor_sent_at = None;
                             st.anchor_wait_start = None;
                             st.patch_start_at = Instant::now();
+                            // 回到 VIDEO：客户端基底将换成视频 keyframe，旧补丁脏集合作废。
+                            st.tracker.clear_pending();
+                            st.resend.reset();
                             log::info!("v2: 进入视频模式（补丁层暂停，普通 keyframe 驱动）");
                         } else {
                             // 新世代第一帧必须是 IDR，客户端才能立刻接上
@@ -4077,8 +4480,8 @@ fn capture_loop(
                         if let Some(v) = video.as_ref() {
                             video_gen = v.new_generation();
                         }
-                        shared.v2_set_patching(true);
-                        st.begin_anchor(&shared);
+                        // 重新进入 PATCH：FEC 重置 10%、清空旧脏集合、请求 ANCHOR 基底（LRC-002/009）。
+                        st.enter_patch(&shared);
                         have_prev = false;
                         force_full = true;
                     } else {
@@ -4155,12 +4558,54 @@ fn capture_loop(
             }
         }
 
-        if changed.is_empty() {
-            // 零变化零发送
-            sec.idle += 1;
-            continue;
+        // ---------- v2 dirty_pending（§6.4/LRC-009） ----------
+        // 本帧有新变化立即发；否则 100ms 重发同一份待确认快照；集合空则完全不发。
+        let mut v2_pending: Option<Vec<u32>> = None;
+        if let Some(st) = v2_state.as_mut() {
+            if st.anchor_wait || st.anchor_confirm.is_some() {
+                // 本帧刚切回 PATCH（或正在等 ANCHOR）：锚点门控在下一轮处理，
+                // 不能把“整帧重同步”误标成脏 tile 再编码（会白编一次全屏补丁）。
+                next_grab_at = grab_done + frame_interval;
+                continue;
+            }
+            let now_ms = shared.elapsed_ms();
+            let new_dirty = !changed.is_empty();
+            if new_dirty {
+                let dirty: Vec<u32> = changed.iter().map(|(idx, _)| *idx).collect();
+                st.tracker.mark_dirty(&dirty, now_ms);
+            }
+            if !st.tracker.is_empty() && st.resend.due(now_ms, new_dirty) {
+                v2_pending = Some(st.tracker.pending_snapshot());
+            }
+        }
+        if v2_pending.is_none() {
+            if v2_state.is_some() {
+                // v2：待确认集合为空，或还没到 100ms 重发节拍，本帧不发包。
+                sec.idle += 1;
+                continue;
+            }
+            if changed.is_empty() {
+                // v1：零变化零发送。
+                sec.idle += 1;
+                continue;
+            }
         }
 
+        // 编码：v2 编码“自基底以来尚未确认的完整快照”（不是只发本帧变化），
+        // 每 tile 用当前哈希推进 hashes；v1 仍只编码本帧变化块。
+        let mut v2_encode_changes: Vec<(u32, u64)> = Vec::new();
+        let encode_changes: &[(u32, u64)] = match v2_pending.as_ref() {
+            Some(pending) => {
+                v2_encode_changes.extend(pending.iter().filter_map(|&idx| {
+                    current_hashes
+                        .get(idx as usize)
+                        .copied()
+                        .map(|hash| (idx, hash))
+                }));
+                &v2_encode_changes
+            }
+            None => &changed,
+        };
         let encode_started = Instant::now();
         let blocks = block_encoder.encode(
             BlockFrame {
@@ -4170,7 +4615,7 @@ fn capture_loop(
                 bgra: &frame.bgra,
                 stride: frame.stride,
             },
-            &changed,
+            encode_changes,
             &opts,
         );
         let used = blocks.len();
@@ -4182,12 +4627,12 @@ fn capture_loop(
             continue;
         }
 
-        // v2：块模式 = 补丁层。把本帧变化块的已编码数据打成补丁 blob（0x82），不发 v1 VideoFrame。
+        // v2：块模式 = 补丁层。把待确认快照的已编码数据打成补丁 blob（0x82），不发 v1 VideoFrame。
         if let Some(st) = v2_state.as_mut() {
             let base = shared.v2_base_frame_id();
             if base == 0 {
                 log::warn!("v2: 补丁基底 base_frame_id=0，先请求 ANCHOR");
-                st.begin_anchor(&shared);
+                st.begin_anchor(&shared, true);
                 next_grab_at = grab_done + video_interval;
                 continue;
             }
@@ -4201,7 +4646,7 @@ fn capture_loop(
                 Ok(blob) => blob,
                 Err(e) => {
                     log::warn!("v2: 补丁 blob 编码失败（{e}），放弃本轮并请求 ANCHOR");
-                    st.begin_anchor(&shared);
+                    st.begin_anchor(&shared, true);
                     next_grab_at = grab_done + video_interval;
                     continue;
                 }
@@ -4212,30 +4657,35 @@ fn capture_loop(
                     blob.len(),
                     MAX_MEDIA_FRAME
                 );
-                st.begin_anchor(&shared);
+                st.begin_anchor(&shared, true);
                 next_grab_at = grab_done + video_interval;
                 continue;
             }
             match shared.v2_send_patch(&blob, base, capture_ts_us) {
                 Ok(frame_id) => {
+                    let sent_tiles: Vec<u32> = blocks.iter().map(|block| block.idx).collect();
                     // 只有真正发出去，才把“客户端已知状态”推进到当前（零变化零发送）。
                     for block in blocks {
                         if let Some(h) = hashes.get_mut(block.idx as usize) {
                             *h = block.hash;
                         }
                     }
+                    // 记录本快照携带的 tile：feedback 确认 frame_id 后才从 pending 移除（§6.4）。
+                    st.tracker.note_patch_sent(frame_id, &sent_tiles);
+                    st.resend.note_sent(shared.elapsed_ms());
                     have_prev = true;
                     force_full = false;
                     sec.frames += 1;
                     sec.blocks += used as u64;
                     sec.bytes += blob.len() as u64;
                     log::debug!(
-                        "v2 补丁 frame_id={frame_id} base={base} tiles={used} blob={}B",
+                        "v2 补丁 frame_id={frame_id} base={base} tiles={used}/{} blob={}B",
+                        st.tracker.pending_len(),
                         blob.len()
                     );
                 }
                 Err(e) => {
-                    // 发送失败只记日志：不推进 hashes，下一帧会重新检测到这些变化并重试。
+                    // 发送失败只记日志：不推进 hashes / 不改 tracker，下一帧重试同一份快照。
                     log::warn!("v2: 发送补丁失败：{e}");
                 }
             }
@@ -4915,6 +5365,297 @@ mod tests {
         }
     }
 
+    // ---------------------------------------------------------- v2 pacing（LRC-003）
+
+    #[test]
+    fn v2_pace_mbps_parsing_is_bounded() {
+        assert_eq!(parse_pace_mbps(None), V2_MEDIA_PACE_BPS);
+        assert_eq!(parse_pace_mbps(Some("10")), 10_000_000);
+        assert_eq!(parse_pace_mbps(Some(" 20 ")), 20_000_000);
+        assert_eq!(parse_pace_mbps(Some("8")), 8_000_000);
+        assert_eq!(parse_pace_mbps(Some("7")), V2_MEDIA_PACE_BPS, "低于 8Mbps 不接受");
+        assert_eq!(parse_pace_mbps(Some("21")), V2_MEDIA_PACE_BPS, "高于 20Mbps 不接受");
+        assert_eq!(parse_pace_mbps(Some("abc")), V2_MEDIA_PACE_BPS);
+    }
+
+    // ---------------------------------------------------------- v2 ANCHOR 确认/重发（LRC-009 补齐）
+
+    #[test]
+    fn anchor_confirm_window_covers_paced_transmission() {
+        // 小 ANCHOR：最小 500ms。
+        assert_eq!(anchor_confirm_window_us(0, V2_MEDIA_PACE_BPS), 500_000);
+        assert_eq!(
+            anchor_confirm_window_us(50 * 1024, V2_MEDIA_PACE_BPS),
+            V2_ANCHOR_CONFIRM_MIN_US,
+            "小 ANCHOR 用 500ms 下限"
+        );
+        // 64KiB@8Mbps ≈ 66ms 传输 + 400ms 余量 < 500ms → 仍取 500ms。
+        assert_eq!(
+            anchor_confirm_window_us(64 * 1024, V2_MEDIA_PACE_BPS),
+            V2_ANCHOR_CONFIRM_MIN_US
+        );
+        // 700KiB@8Mbps ≈ 717ms + 400ms ≈ 1.12s：必须 >1s 且 ≤1.3s。
+        let window = anchor_confirm_window_us(700 * 1024, V2_MEDIA_PACE_BPS);
+        assert!(
+            (1_000_000..=1_300_000).contains(&window),
+            "700KiB@8Mbps 确认窗口应约 1.1s，实际 {window}us"
+        );
+        // LRC_V2_PACE_MBPS=10 档：573ms + 400ms ≈ 0.97s，比 8Mbps 窗口短。
+        let fast = anchor_confirm_window_us(700 * 1024, 10_000_000);
+        assert!(
+            (900_000..window).contains(&fast),
+            "10Mbps 窗口应约 0.97s，实际 {fast}us"
+        );
+        // pace_bps=0 防御：只保留最小窗口。
+        assert_eq!(
+            anchor_confirm_window_us(700 * 1024, 0),
+            V2_ANCHOR_CONFIRM_MIN_US
+        );
+    }
+
+    #[test]
+    fn anchor_retry_count_is_capped_at_four() {
+        assert_eq!(V2_ANCHOR_MAX_ATTEMPTS, 4);
+        let mut attempts = 0u32;
+        let mut sends = 0u32;
+        // 模拟「发出 ANCHOR → 超时未确认」循环：最多 4 次发送，之后必须放弃。
+        while anchor_retry_allowed(attempts) {
+            attempts += 1;
+            sends += 1;
+        }
+        assert_eq!(sends, 4, "最多发 4 个 ANCHOR（含首发）");
+        assert!(!anchor_retry_allowed(4));
+        assert!(!anchor_retry_allowed(5));
+    }
+
+    #[test]
+    fn v2_pacing_spreads_700kb_patch_under_10mbps_budget() {
+        let total = 700 * 1024usize;
+        let pace_bps = 10_000_000u64;
+        assert!(should_pace_media(total, pace_bps));
+        assert!(!should_pace_media(total, 0), "0 预算不能进 pacing 循环");
+        assert!(!should_pace_media(V2_PACE_THRESHOLD_BYTES, pace_bps));
+
+        let mut pacer = Pacer::new(pace_bps);
+        let mut now_us = 0u64;
+        let mut sent = 0usize;
+        let mut max_wait = 0u64;
+        while sent < total {
+            let bytes = 1200.min(total - sent);
+            loop {
+                match pace_media_try(&mut pacer, now_us, bytes, false) {
+                    Ok(()) => break,
+                    Err(wait_us) => {
+                        assert!(
+                            (1..=V2_PACE_MAX_SLEEP_US).contains(&wait_us),
+                            "单次等待必须 ≤5ms 且 >0：{wait_us}us"
+                        );
+                        max_wait = max_wait.max(wait_us);
+                        now_us += wait_us;
+                    }
+                }
+            }
+            sent += bytes;
+        }
+        let pace_ms = now_us as f64 / 1000.0;
+        // 700KiB / 10Mbps ≈ 573ms（8Mbps 约 717ms）；验收要求约 600ms 平滑发完。
+        assert!(
+            (550.0..=600.0).contains(&pace_ms),
+            "700KiB@10Mbps 应约 573ms，实际 {pace_ms:.1}ms"
+        );
+        assert!(max_wait <= V2_PACE_MAX_SLEEP_US);
+    }
+
+    #[test]
+    fn v2_pacing_rewrites_real_send_ts() {
+        let payload = [0u8; 8];
+        let media = lrc_proto::media::MediaPacket {
+            kind: datagram::MEDIA_PATCH,
+            flags: 0,
+            media_id: 7,
+            frame_id: 10,
+            base_frame_id: 5,
+            frag_index: 0,
+            frag_count: 1,
+            frame_bytes: 8,
+            capture_ts_us: 1,
+            send_ts_us: 1_000,
+            fec_m: 0,
+            payload: &payload,
+        }
+        .encode()
+        .expect("encode media");
+        let mut media = media;
+        assert_eq!(send_ts_offset(datagram::MEDIA_PATCH), Some(30));
+        assert!(rewrite_send_ts(&mut media, 123_456));
+        let decoded = lrc_proto::media::MediaPacket::decode(&media).expect("decode media");
+        assert_eq!(decoded.send_ts_us, 123_456);
+
+        let fec = lrc_proto::media::FecPacket {
+            kind: datagram::MEDIA_FEC,
+            media_kind: datagram::MEDIA_PATCH,
+            media_id: 7,
+            frame_id: 10,
+            block_start: 0,
+            block_count: 1,
+            parity_index: 0,
+            fec_m: 1,
+            send_ts_us: 1_000,
+            payload: &payload,
+        }
+        .encode()
+        .expect("encode fec");
+        let mut fec = fec;
+        assert_eq!(send_ts_offset(datagram::MEDIA_FEC), Some(20));
+        assert!(rewrite_send_ts(&mut fec, 654_321));
+        let decoded = lrc_proto::media::FecPacket::decode(&fec).expect("decode fec");
+        assert_eq!(decoded.send_ts_us, 654_321);
+
+        assert_eq!(send_ts_offset(datagram::CONTROL), None);
+        assert!(!rewrite_send_ts(&mut [datagram::MEDIA_FEC; 10], 1));
+    }
+
+    // ---------------------------------------------------------- v2 PATCH FEC（LRC-002）
+
+    #[test]
+    fn patch_fec_resets_to_ten_and_rises_on_loss() {
+        let mut ctl = PatchFecController::new(30);
+        ctl.reset(0);
+        assert_eq!(ctl.fec_pct(), 10, "进入 PATCH 必须重置为 10%");
+        // 200ms 节拍之前不动
+        assert_eq!(ctl.tick(100, 25), None);
+        assert_eq!(ctl.fec_pct(), 10);
+        // 2% 丢包 → 每 200ms +5%（≥20‰ 档）
+        assert_eq!(ctl.tick(200, 20), Some(15));
+        assert_eq!(ctl.tick(400, 20), Some(20));
+        assert_eq!(ctl.tick(600, 20), Some(25));
+        // 1–2% 丢包 → +2%
+        assert_eq!(ctl.tick(800, 12), Some(27));
+        // 上限 min(fec_max=30, 50)
+        assert_eq!(ctl.tick(1_000, 500), Some(30));
+        assert_eq!(ctl.tick(1_200, 500), None);
+    }
+
+    #[test]
+    fn patch_fec_decays_after_three_seconds_quiet() {
+        let mut ctl = PatchFecController::new(30);
+        ctl.reset(0);
+        // 先抬到 30%
+        for tick in 1..=6u64 {
+            ctl.tick(tick * 200, 100);
+        }
+        assert_eq!(ctl.fec_pct(), 30);
+        // loss<10‰ 连续 3s 之前不降（安静窗口从第一次安静 tick 起算）
+        for tick in 7..=15u64 {
+            ctl.tick(tick * 200, 0);
+        }
+        assert_eq!(ctl.fec_pct(), 30, "安静窗口未满 3s 不应回落");
+        // 满 3s 后每 200ms -1%，下限 5%
+        let mut now = 3_200u64;
+        while ctl.fec_pct() > V2_PATCH_FEC_FLOOR_PCT {
+            ctl.tick(now, 0);
+            now += 200;
+        }
+        assert_eq!(ctl.fec_pct(), 5);
+        // 静止 30s 后仍 ≤10（验收：静止/轻运动 30s 后 fec≤10）
+        for _ in 0..150 {
+            ctl.tick(now, 0);
+            now += 200;
+        }
+        assert_eq!(ctl.fec_pct(), 5);
+    }
+
+    #[test]
+    fn patch_fec_respects_small_max_and_floor() {
+        let mut ctl = PatchFecController::new(8);
+        ctl.reset(0);
+        assert_eq!(ctl.fec_pct(), 8, "重置值 = min(10, fec_max)");
+        assert_eq!(ctl.tick(200, 1_000), None, "已在上限不应再涨");
+
+        let mut ctl = PatchFecController::new(50);
+        ctl.reset(0);
+        for tick in 1..=20u64 {
+            ctl.tick(tick * 200, 100);
+        }
+        assert_eq!(ctl.fec_pct(), 50);
+        let mut now = 4_200u64;
+        for _ in 0..200 {
+            ctl.tick(now, 0);
+            now += 200;
+        }
+        assert_eq!(ctl.fec_pct(), V2_PATCH_FEC_FLOOR_PCT);
+    }
+
+    // ---------------------------------------------------------- v2 dirty_pending（LRC-009）
+
+    #[test]
+    fn patch_resend_gate_waits_100ms_for_same_snapshot() {
+        let mut gate = PatchResendGate::default();
+        assert!(gate.due(0, false), "还没发过时第一帧就发");
+        gate.note_sent(1_000);
+        assert!(!gate.due(1_050, false), "100ms 内不重发同一快照");
+        assert!(!gate.due(1_099, false), "未满 100ms 不重发");
+        assert!(gate.due(1_100, false), "100ms 未确认必须重发");
+        assert!(gate.due(1_050, true), "有新脏 tile 立即发");
+        gate.reset();
+        assert!(gate.due(1_050, false));
+    }
+
+    /// 验收原文：发 1..3、确认 1..2 → pending 只剩 3（§6.4 的 prefix 确认语义）。
+    #[test]
+    fn dirty_pending_confirm_prefix_leaves_later_patch_tiles() {
+        let grid = Grid::new(BLOCK_SIZE, 256, 128).expect("grid");
+        let mut tracker = DirtyTracker::new(grid, 256, 128);
+        tracker.mark_dirty(&[1, 2, 3], 0);
+        tracker.note_patch_sent(1, &[1]);
+        tracker.note_patch_sent(2, &[2]);
+        tracker.note_patch_sent(3, &[3]);
+        assert_eq!(tracker.confirmed(2), 2);
+        assert_eq!(tracker.pending_snapshot(), vec![3]);
+    }
+
+    #[test]
+    fn dirty_pending_resends_full_snapshot_until_confirmed() {
+        let grid = Grid::new(BLOCK_SIZE, 256, 128).expect("grid");
+        let mut tracker = DirtyTracker::new(grid, 256, 128);
+        let mut gate = PatchResendGate::default();
+
+        // 第 1 帧：tile 1/2 变化 → 标脏、立即发完整快照（frame_id=5）。
+        tracker.mark_dirty(&[1, 2], 0);
+        assert!(gate.due(0, true));
+        let snapshot = tracker.pending_snapshot();
+        assert_eq!(snapshot, vec![1, 2]);
+        tracker.note_patch_sent(5, &snapshot);
+        gate.note_sent(0);
+
+        // 第 2 帧：没有新变化，100ms 内不重发；丢包未确认（feedback 只到 4）时 100ms 后重发。
+        assert!(!gate.due(50, false));
+        assert_eq!(tracker.confirmed(4), 0);
+        assert!(gate.due(100, false));
+        let snapshot = tracker.pending_snapshot();
+        assert_eq!(snapshot, vec![1, 2], "重发的是完整待确认快照");
+        tracker.note_patch_sent(6, &snapshot);
+        gate.note_sent(100);
+
+        // 第 3 帧：tile 3 也变了 → 立即发包含 1/2/3 的完整快照（不是只发 3）。
+        tracker.mark_dirty(&[3], 120);
+        assert!(gate.due(120, true));
+        assert_eq!(tracker.pending_snapshot(), vec![1, 2, 3]);
+        tracker.note_patch_sent(7, &[1, 2, 3]);
+        gate.note_sent(120);
+
+        // feedback 只确认 5/6 时，1/2/3 还在 patch 7 里（新内容在途）→ 保留。
+        assert_eq!(tracker.confirmed(5), 0);
+        assert_eq!(tracker.pending_snapshot(), vec![1, 2, 3]);
+        assert_eq!(tracker.confirmed(7), 3);
+        assert!(tracker.is_empty());
+
+        // 锚点确认后 set_base 清空 pending（确认前不清由采集线程门控保证）。
+        tracker.mark_dirty(&[0], 200);
+        tracker.set_base(99);
+        assert!(tracker.is_empty());
+    }
+
     /// 端到端（无采集/编码器）：Shared → TCP v2 framing → 对端 LinkReader 能读出
     /// MediaPacket（0x81 视频 / 0x82 补丁），且 frame_id/base_frame_id 正确。
     #[test]
@@ -5003,6 +5744,87 @@ mod tests {
             }
         }
         assert!(got_patch, "应能读出补丁 MediaPacket");
+    }
+
+    /// 真实发送路径（TCP v2）：超过 64KB 的补丁必须按 8Mbps pacer 摊开，不能一次性 burst；
+    /// 且每包 send_ts_us 被改写成 pacing 后的真实时刻（§5.4/§6.5，LRC-003）。
+    #[test]
+    fn v2_paced_patch_send_is_spread_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client = std::net::TcpStream::connect(addr).expect("connect");
+        let (stream, _) = listener.accept().expect("accept");
+        let conn = lrc_transport::Conn::from_tcp(stream).expect("conn");
+        let (mut host_writer, _host_reader) = link::from_tcp(conn).expect("split host");
+        host_writer.enter_v2();
+        let conn = lrc_transport::Conn::from_tcp(client).expect("conn client");
+        let (_client_writer, mut client_reader) = link::from_tcp(conn).expect("split client");
+        client_reader.enter_v2();
+
+        let shared = Shared::new(host_writer);
+        shared.set_proto_version(2);
+        let media = NegotiatedMedia::negotiate(
+            &MediaCaps::v2_host_default(320, 240),
+            &MediaCaps::v2_client_default(),
+            0,
+            None,
+        )
+        .expect("media");
+        shared.set_v2_media(Arc::new(V2Media::new(media, 0x0102_0304, (320, 240))));
+
+        // 并发读端：避免 70KB 写满 TCP 缓冲导致发送端阻塞（发送/接收都按真实顺序跑）。
+        let reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut packets = 0usize;
+            let mut first_ts = None;
+            let mut last_ts = 0u64;
+            while packets < 60 {
+                match client_reader
+                    .recv_event(&mut buf, Duration::from_secs(2))
+                    .expect("recv paced")
+                {
+                    Some(LinkPacket::Media(kind)) => {
+                        assert!(
+                            kind == datagram::MEDIA_PATCH || kind == datagram::MEDIA_FEC,
+                            "paced 补丁只能发 MEDIA_PATCH/MEDIA_FEC，实际 {kind:#x}"
+                        );
+                        if kind == datagram::MEDIA_PATCH {
+                            let packet =
+                                lrc_proto::media::MediaPacket::decode(&buf).expect("decode patch");
+                            first_ts.get_or_insert(packet.send_ts_us);
+                            assert!(
+                                packet.send_ts_us >= last_ts,
+                                "send_ts 必须随 pacing 单调递增"
+                            );
+                            last_ts = packet.send_ts_us;
+                        }
+                        packets += 1;
+                    }
+                    Some(LinkPacket::Control) => continue,
+                    None => break,
+                }
+            }
+            (packets, first_ts, last_ts)
+        });
+
+        // >64KB（阈值）→ 必须走 pacer；8Mbps 下 ~66KB 约 66ms。
+        let blob = vec![0u8; 66 * 1024];
+        let started = Instant::now();
+        let patch_id = shared.v2_send_patch(&blob, 1, 222).expect("send paced patch");
+        let elapsed = started.elapsed();
+        let (packets, first_ts, last_ts) = reader.join().expect("paced reader");
+
+        assert!(patch_id > 0);
+        assert_eq!(packets, 60, "应能连续读出分片（含 FEC）");
+        assert!(
+            elapsed >= Duration::from_millis(40),
+            ">64KB 补丁必须被 pacing 摊开，实际耗时 {elapsed:?}"
+        );
+        let first = first_ts.expect("至少有一个数据分片");
+        assert!(
+            last_ts.saturating_sub(first) >= 20_000,
+            "send_ts_us 应覆盖 pacing 时间（first={first} last={last_ts}）"
+        );
     }
 
     /// v2 握手顺序（与真实 lrc-client 一致）：客户端切 v2 后连发

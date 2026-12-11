@@ -2,26 +2,34 @@
 //!
 //! 用法：cargo run --release -p lrc-capture --bin readback-bench -- [轮数]
 
+#[cfg(windows)]
 use std::time::Instant;
 
+#[cfg(windows)]
 use windows::core::Interface;
+#[cfg(windows)]
 use windows::Win32::Foundation::HMODULE;
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
 };
+#[cfg(windows)]
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
+#[cfg(windows)]
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIFactory1, IDXGIAdapter, DXGI_ERROR_NOT_FOUND,
 };
 
+#[cfg(windows)]
 fn stage_desc(w: u32, h: u32) -> D3D11_TEXTURE2D_DESC {
     D3D11_TEXTURE2D_DESC {
         Width: w,
@@ -40,6 +48,7 @@ fn stage_desc(w: u32, h: u32) -> D3D11_TEXTURE2D_DESC {
     }
 }
 
+#[cfg(windows)]
 fn default_desc(w: u32, h: u32) -> D3D11_TEXTURE2D_DESC {
     D3D11_TEXTURE2D_DESC {
         Usage: D3D11_USAGE_DEFAULT,
@@ -48,6 +57,7 @@ fn default_desc(w: u32, h: u32) -> D3D11_TEXTURE2D_DESC {
     }
 }
 
+#[cfg(windows)]
 fn one_round(
     context: &ID3D11DeviceContext,
     src: &ID3D11Texture2D,
@@ -81,6 +91,7 @@ fn one_round(
     (copy_us, map_us, touch_us)
 }
 
+#[cfg(windows)]
 pub fn run_bench(rounds: u32) -> Result<(), Box<dyn std::error::Error>> {
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }
         .map_err(|e| format!("CreateDXGIFactory1: 0x{:08X}", e.code().0 as u32))?;
@@ -151,6 +162,7 @@ pub fn run_bench(rounds: u32) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn main() {
     let rounds: u32 = std::env::args()
         .nth(1)
@@ -161,4 +173,10 @@ fn main() {
         eprintln!("[readback-bench] 失败: {e}");
         std::process::exit(1);
     }
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("readback-bench 仅支持 Windows");
+    std::process::exit(1);
 }

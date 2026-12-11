@@ -6,14 +6,20 @@
 //!
 //! 退出码：0 正常，1 初始化/采集失败（会打印确切 HRESULT）。
 
+#[cfg(windows)]
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use lrc_capture::{hash_block, list_outputs, CaptureError, Capturer, Frame};
+#[cfg(windows)]
 use lrc_proto::Grid;
 
+#[cfg(windows)]
 const DEFAULT_OUT: &str = "D:/lrc/captures/frame0.bgra";
+#[cfg(windows)]
 const BLOCK_SIZE: u16 = 64;
 
+#[cfg(windows)]
 struct Args {
     display: usize,
     seconds: f64,
@@ -24,6 +30,7 @@ struct Args {
     view: bool,
 }
 
+#[cfg(windows)]
 impl Default for Args {
     fn default() -> Self {
         Self {
@@ -38,6 +45,7 @@ impl Default for Args {
     }
 }
 
+#[cfg(windows)]
 fn parse_args() -> Result<Args, String> {
     let mut a = Args::default();
     let mut it = std::env::args().skip(1);
@@ -91,6 +99,7 @@ fn parse_args() -> Result<Args, String> {
     Ok(a)
 }
 
+#[cfg(windows)]
 fn main() {
     // 与生产端一致：物理像素
     dpi_aware();
@@ -109,12 +118,14 @@ fn main() {
     }
 }
 
+#[cfg(windows)]
 fn dpi_aware() {
     // 已经是 DPI aware 或老系统上会失败，都不影响采集
     lrc_capture::set_dpi_aware();
 }
 
 /// 适配器 + 每个适配器的输出（判断走的是独显还是软件/远程适配器）。
+#[cfg(windows)]
 fn print_adapters() {
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_REMOTE, DXGI_ADAPTER_FLAG_SOFTWARE,
@@ -201,6 +212,7 @@ fn print_adapters() {
     }
 }
 
+#[cfg(windows)]
 fn print_outputs() -> Result<usize, Box<dyn std::error::Error>> {
     let outs = list_outputs()?;
     println!("[capture-probe] 显示输出 {} 个:", outs.len());
@@ -218,6 +230,7 @@ fn print_outputs() -> Result<usize, Box<dyn std::error::Error>> {
     Ok(outs.len())
 }
 
+#[cfg(windows)]
 fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     print_adapters();
     let n = print_outputs()?;
@@ -569,11 +582,13 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn frame_count_line(ts_ms: u64) -> u64 {
     ts_ms % 100_000
 }
 
 /// 首帧：块哈希基准 + 内容摘要。
+#[cfg(windows)]
 fn report_first_frame(frame: &Frame, _args: &Args) {
     let grid = Grid::new(BLOCK_SIZE, frame.width, frame.height);
     println!(
@@ -635,6 +650,7 @@ fn report_first_frame(frame: &Frame, _args: &Args) {
     println!("[capture-probe] 非零块哈希 {nonzero}/{count}");
 }
 
+#[cfg(windows)]
 fn save_frame(frame: &Frame, path: &str) -> Result<bool, Box<dyn std::error::Error>> {
     if let Some(parent) = std::path::Path::new(path).parent() {
         if !parent.as_os_str().is_empty() {
@@ -644,4 +660,10 @@ fn save_frame(frame: &Frame, path: &str) -> Result<bool, Box<dyn std::error::Err
     // 紧凑行（stride == width*4），照着 width/height 读即可
     std::fs::write(path, &frame.bgra)?;
     Ok(true)
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("capture-probe 仅支持 Windows");
+    std::process::exit(1);
 }

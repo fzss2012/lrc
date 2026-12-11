@@ -201,8 +201,12 @@ impl DirtyTracker {
 
     /// feedback.frame_id 已确认补丁帧后，把这些帧携带的 tile 从 pending 移除。
     /// 返回移除的 tile 数。
+    ///
+    /// 若同一 tile 还出现在**更晚的未确认**补丁快照里，说明客户端确认的是旧内容，
+    /// 新内容还在途：此时必须保留 pending（§6.4「未确认则重发」），否则丢一个新补丁
+    /// 就会让该 tile 停在两台机器的旧画面上。
     pub fn confirmed(&mut self, feedback_frame_id: u32) -> usize {
-        let mut removed = 0;
+        let mut confirmed_tiles: Vec<u32> = Vec::new();
         loop {
             let Some(front) = self.sent.front() else {
                 break;
@@ -213,15 +217,29 @@ impl DirtyTracker {
             let Some(entry) = self.sent.pop_front() else {
                 break;
             };
-            for tile in entry.tiles {
-                let Some(slot) = self.pending_since.get_mut(tile as usize) else {
-                    continue;
-                };
-                if *slot != CLEAN {
-                    *slot = CLEAN;
-                    self.pending_count = self.pending_count.saturating_sub(1);
-                    removed += 1;
-                }
+            confirmed_tiles.extend(entry.tiles);
+        }
+        if confirmed_tiles.is_empty() {
+            return 0;
+        }
+        // 仍在其后未确认快照里的 tile 不能清（最新内容尚未被 feedback 覆盖）。
+        let still_inflight: HashSet<u32> = self
+            .sent
+            .iter()
+            .flat_map(|patch| patch.tiles.iter().copied())
+            .collect();
+        let mut removed = 0;
+        for tile in confirmed_tiles {
+            if still_inflight.contains(&tile) {
+                continue;
+            }
+            let Some(slot) = self.pending_since.get_mut(tile as usize) else {
+                continue;
+            };
+            if *slot != CLEAN {
+                *slot = CLEAN;
+                self.pending_count = self.pending_count.saturating_sub(1);
+                removed += 1;
             }
         }
         removed
@@ -493,6 +511,22 @@ mod tests {
         t.note_patch_sent(1, &[5]);
         // 回绕后 feedback=1 覆盖 MAX 与 1 两帧。
         assert_eq!(t.confirmed(1), 2);
+        assert!(t.is_empty());
+    }
+
+    /// 回归（LRC-009）：patch 5 带 tile 1，patch 7 又带 tile 1（新内容在途）。
+    /// 只确认 5 时必须保留 tile 1；确认 7 才能清。
+    #[test]
+    fn confirming_old_snapshot_keeps_tile_resent_with_newer_content() {
+        let mut t = tracker_1080();
+        t.mark_dirty(&[1, 2], 0);
+        t.note_patch_sent(5, &[1, 2]);
+        t.note_patch_sent(7, &[1]);
+        assert_eq!(t.confirmed(5), 1, "只应清掉不在新快照里的 tile 2");
+        assert_eq!(t.pending_snapshot(), vec![1]);
+        assert_eq!(t.confirmed(6), 0, "feedback 未覆盖 patch 7 时不能清");
+        assert_eq!(t.pending_snapshot(), vec![1]);
+        assert_eq!(t.confirmed(7), 1);
         assert!(t.is_empty());
     }
 

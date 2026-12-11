@@ -196,10 +196,14 @@ v2 把 lrc 从"块差分 + 可选整帧视频"的单一路径，改为**控制�
 ### 5.1 版本与握手
 
 - `PROTO_VERSION = 2`。**握手分两阶段**：阶段 A（`ClientHello` → `AuthResult`）一律使用 **v1 transport framing**；阶段 B（v2 会话）在收到 `AuthResult(ok)` 后切换为 v2 framing。
-- v2 客户端先以 `version=2` 发起；v2 host **必须**同时接受 1 和 2，`ServerHello.version = min(client, host_max)`。v1 host 对 version=2 回 `AuthResult(reason=2)`（v1 framing）后关闭；v2 客户端收到 `reason=2`、或 500ms 内连 `ServerHello` 都没收到时，关闭连接并以 `version=1`、**v1 framing** 重试一次。若已收到 `ServerHello.version=2`，认证阶段使用 5s 超时，超时按 v2 断线重连，**不得**误降 v1。v2 客户端**不得**在同一连接内混用 v1/v2 媒体。
+- v2 客户端先以 `version=2` 发起；v2 host **必须**同时接受 1 和 2，`ServerHello.version = min(client, host_max)`。v1 host 有两种明确拒绝方式：直接回 `AuthResult(reason=2)`（v1 framing，可能在 `ServerHello` 之前），或 `ServerHello.version=1`。v2 客户端把这两种视为「对端明确不支持 v2」，关闭连接并以 `version=1`、**v1 framing** 重试一次。
+- v2 客户端等 `ServerHello` 的窗口为 **1.5s**；窗口内超时、IO/解码失败都是**瞬时错误**：不得据此降级 v1，应在同一路径以 v2 再试一次（每条路径最多一次），再按其它路径/退避重连继续以 v2 协商。
+- 一旦收到 `ServerHello.version=2`，HostProof/AuthResult 阶段使用 **5s** 超时；超时或读失败按 v2 断线重连，**不得**误降 v1。
+- 降级只在**当前一次连接建立**内生效：连接断开后的下一次重连必须重新以 v2 协商，不继承上一连接（更不跨进程）的降级状态。「兼容模式」标记在 v2 握手成功后立即清除。
+- v2 媒体初始化失败（500ms 内缺少任一方 `MediaCaps`、无可用视频/块编码、编码器不可用）必须记录原因并关闭；客户端对该次连接以 `version=1`、v1 framing 重试一次（下一次重连仍重新协商 v2）。不得在同一 v2 连接内混用 v1 媒体。
 - 版本 1：完全走 v1 路径，不发送/不接受本文消息；v2 host 对 v1 客户端保持 30fps/8MB/VideoFrame/VideoAu 行为不变。
-- 版本 2：双方在 `AuthResult(ok)` 后**同时**切换 v2 framing；随后交换 `ClientCaps(0x08)`/`HostCaps(0x09)` 与 `MediaCaps(0x0A)`。若 500ms 内缺少任一方 MediaCaps，host/client 关闭连接；客户端以 version=1、**v1 framing** 重连一次。v2 会话内不得回退到 v1 媒体（`VideoFrame`/`VideoAu`）。
-- 媒体初始化失败（缺 MediaCaps、无可用视频/块编码、编码器不可用）必须记录原因并关闭；客户端**固定只重试 v1 一次**，不得无限重试 v2。UI 标记“兼容模式/降级”。
+- 版本 2：双方在 `AuthResult(ok)` 后**同时**切换 v2 framing；随后交换 `ClientCaps(0x08)`/`HostCaps(0x09)` 与 `MediaCaps(0x0A)`。MediaCaps 缺失或无交集按上条「媒体初始化失败」处理；v2 会话内不得回退到 v1 媒体（`VideoFrame`/`VideoAu`）。
+- 媒体初始化失败必须记录原因并关闭，UI 标记“兼容模式/降级”；客户端固定只重试 v1 一次，不得无限重试 v2；v2 握手成功建立后必须清除该标记。
 - v2 端点在 **v2 会话**的 v1 `ClientCaps`/`HostCaps` 中填真实 `max_fps`（≥60，除非硬件上限更低）与**兼容 codec 子集**（H.264/HEVC/块编码）；AV1/4:4:4 只放 `MediaCaps`，不能要求 v1 `codec_mask` 表达。v1 会话分支仍用 v1 默认 30fps，不得套用 v2 默认。
 - **`media_id`**：取 `ServerHello.nonce_s[0..4]` 的小端 u32；若为 0 则用 1。它是 v2 会话的媒体上下文 ID，不是 lrc-udp 的 `conn_id`；host/client 的所有 MediaPacket/FEC/Feedback 都使用该值。
 - v2 媒体只在 §5.2 的四个必要位齐全、至少一种视频编码（H.264/HEVC/AV1）和至少一种块编码（LOSSLESS/JPEG/RAW）存在时启动；否则按上条重连 v1。
@@ -559,6 +563,7 @@ pub trait VideoDecoder: Send {
 - 编码 AU 按 1155B 分片；`frag_count` 写入每个分片。
 - FEC：默认 10%；丢包 >5% 升到 20%，>10% 升到 30%；keyframe 额外 +5%（不超过 `fec_max_pct`）。
 - pacing：令牌桶，5ms 窗口；目标 `bitrate_bps * 1.05`；keyframe 允许 2× 突发但必须在 5ms 内平滑。
+- 补丁/ANCHOR 等大帧同样过 pacer（8–20Mbps 可配）；客户端 deadline 必须计入其传输预算（§7.1），不得把正常 pacing 计为 `late_drop`。
 - 媒体队列：≤2 帧；满时丢最旧 P；keyframe 等待队列空或丢弃旧 P 后发送。
 - 每包写 `send_ts_us`；`capture_ts_us` 来自采集。
 - 发送失败：媒体丢包不重连；连续 500ms 无成功发送 → 触发路径降级/重连。
@@ -587,6 +592,7 @@ pub trait VideoDecoder: Send {
 - 最新帧覆盖：只保留 1 个未完成视频帧；新 `frame_id` 到达时丢弃更旧未完成帧（关键帧可保留 1 个）。
 - 重排窗口 ≤1 帧（`--jitter`）：只用于纠正轻微乱序，不形成呈现排队；latest-wins 队列仍为 1。
 - 过期帧：`deadline_ms = max(2*frame_interval_ms, 40 + rtt_ms/2 + jitter_ms)`；`jitter_ms = ewma(|delay_gradient_us|)/1000`，上限 50ms。有时钟 offset 时，把 `capture_ts_us - offset` 换成 client 时钟后与 `now_client` 比较；无 offset 时用本地首片到达时刻 + deadline。超期帧计入 `late_drop`，不阻塞后续帧。
+- **pacing 预算**：补丁帧与 ANCHOR 关键帧的 deadline 额外加 `frame_bytes * 8 / 8_000_000` 秒（host 最小 pacing 速率 + 余量）；否则 host 按 §6.5 正常 pacing 的大补丁会被客户端误判 `late_drop`。普通 P 帧不加该预算。
 - 补丁包单独重组，按 `frame_id` 顺序应用；`base_frame_id` 必须非 0 且等于当前基底视频帧；不匹配或无基底则丢弃并请求 keyframe（reason=loss）。应用成功后把 feedback `frame_id` 更新为该补丁帧，供 host 确认/重发。
 - 统计：`late_drop`、`fec_recovered`、`queue_ms`、`recv_fps`。
 
@@ -748,6 +754,8 @@ every 200ms:
 6. 路径降级/重连（最后手段）。
 
 任何情况下不得先降帧率再降分辨率；不得通过关闭补丁层来省带宽（补丁层是文字清晰度的保证）。§6.6 的弱网表必须引用同一 `step` 定义，不得另写阈值。
+
+> **平台差异（2026-12-11，LRC-010 决策）**：Linux 被控端暂不实现 `apply_step` 的分辨率/编码码率联动——CC 只落地 `fec_pct`，`target_bps`/`step` 仅记录日志，编码器码率与尺寸保持启动参数（`--video-bitrate`/采集尺寸）。Windows 被控端按本节实现完整阶梯。Linux 端后续若要接入码率阶梯，必须先支持编码器按 target 重启/调参，并复用本节同一滞回，不得另写阈值。
 
 ---
 
@@ -1084,10 +1092,14 @@ any -> STOPPED          会话结束
 ## 15. 实现状态（2026-12-11）
 
 - Rust Windows host/client 已默认 v2 会话：两阶段握手、MediaCaps/ContentHint、MediaPacket/FEC/补丁/feedback/ClockSync；TCP 与 UDP direct e2e 已出画面并通过补丁闭环验证（见 RELEASES.md）。
-- v1 兼容：host 同时接受 1/2；客户端 v2 优先、失败降级 v1 一次；examples 与 lrc-linux 固定 v1。
-- 临时取舍：host 仍用 ffmpeg 子进程 H.264 编码（§12.2 进程内硬编未接）；client 为适配其 200ms+ 延迟暂用“本地首片到达 deadline + 关键帧 500ms 宽限”，latest-wins 与 e2e 统计不变；v2 窗口模式暂降级 v1。
-- 未完成：§12.2（NVENC/AMF/QSV/VAAPI、DXGI/WGC/PipeWire、flip/waitable 呈现）、PICO/Harmony 互操作、弱网/长跑/真机验收。
+- Linux host（`lrc-host-linux`）已接入 v2 并作为 yanfa2 生产被控端：managed 会话、X11 采集、补丁/ANCHOR、feedback/CC（仅 FEC）、ClockSync、dirty_pending 重发、补丁/ANCHOR pacing；运行时切显示输出仍会结束 v2 会话（LRC-008 待定）。Linux 控制端 `lrc-client-linux` 仍是 v1（LRC-006 待定）。
+- v1 兼容：host 同时接受 1/2；客户端 v2 优先，仅在「对端明确不支持 v2」或「v2 媒体初始化失败」时对本次连接降级 v1 一次；ServerHello 超时/IO 属瞬时错误，继续 v2 重试；认证阶段 5s；重连重新协商（LRC-001）。examples 固定 v1，v2 窗口模式暂降级 v1。
+- 媒体闭环：Windows 与 Linux host 均实现 dirty_pending（自基底未确认 tile 每 100ms 重发完整快照，feedback 确认后清除）、ANCHOR 未确认重发、PATCH 态 FEC 自适应（10% 起步、丢包升高、无丢包回落）与补丁/ANCHOR pacing（8–20Mbps）；客户端补丁 deadline 计入 pacing 传输预算。
+- Linux 端 CC 只控 FEC（LRC-010 决策）：`target_bps`/`step` 只记录，不改编码码率/分辨率；完整码率阶梯仍需编码器动态重启。
+- 构建可追溯（LRC-011）：host 启动日志打印 git commit/构建时间，`scripts/deploy-yanfa2.sh` + `~/lrc-build` git 工作树记录 commit/sha256；Linux `cargo check --workspace`、Windows `cargo check --workspace --all-targets` 均通过（LRC-004/005，CI 已加门槛）。
+- 临时取舍：host 仍用 ffmpeg 子进程 H.264 编码（§12.2 进程内硬编未接）；client 为适配其 200ms+ 延迟暂用“本地首片到达 deadline + 关键帧 500ms 宽限”，latest-wins 与 e2e 统计不变。
+- 未完成：§12.2（NVENC/AMF/QSV/VAAPI、DXGI/WGC/PipeWire、flip/waitable 呈现）、Linux 控制端 v2、v2 窗口模式、PICO/Harmony 互操作、真机弱网/长跑验收。
 
 ---
 
-*规范：DSH（lead），2026-12-10；实现状态更新 2026-12-11。目标态 v2；Rust Windows host/client 已默认 v2，Linux/移动端仍 v1。落地按 §12 顺序执行，DoD 见 §13.4。*
+*规范：DSH（lead），2026-12-10；实现状态更新 2026-12-11。目标态 v2；Rust Windows host/client 与 Linux host 已默认 v2，Linux 控制端/PICO/Harmony 仍 v1。落地按 §12 顺序执行，DoD 见 §13.4。*

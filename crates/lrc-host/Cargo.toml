@@ -21,9 +21,11 @@ lrc-udp.workspace = true
 lrc-relay.workspace = true
 lrc-clipboard.workspace = true
 lrc-media.workspace = true
-windows = { workspace = true, features = ["Win32_Security_Cryptography"] }
 anyhow.workspace = true
 log.workspace = true
 env_logger.workspace = true
 sha2.workspace = true
 hmac.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Security_Cryptography"] }

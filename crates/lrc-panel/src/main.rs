@@ -9,21 +9,32 @@
 //!   lrc-panel.exe --no-tray  关窗即退出（调试用）
 //!   lrc-panel.exe --reset-config  删除配置，下次运行重建默认模板
 
+#[cfg(windows)]
 mod devices;
+#[cfg(windows)]
 mod ui;
+#[cfg(windows)]
 mod viewer;
 
+#[cfg(windows)]
 use std::process::ExitCode;
+#[cfg(windows)]
 use std::thread;
 
+#[cfg(windows)]
 use lrc_supervisor::{config_file, Daemon};
+#[cfg(windows)]
 use windows::core::PCWSTR;
+#[cfg(windows)]
 use windows::Win32::Foundation::GetLastError;
+#[cfg(windows)]
 use windows::Win32::System::Threading::CreateMutexW;
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
 };
 
+#[cfg(windows)]
 fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -109,4 +120,10 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("lrc-panel 仅支持 Windows");
+    std::process::exit(1);
 }

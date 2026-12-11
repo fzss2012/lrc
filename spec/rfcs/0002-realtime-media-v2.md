@@ -70,8 +70,8 @@
 - 已完成：lrc-proto v2 线格式与边界检查（MediaCaps/MediaPacket/FecPacket/MediaFeedback/ClockSync/KeyframeRequest/ContentHint/MediaControl、FEC 参数与 XOR 恢复、补丁 blob、frame_id 回绕、datagram/relay demux）；消息 ID 0x0A/0x19/0x38/0x39/0x3A 已进 Message 枚举。
 - 已完成：spec/vectors 的 media/caps-v2/feedback/fec/clock 五组向量与 lrc-conformance 的 datagram/FEC 恢复校验（decode→re-encode 字节一致、非法包拒绝）。
 - 已完成：lrc-udp 传输纯逻辑（首字节 demux + relay 信封、pacing 令牌桶、§8.2 CC 状态机、feedback 去重）；lrc-host / lrc-client 的 media 纯逻辑模块（分类器/状态机/补丁/发送；重组/FEC/latest-wins/会话时钟/feedback）。
-- 已完成（2026-12-11）：Windows host/client 会话接入并默认 v2——两阶段握手、MediaCaps/ContentHint、MediaPacket/FEC/补丁/feedback/ClockSync、TCP 与 UDP direct e2e 出画面；v1 兼容（host 接受 1/2，客户端失败降级一次）。
-- 未完成：NVENC/AMF/QSV/VAAPI 进程内编解码、DXGI/WGC/PipeWire 采集、flip/waitable 呈现、v2 窗口模式、PICO/Harmony 互操作与真机验收。Linux host/client 暂固定 v1。
+- 已完成（2026-12-11）：Windows host/client 会话接入并默认 v2——两阶段握手、MediaCaps/ContentHint、MediaPacket/FEC/补丁/feedback/ClockSync、TCP 与 UDP direct e2e 出画面；v1 兼容（host 接受 1/2，客户端仅在对端明确拒绝 v2 或媒体初始化失败时对该次连接降级一次，瞬时错误继续 v2 重试）。Linux host 也已接入 v2。
+- 未完成：NVENC/AMF/QSV/VAAPI 进程内编解码、DXGI/WGC/PipeWire 采集、flip/waitable 呈现、v2 窗口模式、PICO/Harmony 互操作与真机验收。Linux 控制端仍固定 v1（Linux host 已接 v2）。
 - 下一步：硬件编码/采集接入 → 窗口模式与动态分辨率 → 平台/移动端互操作 → 弱网/长跑验收。
 
 ## 8. 备选方案
