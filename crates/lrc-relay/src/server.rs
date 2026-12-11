@@ -49,6 +49,9 @@ struct RoomState {
     client: Option<SocketAddr>,
     client_tag: u32,
     last_seen: Instant,
+    /// 最近一次收到这个客户端包的时刻：只给"还活着的客户端"补发 PeerWants。
+    /// 客户端放弃后 relay 里会留下幽灵登记，否则 host 会一直跟它对上、白等 6 秒。
+    client_seen: Instant,
 }
 
 impl RoomState {
@@ -59,11 +62,15 @@ impl RoomState {
             client: None,
             client_tag: 0,
             last_seen: Instant::now(),
+            client_seen: Instant::now(),
         }
     }
 }
 
 /// relay 服务端。
+/// 客户端最后一次发包距今超过这个时长，就认为它已经放弃，不再给 host 补发 PeerWants。
+const GHOST_CLIENT_TTL: Duration = Duration::from_secs(8);
+
 pub struct Server {
     sock: UdpSocket,
     cfg: ServerConfig,
@@ -136,6 +143,9 @@ impl Server {
         if let Some((room, _tag)) = self.addr_info.get(&from).copied() {
             if let Some(st) = self.rooms.get_mut(&room) {
                 st.last_seen = Instant::now();
+                if st.client == Some(from) {
+                    st.client_seen = Instant::now();
+                }
             }
         }
         match ty {
@@ -160,6 +170,19 @@ impl Server {
                 self.tag_addr.insert(tag, from);
                 self.addr_info.insert(from, (room, tag));
                 self.send_msg(&RelayMsg::RegisterOk { room, tag }, from);
+                // 房间里有客户端在等：把它重新告知 host。
+                //
+                // host 侧等 peer 的窗口很短（面板下发 --peer-wait 2），没等到就关掉 socket
+                // 重新登记，端口和 tag 都换一套。客户端只发一次 CONNECT 时，那条 PeerWants
+                // 往往落在已经关闭的旧地址上，host 永远不知道有人来，客户端 6 秒判死。
+                // 这里在每次（重新）登记时补发一次，配对最多晚一个登记周期。
+                if let Some(st) = self.rooms.get(&room) {
+                    if let Some(client) = st.client {
+                        if st.client_seen.elapsed() <= GHOST_CLIENT_TTL {
+                            self.send_msg(&RelayMsg::PeerWants { room, client }, from);
+                        }
+                    }
+                }
                 if self.cfg.verbose {
                     log::info!("relay: REGISTER room={room} host={from} tag={tag}");
                 }
@@ -186,6 +209,7 @@ impl Server {
                             st.client = Some(from);
                             st.client_tag = tag;
                             st.last_seen = Instant::now();
+                            st.client_seen = Instant::now();
                         }
                         self.tag_addr.insert(tag, from);
                         self.addr_info.insert(from, (room, tag));
@@ -507,5 +531,128 @@ mod tests {
         assert_eq!(T_REGISTER, 0x01);
         assert_eq!(T_REGISTER_OK, 0x81);
         assert_eq!(T_CONNECT_OK, 0x82);
+    }
+
+    /// 回归（PICO 连 Linux「对端 6 秒无响应」的第二道兜底）：
+    /// host 换 socket 重新登记后错过了 PEER_WANTS，只要客户端还在往房间里发数据，
+    /// host 就必须认出来并按 relay 配对，不能再空等到判死。
+    #[test]
+    fn host_pairs_on_forwarded_data_without_peer_wants() {
+        let (addr, stop, h) = start_server(Duration::from_secs(30));
+        let room = 11;
+
+        let old = HostSession::register(addr, room, None).expect("register old");
+        let client = ClientSession::connect(addr, room, None).expect("connect");
+        // host 丢掉旧 socket（--peer-wait 2 的真实行为），PEER_WANTS 随之丢掉
+        drop(old);
+        let mut fresh = HostSession::register(addr, room, None).expect("register fresh");
+        // 把可能补发来的 PEER_WANTS 消费掉，模拟“这条广播丢了”
+        let stop_flag = std::sync::atomic::AtomicBool::new(false);
+        let _ = fresh
+            .wait_peer_or_data(Duration::from_millis(200), &stop_flag)
+            .expect("drain");
+
+        // 客户端仍持续往房间发数据
+        let cs = client.take_socket();
+        let out = RelayMsg::RelayOut {
+            dst_tag: 0,
+            payload: b"still-here".to_vec(),
+        };
+        cs.send_to(&out.encode(), addr).expect("send");
+        thread::sleep(Duration::from_millis(150));
+
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            let w = fresh
+                .wait_peer_or_data(Duration::from_millis(400), &stop_flag)
+                .expect("wait");
+            seen.push(w);
+            if w == crate::PeerWait::RelayData {
+                break;
+            }
+        }
+        assert_eq!(
+            seen.last().copied(),
+            Some(crate::PeerWait::RelayData),
+            "收到转发数据后应直接判定可走 relay（实际 {seen:?}）"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = h.join();
+    }
+
+    /// 回归（PICO 连 Linux「对端 6 秒无响应」）：
+    ///
+    /// host 用很短的 --peer-wait 等客户端时，没等到就关掉 socket、换端口重新登记。
+    /// 客户端只发一次 CONNECT，那条 PeerWants 落在已关闭的旧地址上；host 再登记时
+    /// relay 必须补发一次，否则 host 永远不知道有人来，客户端 6 秒判死。
+    #[test]
+    fn re_register_resends_peer_wants_to_new_host_socket() {
+        let (addr, stop, h) = start_server(Duration::from_secs(30));
+        let mut buf = [0u8; 2048];
+
+        // 1) host 从旧 socket 登记
+        let old = UdpSocket::bind("127.0.0.1:0").expect("bind old host");
+        old.set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("rt");
+        old.send_to(&RelayMsg::Register { room: 7, role: 1 }.encode(), addr)
+            .expect("register");
+        let (n, _) = old.recv_from(&mut buf).expect("RegisterOk");
+        assert!(matches!(
+            RelayMsg::decode(&buf[..n]).expect("decode"),
+            RelayMsg::RegisterOk { .. }
+        ));
+
+        // 2) 客户端 CONNECT：PeerWants 发给旧地址（host 随后放弃这个 socket）
+        let client = UdpSocket::bind("127.0.0.1:0").expect("bind client");
+        client
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("rt");
+        client
+            .send_to(&RelayMsg::Connect { room: 7 }.encode(), addr)
+            .expect("connect");
+        let (n, _) = client.recv_from(&mut buf).expect("ConnectOk");
+        assert!(matches!(
+            RelayMsg::decode(&buf[..n]).expect("decode"),
+            RelayMsg::ConnectOk { .. }
+        ));
+        let (n, _) = old.recv_from(&mut buf).expect("旧 socket 应收到 PeerWants");
+        assert!(matches!(
+            RelayMsg::decode(&buf[..n]).expect("decode"),
+            RelayMsg::PeerWants { .. }
+        ));
+        drop(old);
+
+        // 3) host 换新 socket 重新登记 → 必须补发 PeerWants
+        let fresh = UdpSocket::bind("127.0.0.1:0").expect("bind new host");
+        fresh
+            .set_read_timeout(Some(Duration::from_millis(1000)))
+            .expect("rt");
+        fresh
+            .send_to(&RelayMsg::Register { room: 7, role: 1 }.encode(), addr)
+            .expect("register again");
+        let mut got_register_ok = false;
+        let mut got_peer_wants = false;
+        for _ in 0..3 {
+            match fresh.recv_from(&mut buf) {
+                Ok((n, _)) => match RelayMsg::decode(&buf[..n]).expect("decode") {
+                    RelayMsg::RegisterOk { .. } => got_register_ok = true,
+                    RelayMsg::PeerWants { .. } => {
+                        got_peer_wants = true;
+                        break;
+                    }
+                    _ => {}
+                },
+                Err(_) => break,
+            }
+        }
+        assert!(got_register_ok, "新 socket 应先收到 RegisterOk");
+        assert!(
+            got_peer_wants,
+            "host 重新登记后必须收到补发的 PeerWants（否则客户端 6 秒判死）"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = h.join();
     }
 }
