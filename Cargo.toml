@@ -19,7 +19,7 @@ members = [
     "crates/lrc-panel",
     "crates/lrc-directory",
     "crates/lrc-conformance",
-    "crates/lrc-hdc",
+    "crates/lrc-clipboard",
 ]
 
 [workspace.package]
@@ -38,13 +38,13 @@ lrc-video = { path = "crates/lrc-video" }
 lrc-adapt = { path = "crates/lrc-adapt" }
 lrc-audio = { path = "crates/lrc-audio" }
 lrc-linux = { path = "crates/lrc-linux" }
+lrc-clipboard = { path = "crates/lrc-clipboard" }
 lrc-udp = { path = "crates/lrc-udp" }
 lrc-relay = { path = "crates/lrc-relay" }
 lrc-supervisor = { path = "crates/lrc-supervisor" }
 lrc-panel = { path = "crates/lrc-panel" }
 lrc-directory = { path = "crates/lrc-directory" }
 lrc-conformance = { path = "crates/lrc-conformance" }
-lrc-hdc = { path = "crates/lrc-hdc" }
 
 anyhow = "1"
 thiserror = "2"

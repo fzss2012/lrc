@@ -7,6 +7,13 @@
 .deploy/
 /dist/
 
+# Windows 保留名：ssh 以 UserKnownHostsFile=NUL 连接时会落下一个同名文件，
+# 该名字无法用 Win32 API 删除，不要让它进版本库。
+/NUL
+
+# 本地工具临时目录（不要进版本库）
+/.dsh-tmp/
+
 # Monorepo app build outputs / local config
 /apps/pico/.gradle/
 /apps/pico/build/

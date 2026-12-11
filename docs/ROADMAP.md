@@ -73,15 +73,13 @@
 - 自建 IddCx 虚拟屏（无头机才需要）
 - 完整复刻 zstd rect/palette/pixel_map 变换（先做 zstd + 左预测）
 
-## M6 HDC 远控通道（Windows → HarmonyOS，2026-12-05 完成实现）
+## M6 HDC 远控通道（Windows → HarmonyOS，2026-12-05 实现 → 2026-12-07 移除）
 
-- [x] HdcBridge：设备发现/uitest 版本门禁/组件 md5 推送/fport 36000–36999/daemon 起停与清理（`crates/lrc-hdc`）
-- [x] VideoClient：h2 手写 gRPC（onStart/IDR/onEnd）+ protobuf（实测 payload=field3、valBytes=field5）+ SPS 解析 + FFmpeg H.264 解码
-- [x] InputClient：uitest agent JSON-RPC（串行/2s 超时/节流）+ uinput 按键 + uiInput 文本 + 坐标映射
-- [x] UI：面板设备列表合并 HDC 真远控设备（行后缀「（HDC 真远控，需要开发者模式）」，选中即连接）+ 许可提示 + 独立远控窗口（D3D11）
-- [x] 错误码/状态机/看门狗/重连/静态画面不误判/清理（规范 §3/§4/§7）
-- [x] 真机链路验证：PLA-AL10 / HarmonyOS 7.0.0.111 / uitest 7.0.0.1 / 无线调试，视频首帧 1316×2832 + 输入注入
-- [x] 华为 hosScrcpy/hdc 组件随仓库内置（`tools/`），个人自用开箱可用（`THIRD-PARTY-NOTICES.md`：禁止商用/再分发）
-- [ ] H3 物理旋转、H5 锁屏探测（ROM 差异）、H7 多设备、H8 30 分钟长稳（见实现文档 §6）
+按「不再需要 hdc 控制鸿蒙系统」的决定整体移除该通道：
 
-验收与限制：[docs/HDC-REMOTE-IMPLEMENTATION.md](HDC-REMOTE-IMPLEMENTATION.md)。
+- 删除 `crates/lrc-hdc`（HdcBridge / VideoClient / InputClient）、两个 `lrc-hdc*` 可执行文件与面板 HDC 设备入口；
+- 删除随仓库内置的 hosScrcpy jar 与 hdc 工具链（`tools/`）及 `THIRD-PARTY-NOTICES.md`；
+- 删除 `spec/HDC-REMOTE.md`、RFC 0001、`docs/HDC-REMOTE-IMPLEMENTATION.md`、`scripts/verify-hdc.ps1` 与发布脚本中的组件打包。
+
+HarmonyOS 侧只保留 App 内自有协议通道（零售系统上被控为投屏/协助级，输入受无障碍授权限制）。
+历史实现与真机验证结论见 git 历史（提交 676134f…96916d1）。
