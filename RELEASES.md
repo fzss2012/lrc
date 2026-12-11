@@ -10,7 +10,7 @@
 - 握手与能力：AuthResult(ok) 后双端切 v2 framing（TCP 控制 0x80|len|payload、媒体 kind|len|payload；UDP 控制包外层 0x80、媒体数据报首字节 kind）；交换 MediaCaps(0x0A)/ContentHint(0x39)，协商 H.264+补丁层与 fps/fec 上限；ClockSync(0x38)、KeyframeRequest(0x19)、MediaControl(0x3A) 已接。
 - 媒体路径：视频 AU→MediaPacket(0x81)+XOR FEC(0x83)；块模式→补丁 blob(0x82)+ANCHOR 基底（补丁模式编码线程只放 ANCHOR，避免 P 帧推进 client base）；client 重组/FEC/latest-wins/H.264 解码/补丁合成；50ms MediaFeedback(0x84) → host CC（仅 UDP VIDEO 态；TCP 按 §5.3 关闭 CC；PATCH 态不受视频 CC 惩罚）；补丁/ANCHOR 大帧 pacing（Windows/Linux 默认 8Mbps，Linux 可用 `LRC_V2_PACE_MBPS` 调 8–20）；Linux PATCH 态 FEC 自适应（10% 起步、丢包升高、无丢包回落）；dirty_pending 未确认快照 100ms 重发。
 - 本机 e2e（Windows，同机 display 1 避递归）：TCP 与 UDP direct 均 proto=2、ANCHOR=1、静止/小动画补丁持续增长（v2_patch 数百）、v2_late=0、ClockSync offset/rtt 正常；UDP 持续运动场景 video_fps≈31。
-- 测试：lrc-client 105、lrc-host 88、lrc-media 45、lrc-udp 48（Windows）/49（Linux）、lrc-proto 46、lrc-transport 15、lrc-linux 82（Linux）、conformance verify 114；Windows `cargo check --workspace --all-targets` + `cargo test --workspace -- --test-threads=1`、Ubuntu `cargo check --workspace` + 跨平台/Linux 测试均通过；CI 已加对应门槛；examples 固定 v1。
+- 测试：lrc-client 105、lrc-host 88、lrc-media 45、lrc-udp 48（Windows）/49（Linux）、lrc-proto 46、lrc-transport 15、lrc-linux 80（Linux；另有 2 个 X11 集成测试 ignored）、conformance verify 114；Windows `cargo check --workspace --all-targets` + `cargo test --workspace -- --test-threads=1`、Ubuntu `cargo check --workspace` + 跨平台/Linux 测试均通过；CI 已加对应门槛；examples 固定 v1。
 - 已知限制：v2 不支持窗口模式/`--video off|hevc`（降级 v1）；Linux 端 CC 只控 FEC（LRC-010 决策），分辨率/帧率档只记日志；PATCH 补丁码率自适应与 text_tiles 优先未接；硬件编解码/采集/flip 呈现仍待 §12.2/§12.5；Linux host 已走 v2，Linux 控制端/PICO/Harmony 仍走 v1；client 暂用“本地首片到达 deadline + 关键帧 500ms 宽限”适配当前 ffmpeg 子进程延迟。
 
 ### 2026-12-11 问题台账修复（docs/ISSUES.md）

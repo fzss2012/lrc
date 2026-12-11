@@ -15,17 +15,17 @@
 
 | ID | 级别 | 主题 | 状态 |
 |---|---|---|---|
-| LRC-001 | S1 | 客户端 v2 降级粘性，重连后整场退回 v1 | 待修 |
-| LRC-002 | S2 | 补丁态 FEC 冻结在 29–30%，丢包为 0 时仍然浪费带宽 | 待修 |
-| LRC-003 | S2 | 补丁帧突发无 pacing（单帧最大 745KB、秒峰 6.2Mbps） | 待修 |
-| LRC-004 | S2 | Windows `--all-targets` / `cargo test` 被 panel example 打断 | 待修 |
-| LRC-005 | S2 | Linux 上 `cargo check --workspace` 不可用（Windows-only crate 依赖未隔离） | 待修 |
+| LRC-001 | S1 | 客户端 v2 降级粘性，重连后整场退回 v1 | 已修复（b2a2055） |
+| LRC-002 | S2 | 补丁态 FEC 冻结在 29–30%，丢包为 0 时仍然浪费带宽 | 已修复（b2a2055） |
+| LRC-003 | S2 | 补丁帧突发无 pacing（单帧最大 745KB、秒峰 6.2Mbps） | 已修复（b2a2055） |
+| LRC-004 | S2 | Windows `--all-targets` / `cargo test` 被 panel example 打断 | 已修复（b2a2055） |
+| LRC-005 | S2 | Linux 上 `cargo check --workspace` 不可用（Windows-only crate 依赖未隔离） | 已修复（b2a2055） |
 | LRC-006 | S2 | Linux 控制端 `lrc-client-linux` 仍是 v1 | 待定 |
-| LRC-007 | S3 | 规范/发行说明与实现漂移（spec §15、RELEASES） | 待修 |
+| LRC-007 | S3 | 规范/发行说明与实现漂移（spec §15、RELEASES） | 已修复（b2a2055） |
 | LRC-008 | S2 | v2 下切显示/窗口模式会断流 | 待定 |
-| LRC-009 | S3 | PATCH 未实现 `dirty_pending` 重发（spec §6.4/§7 未达标） | 待修 |
-| LRC-010 | S3 | CC 的 target/step 只记日志，编码器不跟随 | 待定 |
-| LRC-011 | S3 | yanfa2 构建源不是 git，二进制不可追溯 | 待修 |
+| LRC-009 | S3 | PATCH 未实现 `dirty_pending` 重发（spec §6.4/§7 未达标） | 已修复（b2a2055） |
+| LRC-010 | S3 | CC 的 target/step 只记日志，编码器不跟随 | 已修复（决策，b2a2055） |
+| LRC-011 | S3 | yanfa2 构建源不是 git，二进制不可追溯 | 已修复（b2a2055） |
 
 ---
 
@@ -54,6 +54,12 @@
 
 **验收**：relay 路径连续 10 次「连接→断开→重连」均为 `negotiated=2`；host 忙时重连 3 次内回到 v2。
 
+**修复记录（b2a2055）**：
+- `V2_SERVER_HELLO_WAIT` 改为 1.5s；ServerHello 超时/IO/解码失败归 `Transient`，同路径最多重试一次 v2，再换路径/退避，全程不降级。
+- 收到 `ServerHello.version=2` 后认证阶段改 5s；超时/断链按 v2 断线重连。只有 `ServerHello.version!=2`、`AuthResult.reason=VERSION_MISMATCH`（含 v1 host 先回 reason=2）才 `Downgrade`。
+- `force_v1` 收窄到单次「连接建立」作用域，断线后重连重新以 v2 协商；v1 回退置兼容模式，v2 握手成功立即清除。
+- 验证：`cargo test -p lrc-client` **105 passed**（超时/断链/显式 v1/重试分类/兼容模式复位）。真机 relay 连续 10 次重连未执行（本环境无 relay 客户端 GUI 现场），留待真机回归。
+
 ---
 
 ## LRC-002 补丁态 FEC 冻结（S2）
@@ -68,6 +74,10 @@
 
 **验收**：静止/轻运动 30s 后 `fec<=10`；注入 2% 丢包能升到 ≥20%；恢复后 30s 回落。
 
+**修复记录（b2a2055）**：
+- 新增 `PatchFecController`：进入 PATCH 重置 `min(10,fec_max)`；PATCH+UDP 每 200ms 按最新 feedback `loss_permille` 调整（≥20‰ +5%、10–20‰ +2%），无丢包连续 3s 后每拍 -1%，下限 5%、上限 `min(fec_max,50)`；只动 FEC，不动 target/step/编码器。
+- 验证：lrc-linux 单测 43 passed（重置/上升≥20%/3s 回落/上限/floor）；真机注入 2% 丢包未执行（无可控丢包现场），留待真机回归。
+
 ---
 
 ## LRC-003 补丁突发无 pacing（S2）
@@ -80,6 +90,11 @@
 锚点帧也过同一 pacer（可优先队列）。
 
 **验收**：700KB 帧在 10Mbps 预算下 ~600ms 平滑发完；relay `udp_loss` 不升、客户端 `v2_late` 不升。
+
+**修复记录（b2a2055）**：
+- Linux host 新增 `send_media_batch_paced`：补丁/ANCHOR 大帧（>64KB）走 `lrc_udp::media::Pacer` 令牌桶，默认 8Mbps、`LRC_V2_PACE_MBPS=8..20` 可调；逐包 sleep ≤5ms 且不持写锁，发包前改写真实 `send_ts_us`；普通视频帧不 pacing。
+- 客户端 `recv.rs` 给补丁/ANCHOR 的 deadline 叠加传输预算 `frame_bytes*8/8Mbps*120%+5ms`，避免正常 pacing 被误判 `late_drop`；普通 P 帧保持严格 deadline。
+- 验证：单测模拟 700KiB@10Mbps≈568ms、单次等待≤5ms；真实 TCP 66KB 补丁耗时 >40ms 且 send_ts 覆盖 pacing；lrc-client 105 passed（700KB 补丁 717ms 接受/1.2s 丢/普通大 P 帧严格/ANCHOR 宽限+预算）。真机 relay 700KB e2e 未执行。
 
 ---
 
@@ -104,6 +119,10 @@ fn main() { eprintln!("window_smoke 仅支持 Linux"); }
 
 **验收**：Windows 上 `cargo check --workspace --all-targets`、`cargo test --workspace` 通过。
 
+**修复记录（b2a2055）**：
+- `window_smoke` 的 use/main/draw 加 `#[cfg(target_os="linux")]` + 非 Linux 空 main；同时给 lrc-capture/lrc-render 的 probe bin 加非 Windows 占位 main，保证 Linux 全目标检查也不被拖累。
+- 验证：Windows `cargo check --workspace --all-targets` 通过；`cargo test --workspace -- --test-threads=1` **通过**（非单线程时既有 `lrc-udp::tests::lossy_10_percent_still_delivers_all_in_order` 在测试并行满载下 120s 超时，单独重跑 15s 通过，与本修复无关）。
+
 ---
 
 ## LRC-005 Linux 上 workspace check 不可用（S2）
@@ -118,6 +137,11 @@ fn main() { eprintln!("window_smoke 仅支持 Linux"); }
 CI 增加 Linux 侧 `cargo check --workspace` 门槛。
 
 **验收**：Linux `cargo check --workspace` 通过；Windows 不受影响。
+
+**修复记录（b2a2055）**：
+- 6 个 crate（lrc-audio/lrc-capture/lrc-client/lrc-host/lrc-panel/lrc-render）的 `windows` 依赖移入 `[target.'cfg(windows)'.dependencies]`；lrc-audio/lrc-capture/lrc-render lib 加 `#![cfg(windows)]`；lrc-client/lrc-host/lrc-panel bin 加模块门与非 Windows 占位 main；probe bin 同步门控。
+- CI：Windows leg 加 `cargo check --workspace --all-targets`；Ubuntu leg 加 `cargo check --workspace` 与 lrc-media/lrc-linux 测试。
+- 验证：yanfa2（Ubuntu 24.04，cargo 1.99.1）`cargo check --workspace` 通过；Windows 全目标检查/测试通过。
 
 ---
 
@@ -142,6 +166,8 @@ CI 增加 Linux 侧 `cargo check --workspace` 门槛。
 
 **建议**：更新 §15 与 0.2.0 条目，指向 `docs/YANFA2.md §8`。
 
+**修复记录（b2a2055）**：已同步 `spec/REALTIME-MEDIA.md` §5.1/§6.5/§7.1/§8.3/§15、`RELEASES.md`、`spec/CAPABILITIES.md`、`spec/rfcs/0002-realtime-media-v2.md`、`docs/YANFA2.md` §5/§6/§8，覆盖 Linux host v2、Linux 控制端 v1、瞬时错误不降级、PATCH FEC/pacing/dirty_pending、LRC-010 决策与构建可追溯流程。
+
 ---
 
 ## LRC-008 v2 下切显示/窗口模式断流（S2，待定）
@@ -163,6 +189,12 @@ CI 增加 Linux 侧 `cargo check --workspace` 门槛。
 
 **建议**：按 spec 实现；注意与 ANCHOR 流程的互动（锚点确认前不清集合）。
 
+**修复记录（b2a2055）**：
+- `V2CaptureState` 持 `DirtyTracker` + `PatchResendGate`：变化 tile 标脏、每帧发完整待确认快照、100ms 未确认重发、feedback.frame_id 确认后清除；ANCHOR 确认前不清，确认后才 `set_base`；VIDEO↔PATCH 切换清空。
+- 共享修正 `lrc-media::patch::DirtyTracker.confirmed`：同一 tile 仍在更晚未确认快照里时保留 pending，避免丢一个新补丁后画面停在旧内容（Windows host 同样受益）。
+- ANCHOR 未确认按 §6.4 改为重发：确认窗口 `max(500ms, 传输时间+400ms)`，最多发 4 次；确认前不开补丁、不切 base，4 次失败结束会话。
+- 验证：lrc-media **45 passed**、lrc-linux host bin **43 passed**（100ms 重发/完整快照/确认前缀/锚点清空/确认窗口/重试上限）；yanfa2 `test -p lrc-linux` 通过。真机丢 feedback 注入未执行。
+
 ---
 
 ## LRC-010 CC target/step 未落地（S3，待定）
@@ -171,6 +203,8 @@ CI 增加 Linux 侧 `cargo check --workspace` 门槛。
 
 **建议**：先做码率阶梯（`--video-bitrate` + 滞回，避免频繁重启 ffmpeg），分辨率档后续；
 或明确「Linux 端 CC 只控 FEC」并写进规范。
+
+**修复记录（b2a2055，决策落实）**：选择「Linux 端 CC 只控 FEC」——已在 `spec/REALTIME-MEDIA.md` §8.3/§15 与 `docs/YANFA2.md` §8.3 写明：`target_bps`/`step` 只记录，不改编码码率/分辨率；PATCH 态 FEC 单独自适应。完整码率阶梯需后续实现编码器动态码率/重启并复用同一滞回。
 
 ---
 
@@ -185,6 +219,17 @@ CI 增加 Linux 侧 `cargo check --workspace` 门槛。
 
 **验收**：从仓库任意 commit 可复现出相同 sha256 的二进制。
 
+**修复记录（b2a2055）**：
+- yanfa2 `~/lrc-build` 已由 tar 快照转为 **git 工作树**（本次验证 checkout 到 `b2a2055`）；旧快照归档在 `~/lrc-build-snapshot-20261211.tgz` 与 `~/lrc-build.snapshot-20261211/`（不含 target）。
+- 新增 `scripts/deploy-yanfa2.sh`：fetch/checkout → 构建 → 备份 → 安装 → 重启面板 → `deploy.log` 记录 `commit/dirty/sha256/built/ref`；支持 `--ref/--repro/--rollback/--no-restart/--dry-run`。Windows 侧包装 `scripts/remote/deploy-yanfa2.ps1`。
+- `crates/lrc-host/build.rs` 与 `crates/lrc-linux/build.rs` 注入 `LRC_GIT_COMMIT` / `LRC_GIT_DIRTY` / `LRC_BUILD_TIME`（`SOURCE_DATE_EPOCH` 优先）；`lrc-host` / `lrc-host-linux` 启动日志已打印。
+- **验证（未触碰生产 `~/lrc/bin`）**：
+  - 安全演练：`LRC_BIN_DIR=/tmp/lrc-deploy-test/bin bash scripts/deploy-yanfa2.sh --ref refs/heads/fix-verify --repro --no-restart --yes` 走通备份/安装/日志；`deploy.log` 记录 `commit=b2a2055… sha256=46ba6f39… built=2026-12-11T12:45:04Z`；`--rollback` 恢复成功。
+  - 可复现：同一 commit + `SOURCE_DATE_EPOCH=1796993104`，在 `~/lrc-build/target` 与全新 `/tmp/lrc-repro-b` 各构建一次，sha256 均为 `46ba6f3982e290a1fd8f3a686a309d12f02b4e6bc212ff3b66d19072137a6ad4`。
+  - 生产 `~/lrc/bin/lrc-host-linux.real` 仍是 15:04 的旧二进制（`06e1cea7…`，早于 build-info 机制）；本次未部署。
+- 遗留：`~/mxx/lrc` 是另一份开发 checkout（`master`，比 `origin/feat/linux-v2` 多 9 个未推送提交，含 Linux 控制端 v2 / 补丁重发 / CC 等），已归档 `~/yanfa2-master-20261211.bundle`；这些提交不在 `~/lrc-build`，部署前需先 push/merge 到 origin。
+- 本次修复提交 `b2a2055` 已用 bundle 归档到 `~/lrc-fix-b2a2055.bundle`，并在 `~/lrc-build` 建了本地分支 `fix-verify`；工作树默认仍 checkout `origin/feat/linux-v2`。
+
 ---
 
 ## 已确认正常（回归基线）
@@ -197,17 +242,37 @@ CI 增加 Linux 侧 `cargo check --workspace` 门槛。
 ## 复现命令
 
 ```bash
-# Windows：全目标检查（当前会失败，见 LRC-004）
+# Windows：全目标检查（LRC-004，应通过）
 cargo check --workspace --all-targets
 
-# Linux：可编译子集（243 项测试）
-ssh yanfa2 'cd ~ && ./build.sh test -p lrc-proto -p lrc-udp -p lrc-transport \
-  -p lrc-linux -p lrc-media -p lrc-codec -p lrc-adapt -p lrc-relay -p lrc-conformance'
+# Windows：全量测试（LRC-004）。既有 lrc-udp lossy 用例对测试并行敏感，
+# 满载时偶发 120s 超时；单线程模式稳定通过，也可单独重跑该用例。
+cargo test --workspace -- --test-threads=1
 
-# Linux：全 workspace（当前会失败，见 LRC-005）
-ssh yanfa2 'cd ~ && ./build.sh check --workspace'
+# Linux：全 workspace 检查（LRC-005，应通过）
+ssh yanfa2 'cd ~/lrc-build && ./build.sh check --workspace'
+
+# Linux：跨平台/Linux 关键测试
+ssh yanfa2 'cd ~/lrc-build && ./build.sh test -p lrc-proto -p lrc-udp -p lrc-transport \
+  -p lrc-linux -p lrc-media -p lrc-conformance'
 
 # 线上协议与 FEC
 ssh yanfa2 'grep -E "ClientHello version|协议协商" ~/lrc/host-debug.log | tail -4'
 ssh yanfa2 'grep "^t=" ~/lrc/host-debug.log | tail -1'
 ```
+
+## 验收记录（2026-12-11）
+
+环境：Windows 本机（rustc 1.93.1）；yanfa2（Ubuntu 24.04，rustc 1.99.1，32 核）。代码提交 `b2a2055`。
+
+| 检查 | 结果 |
+|---|---|
+| Windows `cargo check --workspace --all-targets` | 通过 |
+| Windows `cargo test --workspace -- --test-threads=1` | 通过；默认并行下既有 lrc-udp lossy 用例 120s 超时（单独重跑 15.22s 通过） |
+| yanfa2 `cargo check --workspace` | 通过（从零首次检查亦通过） |
+| yanfa2 `cargo test -p lrc-udp -p lrc-media -p lrc-linux -p lrc-proto -p lrc-transport -p lrc-conformance -- --test-threads=1` | 通过（lrc-udp 49 = 44 lib + 5 loopback、lrc-media 45、lrc-linux 80 + 2 ignored、lrc-proto 46、lrc-transport 15、conformance 3） |
+| `cargo test -p lrc-client`（Windows） | 105 passed |
+| `cargo test -p lrc-host`（Windows） | 88 passed |
+| LRC-011 可复现构建 | 两次独立构建 sha256 一致：`46ba6f3982e290a1fd8f3a686a309d12f02b4e6bc212ff3b66d19072137a6ad4` |
+
+未执行的真机验收：relay 连续 10 次重连、2% 丢包注入、700KB 补丁 pacing 的 relay e2e、丢 feedback 注入。这些需要可交互客户端 + 可控 relay/丢包现场；本轮以单测与安全演练覆盖。

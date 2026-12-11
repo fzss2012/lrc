@@ -193,6 +193,8 @@ ssh -F C:\Users\sss\.ssh\lrc-ssh-config yanfa2 "cd ~/lrc-build && git fetch --pr
 - **旁支仓库**：`~/mxx/lrc` 是另一份开发 checkout（`master`，比 `origin/feat/linux-v2`
   多 9 个未推送提交，含 Linux 控制端 v2 / 补丁重发 / CC 码率等）。已归档
   `~/yanfa2-master-20261211.bundle`；这些提交**不在** `~/lrc-build` 里，部署前需先 push/merge 到 origin。
+- **本次修复提交**：`b2a2055`（ISSUES LRC-001…011）已用 bundle 归档到 `~/lrc-fix-b2a2055.bundle`，
+  并在 `~/lrc-build` 建了本地分支 `fix-verify`；工作树默认仍 checkout `origin/feat/linux-v2`。
 
 ## 6. 部署与回滚
 
