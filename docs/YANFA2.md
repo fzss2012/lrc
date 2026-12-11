@@ -213,35 +213,53 @@ P2P 打开：信令 118.24.79.47:7801，房间 <room>，模式 auto
 会话建立：path=…
 ```
 
-Windows 客户端 `--stats` 期望（账号模式）：`proto=2`（新版）或 `proto=1`（当前旧 host）、
-`path=relay_udp|direct_udp|tcp`、`video_fps>0`（运动时）、静止时补丁计数增长。
+Windows 客户端 `--stats` 期望（账号模式，v2 已启用）：`proto=2`、`media_id` 非 0、
+`path=relay_udp|direct_udp|tcp`、运动时 `video_fps>0`、静止时 `v2_patch` 增长、`v2_late=0`。
 
-## 8. 协议版本现状与 v2 切换
+## 8. 协议版本现状
 
-**现状（2026-12-11）**：yanfa2 上的 host 是 2026-12-06 构建的 **v1 协议**二进制。
-Windows 客户端默认先试 v2，被拒后降级 v1，所以窗口标题会显示 **「yanfa2（兼容模式）」**。
+**现状（2026-12-11 起）**：yanfa2 上的 host 已是 **v2 协议**二进制，且同时保留 managed 模式。
+Windows 面板连接后窗口标题就是 **`yanfa2`**（不再有「兼容模式」后缀），
+`host-debug.log` 里能看到 `proto=2`、`v2 补丁 frame_id=… base=…`、`v2: feedback 应用进度`。
 
-原因不在环境，在代码：`crates/lrc-linux` 的 host/client 目前硬编码 `PROTO_VERSION_V1`，
-收到 `ClientHello.version=2` 会回 `AuthResult(reason=VERSION_MISMATCH)` 并关闭连接。
+历史：2026-12-06 的二进制是 v1，客户端会先试 v2、被拒后降级并显示「（兼容模式）」。
 
-### 8.1 让 yanfa2 走 v2 的步骤
+### 8.1 实现要点（排查时看这里）
 
-1. 在开发机把 v2 会话接入 `crates/lrc-linux/src/bin/lrc-host-linux.rs`
-   （版本协商接受 1/2 → `enter_v2` → MediaCaps/ContentHint → 视频 AU 转 MediaPacket+FEC
-   → 块模式转补丁 → feedback 喂 CC → ClockSync/KeyframeRequest）。
-2. `cargo check -p lrc-linux` 本地过一遍（该 crate 在 Windows 上也能编译）。
-3. 按 §5.1 同步源码到 `~/lrc-build`。
-4. 按 §5.2 构建、按 §6 备份并替换、重启面板。
-5. 按 §7 验收：Windows 客户端 `--stats` 应显示 `proto=2`、`media_id` 非 0、
-   运动时 `video_fps>0`、静止时 `v2_patch` 增长、`v2_late=0`。
+- 握手：`negotiate_version(hello.version)` 接受 1/2，`ServerHello.version=min(client,2)`；
+  managed 会话（`--managed`）走同一条路径，凭据/nonce 不变。
+- v2 分支：`enter_v2` → 发 Host `MediaCaps` → 500ms/300ms 窗口收 ClientCaps（回 `HostCaps`）
+  /MediaCaps/ContentHint → 协商 H.264 + 补丁层；窗口内到达的 Input/Ping/剪贴板会排队，不丢。
+- 媒体：视频 AU → MediaPacket(0x81)+FEC(0x83)；块模式 → 补丁(0x82)+ANCHOR 基底；
+  客户端 feedback(0x84) 驱动锚点确认、CC（仅 UDP 视频态）、FEC 比例。
+- v1 兼容：`negotiated==1` 时所有 v2 分支不进入，线上字节与旧版一致。
+
+### 8.2 再次升级的步骤（同步源码 → 构建 → 部署）
+
+1. 开发机：`cargo check -p lrc-linux --all-targets`、`cargo test -p lrc-linux`。
+2. 打包同步：`tar -cf /tmp/src.tar Cargo.toml Cargo.lock crates spec docs scripts`
+   → `scp` 到 yanfa2 → 在 `~/lrc-build` 里 `tar -xf`（**不要覆盖 `~/lrc/bin`**）。
+3. 构建：`~/build.sh build --release -p lrc-linux`。
+4. 部署：备份 `lrc-host-linux.real` → `install -m 755` 新二进制 → 重启面板（§6）。
+5. 验收：§7；另确认 `--managed` 可用（新二进制必须支持，否则面板拉不起来）。
 
 > 回滚随时可用：`~/lrc/bin/lrc-host-linux.real.bak-*` + §6 的回滚命令。
+> 已确认可用的回滚点：`lrc-host-linux.real.bak-20261211-1504`（v1 managed）、
+> `lrc-host-linux.real.bak-20261211-1305`（v1 managed，同日另一份）。
+
+### 8.3 已知限制（v2 on yanfa2）
+
+- 运行中切显示/窗口模式、采集尺寸变化会结束 v2 会话（客户端回退 v1）；窗口模式 v2 暂未接。
+- v2 只用 H.264；`--video off` 时 v2 会话关闭。
+- CC 的 target/step 只记日志（不重启编码器、不调分辨率）；FEC 比例会跟随反馈。
+- 补丁模式若遇到大片变化会切视频，来回切换时会重新发 ANCHOR（正常现象，偶有 1-2 帧停顿）。
+- 补丁丢包没有 dirty_pending 重发，靠下一次像素变化或客户端 `KeyframeRequest` 恢复。
 
 ## 9. 排障
 
 | 现象 | 可能原因 | 处理 |
 |---|---|---|
-| 客户端标题「（兼容模式）」 | host 仍是 v1（见 §8） | 升级 host，或接受降级 |
+| 客户端标题「（兼容模式）」 | host 仍是 v1（见 §8），或 v2 协商失败后降级 | 看 `host-debug.log` 里的 `v2 媒体协商` / `拒绝` 行 |
 | 客户端报「对端 6.0 秒无响应（NAT 映射可能已过期）」 | relay 配对窗口错过 / `p2p=direct` 不回退 relay / 网络抖动 | 确认 `p2p=auto`、`peer_wait≥10`；重连一次 |
 | 面板设备列表显示「离线 · 最后在线 …」 | 目录心跳失败或账号未登录 | 面板重新登录；检查 `personal-directory.txt` |
 | 面板提示「旧密码服务 … 仍在运行」 | `lrc-host-linux.service` 被启用 | `systemctl --user disable --now lrc-host-linux` |
