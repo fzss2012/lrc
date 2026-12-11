@@ -247,7 +247,11 @@ Windows 面板连接后窗口标题就是 **`yanfa2`**（不再有「兼容模�
 > 已确认可用的回滚点：`lrc-host-linux.real.bak-20261211-1504`（v1 managed）、
 > `lrc-host-linux.real.bak-20261211-1305`（v1 managed，同日另一份）。
 
-### 8.3 已知限制（v2 on yanfa2）
+### 8.3 已知限制与问题台账
+
+> 完整问题清单（含证据/根因/验收标准）见 [`docs/ISSUES.md`](ISSUES.md)。
+
+**已知限制（v2 on yanfa2）**
 
 - 运行中切显示/窗口模式、采集尺寸变化会结束 v2 会话（客户端回退 v1）；窗口模式 v2 暂未接。
 - v2 只用 H.264；`--video off` 时 v2 会话关闭。
