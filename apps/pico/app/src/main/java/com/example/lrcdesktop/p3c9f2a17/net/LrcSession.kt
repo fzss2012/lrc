@@ -90,6 +90,9 @@ class LrcSession(
         fun onFrameReady()
 
         fun onDisconnected(reason: String)
+
+        /** 对端推来了剪贴板文本（CLIPBOARD_SET）。 */
+        fun onClipboard(text: String) {}
     }
 
     private val main = dispatcher
@@ -168,6 +171,29 @@ class LrcSession(
             return
         }
         send(Proto.input(event))
+    }
+
+    /**
+     * 逐码点发送文本（KeyUnicode down+up），供串流页文本框/语音听写使用。
+     * 代理对按一个码点发送，避免把 emoji 拆成两个无效字符。
+     */
+    fun sendText(text: String) {
+        var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            sendInput(InputEvent.KeyUnicode(cp, true))
+            sendInput(InputEvent.KeyUnicode(cp, false))
+            i += Character.charCount(cp)
+        }
+    }
+
+    /** 把本机剪贴板推给对端（对端声明 CLIPBOARD 能力时才发）。 */
+    fun sendClipboard(text: String) {
+        val caps = hostCaps
+        if (caps != null && !caps.supports(FeatureBits.CLIPBOARD)) return
+        if (hostViewOnly) return
+        if (text.isEmpty()) return
+        send(Proto.clipboardText(text))
     }
 
     fun selectDisplay(index: Int) = send(Proto.selectDisplay(index))
@@ -315,6 +341,12 @@ class LrcSession(
                         listener.onWindows(msg.list)
                         if (first) listener.onWindowModeAvailable(true)
                     })
+                }
+                is Incoming.Clipboard -> {
+                    if (msg.kind == Proto.CLIPBOARD_SET && msg.text.isNotEmpty()) {
+                        val text = msg.text
+                        main.post(Runnable { listener.onClipboard(text) })
+                    }
                 }
                 is Incoming.Au -> {
                     // 视频通道只在桌面模式：窗口模式 host 强制块模式，不会发 AU。

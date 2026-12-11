@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use lrc_audio::{pcm_stats, AudioFormat, LoopbackCapturer, OpusEncoder};
 use lrc_proto::{
     auth_reason, AudioFrame, AuthResult, DisplayInfo, InputEvent, Message, Pong, SelectDisplay,
-    ServerHello, PROTO_VERSION,
+    ServerHello, PROTO_VERSION_V1,
 };
 use lrc_transport::{Conn, ConnReader, ConnWriter};
 
@@ -105,9 +105,7 @@ fn spawn_reader(
                     }
                     Ok(Message::RequestFull) => mark(&markers, "MARK request_full"),
                     // 快捷键被客户端吃掉的话，这里不该看到数字键（扫描码 0x02..=0x0A）
-                    Ok(Message::Input(InputEvent::Key {
-                        scancode, ..
-                    })) => {
+                    Ok(Message::Input(InputEvent::Key { scancode, .. })) => {
                         input_keys.fetch_add(1, Ordering::Relaxed);
                         if (0x02..=0x0A).contains(&scancode) {
                             input_digit_keys.fetch_add(1, Ordering::Relaxed);
@@ -138,7 +136,7 @@ fn handshake(conn: &mut Conn) -> Result<(), String> {
         *b = (i as u8).wrapping_mul(17).wrapping_add(3);
     }
     let hello = Message::ServerHello(ServerHello {
-        version: PROTO_VERSION,
+        version: PROTO_VERSION_V1,
         width: 1920,
         height: 1080,
         rotation: 0,
@@ -268,8 +266,8 @@ fn run() -> Result<(), String> {
     let format = AudioFormat::default();
     let tone = synth_tone(format, 12.0);
     let block = format.bytes_per_20ms();
-    let mut encoder = OpusEncoder::new(format, 32_000, None)
-        .map_err(|e| format!("创建 Opus 编码器失败: {e}"))?;
+    let mut encoder =
+        OpusEncoder::new(format, 32_000, None).map_err(|e| format!("创建 Opus 编码器失败: {e}"))?;
     let mut seq: u32 = 1;
     let mut saved: Vec<Vec<u8>> = Vec::new();
     let mut out = Vec::new();
@@ -335,10 +333,7 @@ fn run() -> Result<(), String> {
         send_packet(&tx, &mut seq, au);
         burst += 1;
     }
-    mark(
-        &args.markers,
-        &format!("MARK burst_sent count={burst}"),
-    );
+    mark(&args.markers, &format!("MARK burst_sent count={burst}"));
 
     // 3.4 再按实时节奏发 ~1 秒，确认通道没被打挂
     let loop_start = Instant::now();
@@ -361,10 +356,7 @@ fn run() -> Result<(), String> {
             std::thread::sleep(target - now);
         }
     }
-    mark(
-        &args.markers,
-        &format!("MARK audio_done sent={after}"),
-    );
+    mark(&args.markers, &format!("MARK audio_done sent={after}"));
 
     // 7) 收尾：等外部按快捷键 / 采集结束
     std::thread::sleep(Duration::from_millis(1500));

@@ -1,0 +1,575 @@
+[
+  {
+    "name": "media_video-min-1b",
+    "kind": "datagram",
+    "datagram": "media_video",
+    "direction": "H2C",
+    "hex": "8101040302010100000000000000000001000100000000401e18240a0600f4411e18240a060001000000000011",
+    "fields": {
+      "kind": 129,
+      "flags": 1,
+      "media_id": 16909060,
+      "frame_id": 1,
+      "base_frame_id": 0,
+      "frag_index": 0,
+      "frag_count": 1,
+      "frame_bytes": 1,
+      "capture_ts_us": 1700000000000000,
+      "send_ts_us": 1700000000000500,
+      "fec_m": 0,
+      "payload_len": 1,
+      "is_key": true,
+      "is_anchor": false,
+      "is_last_frag": true
+    },
+    "notes": "最小帧：frame_bytes=1、frag_count=1、载荷 1B"
+  },
+  {
+    "name": "media_video-max-1155b",
+    "kind": "datagram",
+    "datagram": "media_video",
+    "direction": "H2C",
+    "hex": "8101040302010100000000000000000001008304000000401e18240a0600f4411e18240a060083040000000021466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb",
+    "fields": {
+      "kind": 129,
+      "flags": 1,
+      "media_id": 16909060,
+      "frame_id": 1,
+      "base_frame_id": 0,
+      "frag_index": 0,
+      "frag_count": 1,
+      "frame_bytes": 1155,
+      "capture_ts_us": 1700000000000000,
+      "send_ts_us": 1700000000000500,
+      "fec_m": 0,
+      "payload_len": 1155,
+      "is_key": true,
+      "is_anchor": false,
+      "is_last_frag": true
+    },
+    "notes": "单分片最大载荷 1155B（44B 头 -> 1199B 数据报）"
+  },
+  {
+    "name": "media_video-frag-boundary-1156-frag0",
+    "kind": "datagram",
+    "datagram": "media_video",
+    "direction": "H2C",
+    "hex": "8101040302010100000000000000000002008404000000401e18240a0600f4411e18240a060083040000000022476c91b6db00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec",
+    "fields": {
+      "kind": 129,
+      "flags": 1,
+      "media_id": 16909060,
+      "frame_id": 1,
+      "base_frame_id": 0,
+      "frag_index": 0,
+      "frag_count": 2,
+      "frame_bytes": 1156,
+      "capture_ts_us": 1700000000000000,
+      "send_ts_us": 1700000000000500,
+      "fec_m": 0,
+      "payload_len": 1155,
+      "is_key": true,
+      "is_anchor": false,
+      "is_last_frag": false
+    },
+    "notes": "1156B -> 2 片；非最后一片必须填满 1155B"
+  },
+  {
+    "name": "media_video-frag-boundary-1156-frag1",
+    "kind": "datagram",
+    "datagram": "media_video",
+    "direction": "H2C",
+    "hex": "8101040302010100000000000000010002008404000000401e18240a0600f4411e18240a060001000000000011",
+    "fields": {
+      "kind": 129,
+      "flags": 1,
+      "media_id": 16909060,
+      "frame_id": 1,
+      "base_frame_id": 0,
+      "frag_index": 1,
+      "frag_count": 2,
+      "frame_bytes": 1156,
+      "capture_ts_us": 1700000000000000,
+      "send_ts_us": 1700000000000500,
+      "fec_m": 0,
+      "payload_len": 1,
+      "is_key": true,
+      "is_anchor": false,
+      "is_last_frag": true
+    },
+    "notes": "最后一片 1B；frag_index+frag_count 共同决定期望长度"
+  },
+  {
+    "name": "media_video-frag-boundary-2310-frag1",
+    "kind": "datagram",
+    "datagram": "media_video",
+    "direction": "H2C",
+    "hex": "8101040302010100000000000000010002000609000000401e18240a0600f4411e18240a060083040000000012375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc",
+    "fields": {
+      "kind": 129,
+      "flags": 1,
+      "media_id": 16909060,
+      "frame_id": 1,
+      "base_frame_id": 0,
+      "frag_index": 1,
+      "frag_count": 2,
+      "frame_bytes": 2310,
+      "capture_ts_us": 1700000000000000,
+      "send_ts_us": 1700000000000500,
+      "fec_m": 0,
+      "payload_len": 1155,
+      "is_key": true,
+      "is_anchor": false,
+      "is_last_frag": true
+    },
+    "notes": "恰好 2×1155B：最后一片也是满片"
+  },
+  {
+    "name": "media_video-frag-boundary-2311-frag2",
+    "kind": "datagram",
+    "datagram": "media_video",
+    "direction": "H2C",
+    "hex": "8101040302010100000000000000020003000709000000401e18240a0600f4411e18240a060001000000000002",
+    "fields": {
+      "kind": 129,
+      "flags": 1,
+      "media_id": 16909060,
+      "frame_id": 1,
+      "base_frame_id": 0,
+      "frag_index": 2,
+      "frag_count": 3,
+      "frame_bytes": 2311,
+      "capture_ts_us": 1700000000000000,
+      "send_ts_us": 1700000000000500,
+      "fec_m": 0,
+      "payload_len": 1,
+      "is_key": true,
+      "is_anchor": false,
+      "is_last_frag": true
+    },
+    "notes": "2311B -> 3 片，最后一片 1B"
+  },
+  {
+    "name": "media_video-444-hdr",
+    "kind": "datagram",
+    "datagram": "media_video",
+    "direction": "H2C",
+    "hex": "811d04030201000100000000000000000200d007000000401e18240a0600f4411e18240a0600830400000000254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef",
+    "fields": {
+      "kind": 129,
+      "flags": 29,
+      "media_id": 16909060,
+      "frame_id": 256,
+      "base_frame_id": 0,
+      "frag_index": 0,
+      "frag_count": 2,
+      "frame_bytes": 2000,
+      "capture_ts_us": 1700000000000000,
+      "send_ts_us": 1700000000000500,
+      "fec_m": 0,
+      "payload_len": 1155,
+      "is_key": true,
+      "is_anchor": false,
+      "is_last_frag": false
+    },
+    "notes": "444+HDR+10BIT 与编码配置一致；flags 按位断言"
+  },
+  {
+    "name": "media_video-anchor-key",
+    "kind": "datagram",
+    "datagram": "media_video",
+    "direction": "H2C",
+    "hex": "8103040302010101000000000000000001006400000000401e18240a0600f4411e18240a0600640000000000264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94b9de03284d7297bce1062b5075",
+    "fields": {
+      "kind": 129,
+      "flags": 3,
+      "media_id": 16909060,
+      "frame_id": 257,
+      "base_frame_id": 0,
+      "frag_index": 0,
+      "frag_count": 1,
+      "frame_bytes": 100,
+      "capture_ts_us": 1700000000000000,
+      "send_ts_us": 1700000000000500,
+      "fec_m": 0,
+      "payload_len": 100,
+      "is_key": true,
+      "is_anchor": true,
+      "is_last_frag": true
+    },
+    "notes": "PATCH 锚点：视频 KEY+ANCHOR，客户端替换基底但不进入 VIDEO"
+  },
+  {
+    "name": "media_video-frame-id-wrap-low",
+    "kind": "datagram",
+    "datagram": "media_video",
+    "direction": "H2C",
+    "hex": "8101040302010100000000000000000001000a00000000401e18240a0600f4411e18240a06000a0000000000274c7196bbe0052a4f74",
+    "fields": {
+      "kind": 129,
+      "flags": 1,
+      "media_id": 16909060,
+      "frame_id": 1,
+      "base_frame_id": 0,
+      "frag_index": 0,
+      "frag_count": 1,
+      "frame_bytes": 10,
+      "capture_ts_us": 1700000000000000,
+      "send_ts_us": 1700000000000500,
+      "fec_m": 0,
+      "payload_len": 10,
+      "is_key": true,
+      "is_anchor": false,
+      "is_last_frag": true
+    },
+    "notes": "frame_id 回绕后的低值 1（0 保留为非法）；比较按模 2^32"
+  },
+  {
+    "name": "media_video-frame-id-max",
+    "kind": "datagram",
+    "datagram": "media_video",
+    "direction": "H2C",
+    "hex": "810104030201ffffffff00000000000001000a00000000401e18240a0600f4411e18240a06000a0000000000274c7196bbe0052a4f74",
+    "fields": {
+      "kind": 129,
+      "flags": 1,
+      "media_id": 16909060,
+      "frame_id": 4294967295,
+      "base_frame_id": 0,
+      "frag_index": 0,
+      "frag_count": 1,
+      "frame_bytes": 10,
+      "capture_ts_us": 1700000000000000,
+      "send_ts_us": 1700000000000500,
+      "fec_m": 0,
+      "payload_len": 10,
+      "is_key": true,
+      "is_anchor": false,
+      "is_last_frag": true
+    },
+    "notes": "frame_id 上界 0xFFFFFFFF"
+  },
+  {
+    "name": "media_video-fec-protected",
+    "kind": "datagram",
+    "datagram": "media_video",
+    "direction": "H2C",
+    "hex": "8141040302014d0000000000000000000300b80b000000401e18240a0600f4411e18240a0600830401000000284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2",
+    "fields": {
+      "kind": 129,
+      "flags": 65,
+      "media_id": 16909060,
+      "frame_id": 77,
+      "base_frame_id": 0,
+      "frag_index": 0,
+      "frag_count": 3,
+      "frame_bytes": 3000,
+      "capture_ts_us": 1700000000000000,
+      "send_ts_us": 1700000000000500,
+      "fec_m": 1,
+      "payload_len": 1155,
+      "is_key": true,
+      "is_anchor": false,
+      "is_last_frag": false
+    },
+    "notes": "FEC_PROTECTED + fec_m=1；同帧各分片 fec_m 必须一致"
+  },
+  {
+    "name": "media_video-eos",
+    "kind": "datagram",
+    "datagram": "media_video",
+    "direction": "H2C",
+    "hex": "8121040302010002000000000000000001003200000000401e18240a0600f4411e18240a0600320000000000294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e",
+    "fields": {
+      "kind": 129,
+      "flags": 33,
+      "media_id": 16909060,
+      "frame_id": 512,
+      "base_frame_id": 0,
+      "frag_index": 0,
+      "frag_count": 1,
+      "frame_bytes": 50,
+      "capture_ts_us": 1700000000000000,
+      "send_ts_us": 1700000000000500,
+      "fec_m": 0,
+      "payload_len": 50,
+      "is_key": true,
+      "is_anchor": false,
+      "is_last_frag": true
+    },
+    "notes": "EOS：会话结束前最后一帧"
+  },
+  {
+    "name": "media_patch-normal",
+    "kind": "datagram",
+    "datagram": "media_patch",
+    "direction": "H2C",
+    "hex": "8200040302012a00000029000000000001000200000000401e18240a0600f4411e18240a06000200000000000000",
+    "fields": {
+      "kind": 130,
+      "flags": 0,
+      "media_id": 16909060,
+      "frame_id": 42,
+      "base_frame_id": 41,
+      "frag_index": 0,
+      "frag_count": 1,
+      "frame_bytes": 2,
+      "capture_ts_us": 1700000000000000,
+      "send_ts_us": 1700000000000500,
+      "fec_m": 0,
+      "payload_len": 2,
+      "is_key": false,
+      "is_anchor": false,
+      "is_last_frag": true
+    },
+    "notes": "补丁帧 base_frame_id=41 指向当前基底视频帧；不推进基底"
+  },
+  {
+    "name": "relay_media-video-inbound",
+    "kind": "datagram",
+    "datagram": "relay_media",
+    "direction": "H2C",
+    "hex": "9044332211810104030201070000000000000000000100c800000000401e18240a0600f4411e18240a0600c800000000002a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed",
+    "fields": {
+      "kind": 129,
+      "flags": 1,
+      "media_id": 16909060,
+      "frame_id": 7,
+      "base_frame_id": 0,
+      "frag_index": 0,
+      "frag_count": 1,
+      "frame_bytes": 200,
+      "capture_ts_us": 1700000000000000,
+      "send_ts_us": 1700000000000500,
+      "fec_m": 0,
+      "payload_len": 200,
+      "is_key": true,
+      "is_anchor": false,
+      "is_last_frag": true,
+      "tag": 287454020,
+      "inbound": true,
+      "inner": "media_video"
+    },
+    "notes": "relay 入站 0x90 | tag | MediaPacket；内层重新编码必须回到原信封载荷"
+  },
+  {
+    "name": "relay_media-patch-outbound",
+    "kind": "datagram",
+    "datagram": "relay_media",
+    "direction": "H2C",
+    "hex": "10ddccbbaa8200040302012a00000029000000000001000200000000401e18240a0600f4411e18240a06000200000000000000",
+    "fields": {
+      "kind": 130,
+      "flags": 0,
+      "media_id": 16909060,
+      "frame_id": 42,
+      "base_frame_id": 41,
+      "frag_index": 0,
+      "frag_count": 1,
+      "frame_bytes": 2,
+      "capture_ts_us": 1700000000000000,
+      "send_ts_us": 1700000000000500,
+      "fec_m": 0,
+      "payload_len": 2,
+      "is_key": false,
+      "is_anchor": false,
+      "is_last_frag": true,
+      "tag": 2864434397,
+      "inbound": false,
+      "inner": "media_patch"
+    },
+    "notes": "relay 出站 0x10 | tag | 补丁分片"
+  },
+  {
+    "name": "relay_media-feedback-inbound",
+    "kind": "datagram",
+    "datagram": "relay_media",
+    "direction": "C2H",
+    "hex": "908877665584020900000004030201070000000800000040e201000000000000127a000cfeffff0c000300040006003c003c000a000100",
+    "fields": {
+      "flags": 2,
+      "feedback_seq": 9,
+      "media_id": 16909060,
+      "frame_id": 7,
+      "highest_seen": 8,
+      "recv_bytes": 123456,
+      "recv_bitrate_bps": 8000000,
+      "delay_gradient_us": -500,
+      "loss_permille": 12,
+      "fec_recovered": 3,
+      "decode_ms": 4,
+      "present_ms": 6,
+      "display_hz": 60,
+      "target_fps": 60,
+      "fec_observed_pct": 10,
+      "late_drop": 1,
+      "tag": 1432778632,
+      "inbound": true,
+      "inner": "feedback"
+    },
+    "notes": "relay 内层 MediaFeedback（客户端 feedback 经 relay 回 host）"
+  },
+  {
+    "name": "control-v1-packet",
+    "kind": "datagram",
+    "datagram": "control",
+    "direction": "C2H",
+    "hex": "8001002a",
+    "fields": {
+      "inner_kind": 1,
+      "inner_len": 3,
+      "inner_hex": "01002a"
+    },
+    "notes": "0x80 CONTROL 后是完整 v1 可靠 UDP 包（首字节 0x01 DATA）"
+  },
+  {
+    "name": "relay_control-inbound",
+    "kind": "datagram",
+    "datagram": "relay_control",
+    "direction": "H2C",
+    "hex": "900df0ad0b8001002a",
+    "fields": {
+      "tag": 195948557,
+      "inbound": true,
+      "inner": "control",
+      "inner_kind": 1,
+      "inner_len": 3
+    },
+    "notes": "relay 入站信封内层 0x80 CONTROL -> v1 DATA；先剥信封再分流"
+  },
+  {
+    "name": "relay_control-v1-outbound",
+    "kind": "datagram",
+    "datagram": "relay_control",
+    "direction": "C2H",
+    "hex": "10010000000200000000",
+    "fields": {
+      "tag": 1,
+      "inbound": false,
+      "inner": "control",
+      "inner_kind": 2,
+      "inner_len": 5
+    },
+    "notes": "relay 信封内层直接是 v1 可靠包（0x02 ACK），无需 0x80 包装"
+  },
+  {
+    "name": "invalid-video-frag-count-mismatch",
+    "kind": "invalid_datagram",
+    "hex": "8101040302010900000000000000000003008404000000401e18240a0600f4411e18240a060083040000000030557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa1f44698eb3d8fd22476c91b6db00254a6f94b9de03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597ea3c8ed12375c81a6cbf0153a5f84a9cef3183d6287acd1f61b40658aafd4f91e43688db2d7fc21466b90b5daff24496e93b8dd02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7fa4c9ee13385d82a7ccf1163b6085aacff4193e6388add2f71c41668bb0d5fa",
+    "notes": "frag_count=3 与 ceil(1156/1155)=2 不符"
+  },
+  {
+    "name": "invalid-patch-base-zero",
+    "kind": "invalid_datagram",
+    "hex": "8201040302010900000000000000000001000200000000401e18240a0600f4411e18240a06000200000000000000",
+    "notes": "补丁 base_frame_id 必须非 0"
+  },
+  {
+    "name": "invalid-video-base-nonzero",
+    "kind": "invalid_datagram",
+    "hex": "8101040302010900000005000000000001000100000000401e18240a0600f4411e18240a060001000000000030",
+    "notes": "视频帧 base_frame_id 必须为 0"
+  },
+  {
+    "name": "invalid-video-encrypted",
+    "kind": "invalid_datagram",
+    "hex": "8180040302010900000000000000000001000100000000401e18240a0600f4411e18240a060001000000000030",
+    "notes": "v2.0 flags.bit7 ENCRYPTED 必须 0"
+  },
+  {
+    "name": "invalid-video-reserved",
+    "kind": "invalid_datagram",
+    "hex": "8101040302010900000000000000000001000100000000401e18240a0600f4411e18240a060001000000010030",
+    "notes": "MediaPacket.reserved 必须 0"
+  },
+  {
+    "name": "invalid-video-oversized-payload",
+    "kind": "invalid_datagram",
+    "hex": "8101040302010900000000000000000001008404000000401e18240a0600f4411e18240a0600840400000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "notes": "payload_len=1156 超过 1155 上限"
+  },
+  {
+    "name": "invalid-video-oversized-datagram",
+    "kind": "invalid_datagram",
+    "hex": "810104030201090000000000000000000100b004000000401e18240a0600f4411e18240a0600b00400000000bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "notes": "数据报总长超过 1200B（MediaPacket 头 + 1200B 载荷）"
+  },
+  {
+    "name": "invalid-video-truncated-header",
+    "kind": "invalid_datagram",
+    "hex": "8101040302010900000000000000000001000100000000401e18240a0600f4411e18240a06000100000000",
+    "notes": "43B 不足固定头 44B"
+  },
+  {
+    "name": "invalid-video-anchor-without-key",
+    "kind": "invalid_datagram",
+    "hex": "8102040302010900000000000000000001000100000000401e18240a0600f4411e18240a060001000000000030",
+    "notes": "ANCHOR 必须同时 KEY=1"
+  },
+  {
+    "name": "invalid-patch-anchor",
+    "kind": "invalid_datagram",
+    "hex": "8202040302010900000005000000000001000200000000401e18240a0600f4411e18240a06000200000000000000",
+    "notes": "补丁帧不得带 ANCHOR（ANCHOR 只允许视频 KEY+ANCHOR）"
+  },
+  {
+    "name": "invalid-video-frame-id-zero",
+    "kind": "invalid_datagram",
+    "hex": "8101040302010000000000000000000001000100000000401e18240a0600f4411e18240a060001000000000030",
+    "notes": "frame_id 0 保留为非法（回绕后的有效值从 1 开始）"
+  },
+  {
+    "name": "invalid-video-media-id-zero",
+    "kind": "invalid_datagram",
+    "hex": "8101000000000900000000000000000001000100000000401e18240a0600f4411e18240a060001000000000030",
+    "notes": "media_id 必须来自 ServerHello.nonce_s 且非 0"
+  },
+  {
+    "name": "invalid-video-frag-index",
+    "kind": "invalid_datagram",
+    "hex": "8101040302010900000000000000020001000100000000401e18240a0600f4411e18240a060001000000000030",
+    "notes": "frag_index 必须 < frag_count"
+  },
+  {
+    "name": "invalid-video-frame-bytes-zero",
+    "kind": "invalid_datagram",
+    "hex": "8101040302010900000000000000000001000000000000401e18240a0600f4411e18240a0600000000000000",
+    "notes": "frame_bytes 必须 > 0"
+  },
+  {
+    "name": "invalid-video-fec-m",
+    "kind": "invalid_datagram",
+    "hex": "8101040302010900000000000000000001000100000000401e18240a0600f4411e18240a060001000101000030",
+    "notes": "fec_m 超过 MAX_FEC_BLOCKS=256"
+  },
+  {
+    "name": "invalid-video-payload-len-mismatch",
+    "kind": "invalid_datagram",
+    "hex": "8101040302010900000000000000000001008304000000401e18240a0600f4411e18240a060009000000000030557a9fc4e90e33587d",
+    "notes": "payload_len=9 与实际剩余 10B 不符"
+  },
+  {
+    "name": "invalid-video-short-payload",
+    "kind": "invalid_datagram",
+    "hex": "8101040302010900000000000000000001008304000000401e18240a0600f4411e18240a060064000000000030557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a8fb4d9fe23486d92b7dc01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577ca1c6eb10355a7f",
+    "notes": "单分片 frame_bytes=1155 但实际载荷仅 100B（非最后一片必须填满）"
+  },
+  {
+    "name": "invalid-video-zero-last-frag",
+    "kind": "invalid_datagram",
+    "hex": "8101040302010900000000000000010002008404000000401e18240a0600f4411e18240a0600000000000000",
+    "notes": "最后一片长度必须 ≥1（frag_count=2 但第二片为空）"
+  },
+  {
+    "name": "invalid-video-unknown-kind",
+    "kind": "invalid_datagram",
+    "hex": "8501040302010900000000000000000001000100000000401e18240a0600f4411e18240a060001000000000030",
+    "notes": "0x85..0x8F 保留 kind 必须丢弃"
+  },
+  {
+    "name": "invalid-relay-truncated",
+    "kind": "invalid_datagram",
+    "hex": "90000000",
+    "notes": "relay 信封不足 5B，parse_relay_envelope 返回 None 后按未知 kind 丢弃"
+  }
+]

@@ -13,6 +13,8 @@ pub const USAGE: &str = "\
   --room <N>         房间号（host/client 相同），默认 1
   --p2p auto|off|direct|relay  P2P 模式
   --stats            每秒打印一行 fps= recv_kbps= decoded_blocks= ...
+  --display-hz <hz>  本机显示刷新率提示（默认 60；窗口启动后会按显示器自动探测）
+  --fps <hz>         v2 期望/最大解码帧率（默认 60）
   -h, --help         显示本帮助
 ";
 
@@ -60,6 +62,10 @@ pub struct Config {
     pub width: u32,
     /// 窗口客户区默认高度（物理像素）
     pub height: u32,
+    /// 本机显示刷新率提示（v2 ContentHint / MediaFeedback；窗口启动后会按显示器修正）
+    pub display_hz: u16,
+    /// v2 期望/最大解码帧率（ContentHint）
+    pub fps: u16,
 }
 
 impl Default for Config {
@@ -77,6 +83,8 @@ impl Default for Config {
             p2p: P2pMode::Auto,
             width: 1280,
             height: 720,
+            display_hz: 60,
+            fps: 60,
         }
     }
 }
@@ -208,6 +216,24 @@ impl Config {
                 "--audio-dump" => {
                     cfg.audio_dump = Some(take_value(inline, &mut it, "--audio-dump")?);
                 }
+                "--display-hz" => {
+                    let value = take_value(inline, &mut it, "--display-hz")?;
+                    let hz: u16 = value
+                        .parse()
+                        .map_err(|e| format!("--display-hz 需要整数: {e}"))?;
+                    if !(1..=240).contains(&hz) {
+                        return Err(String::from("--display-hz 取值范围 1..240"));
+                    }
+                    cfg.display_hz = hz;
+                }
+                "--fps" => {
+                    let value = take_value(inline, &mut it, "--fps")?;
+                    let fps: u16 = value.parse().map_err(|e| format!("--fps 需要整数: {e}"))?;
+                    if !(1..=240).contains(&fps) {
+                        return Err(String::from("--fps 取值范围 1..240"));
+                    }
+                    cfg.fps = fps;
+                }
                 "--signal" => {
                     cfg.signal = Some(take_value(inline, &mut it, "--signal")?);
                 }
@@ -238,7 +264,11 @@ impl Config {
                 Some(p) => {
                     cfg.password = p.to_string();
                 }
-                None => return Err(String::from("缺少 --password <密码>（或环境变量 LRC_PASSWORD）")),
+                None => {
+                    return Err(String::from(
+                        "缺少 --password <密码>（或环境变量 LRC_PASSWORD）",
+                    ))
+                }
             }
         }
         // --connect 可选：给了 --signal 且 --p2p != off 时 P2P 优先，TCP 只是兜底
@@ -261,9 +291,7 @@ where
 {
     match inline {
         Some(v) => Ok(v),
-        None => it
-            .next()
-            .ok_or_else(|| format!("参数 {flag} 缺少取值")),
+        None => it.next().ok_or_else(|| format!("参数 {flag} 缺少取值")),
     }
 }
 
@@ -341,6 +369,32 @@ mod tests {
     }
 
     #[test]
+    fn parses_display_hint_options() {
+        let parsed = parse(&[
+            "--connect=a:1",
+            "--password=p",
+            "--display-hz=144",
+            "--fps",
+            "120",
+        ])
+        .expect("parse");
+        match parsed {
+            Parsed::Run(cfg) => {
+                assert_eq!(cfg.display_hz, 144);
+                assert_eq!(cfg.fps, 120);
+            }
+            Parsed::Help => panic!("should run"),
+        }
+        assert!(parse(&["--connect=a:1", "--password=p", "--display-hz=0"]).is_err());
+        assert!(parse(&["--connect=a:1", "--password=p", "--fps=999"]).is_err());
+        // 默认值保持 60/60（v2 baseline）
+        match parse(&["--connect=a:1", "--password=p"]).unwrap() {
+            Parsed::Run(cfg) => assert_eq!((cfg.display_hz, cfg.fps), (60, 60)),
+            Parsed::Help => panic!("should run"),
+        }
+    }
+
+    #[test]
     fn parses_p2p_options() {
         let parsed = parse(&[
             "--connect",
@@ -390,14 +444,46 @@ mod tests {
             Parsed::Help => panic!("should run"),
         }
         // relay/direct 模式同样可以省略 --connect
-        assert!(parse(&["--password", "p", "--signal", "1.2.3.4:7801", "--p2p", "relay"]).is_ok());
-        assert!(parse(&["--password", "p", "--signal", "1.2.3.4:7801", "--p2p", "direct"]).is_ok());
+        assert!(parse(&[
+            "--password",
+            "p",
+            "--signal",
+            "1.2.3.4:7801",
+            "--p2p",
+            "relay"
+        ])
+        .is_ok());
+        assert!(parse(&[
+            "--password",
+            "p",
+            "--signal",
+            "1.2.3.4:7801",
+            "--p2p",
+            "direct"
+        ])
+        .is_ok());
         // --p2p off：P2P 不可用，仍然必须有 --connect
-        assert!(parse(&["--password", "p", "--signal", "1.2.3.4:7801", "--p2p", "off"]).is_err());
+        assert!(parse(&[
+            "--password",
+            "p",
+            "--signal",
+            "1.2.3.4:7801",
+            "--p2p",
+            "off"
+        ])
+        .is_err());
         // 两者都不给：报错
         assert!(parse(&["--password", "p"]).is_err());
         // 空 --connect 也要报错
-        assert!(parse(&["--password", "p", "--signal", "1.2.3.4:7801", "--connect", ""]).is_err());
+        assert!(parse(&[
+            "--password",
+            "p",
+            "--signal",
+            "1.2.3.4:7801",
+            "--connect",
+            ""
+        ])
+        .is_err());
     }
 
     #[test]

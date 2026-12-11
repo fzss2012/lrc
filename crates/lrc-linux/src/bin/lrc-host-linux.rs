@@ -21,8 +21,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, Mac};
 use lrc_proto::{
-    auth_reason, frame_flags, AuthResult, BlockEntry, ClientHello, DisplayInfo as ProtoDisplay, Grid,
-    InputEvent, Message, Pong, Rect, ServerHello, VideoFrame, PROTO_VERSION,
+    auth_reason, clipboard_kind, frame_flags, AuthResult, BlockEntry, Clipboard, ClientHello,
+    DisplayInfo as ProtoDisplay, Grid, InputEvent, Message, Pong, Rect, ServerHello, VideoFrame,
+    PROTO_VERSION_V1,
 };
 use lrc_transport::link::{self, LinkReader, LinkWriter};
 use lrc_video::{FfmpegEncoder, VideoEncoder};
@@ -633,6 +634,8 @@ struct Shared {
     /// UDP 链路的 RTT（毫秒 ×10）与丢包（千分比），由读线程发布
     udp_rtt_x10: AtomicU32,
     udp_loss_permille: AtomicU32,
+    /// 剪贴板句柄（会话级；对端推来的文本写它）
+    clipboard: Mutex<Option<lrc_linux::clipboard::Handle>>,
 }
 
 impl Shared {
@@ -649,11 +652,29 @@ impl Shared {
             select_display: AtomicI32::new(-1),
             udp_rtt_x10: AtomicU32::new(0),
             udp_loss_permille: AtomicU32::new(0),
+            clipboard: Mutex::new(None),
         }
     }
 
     fn stop(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
+    }
+
+    fn set_clipboard(&self, handle: lrc_linux::clipboard::Handle) {
+        match self.clipboard.lock() {
+            Ok(mut g) => *g = Some(handle),
+            Err(p) => *p.into_inner() = Some(handle),
+        }
+    }
+
+    fn apply_remote_clipboard(&self, text: &str) {
+        let g = match self.clipboard.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(h) = g.as_ref() {
+            h.set_text(text);
+        }
     }
 
     fn stop_now(&self) {
@@ -771,9 +792,9 @@ fn run(link: AcquiredLink, args: &Args) -> Result<(), String> {
             return Ok(());
         }
     };
-    if hello.version != PROTO_VERSION {
+    if hello.version != PROTO_VERSION_V1 {
         log::warn!(
-            "拒绝：客户端协议 {}，本机只支持 {PROTO_VERSION}",
+            "拒绝：客户端协议 {}，本机只支持 {PROTO_VERSION_V1}",
             hello.version
         );
         let msg = Message::AuthResult(AuthResult {
@@ -819,7 +840,7 @@ fn run(link: AcquiredLink, args: &Args) -> Result<(), String> {
 
     let nonce_s = make_nonce(args.room as u64);
     let srv = Message::ServerHello(ServerHello {
-        version: PROTO_VERSION,
+        version: PROTO_VERSION_V1,
         width: out_w,
         height: out_h,
         rotation: 0,
@@ -877,6 +898,28 @@ fn run(link: AcquiredLink, args: &Args) -> Result<(), String> {
     };
 
     let shared = Arc::new(Shared::new(writer));
+
+    // 剪贴板同步：本机剪贴板变化 → CLIPBOARD 消息；对端推来的文本写回本机。
+    // 老客户端不认识这条消息会忽略（协议里是能力位 CLIPBOARD 门控的追加消息）。
+    {
+        let sink_shared = Arc::clone(&shared);
+        match lrc_linux::clipboard::spawn(move |text: String| {
+            let msg = Message::Clipboard(Clipboard {
+                kind: clipboard_kind::SET,
+                text: &text,
+            })
+            .encode();
+            if let Err(e) = sink_shared.send(&msg) {
+                log::debug!("发送剪贴板失败：{e}");
+            }
+        }) {
+            Some(handle) => {
+                shared.set_clipboard(handle);
+                log::info!("剪贴板同步：已启用");
+            }
+            None => log::warn!("剪贴板不可用：连不上 X11 显示"),
+        }
+    }
     let reader_shared = Arc::clone(&shared);
     let reader_handle = match std::thread::Builder::new()
         .name("lrc-host-linux-reader".to_string())
@@ -1009,6 +1052,12 @@ fn handle_incoming(payload: &[u8], shared: &Shared) {
     };
     match msg {
         Message::Input(ev) => apply_input(ev),
+        Message::Clipboard(c) => {
+            if c.kind == clipboard_kind::SET && !c.text.is_empty() {
+                log::info!("收到剪贴板 {} 字，写入本机", c.text.chars().count());
+                shared.apply_remote_clipboard(c.text);
+            }
+        }
         Message::VideoAck(ack) => {
             shared.note_ack(ack.seq, ack.recv_bytes);
             log::trace!("ack seq={} recv_bytes={}", ack.seq, ack.recv_bytes);

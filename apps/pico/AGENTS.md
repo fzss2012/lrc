@@ -59,9 +59,13 @@ PICO OS 6 / Spatial SDK 6.3.4 的可安装 APK，把 D:\lrc 的自研远控协�
 - UI：窗口选择覆盖层（分页）、`返回桌面`、`窗口已最小化` 覆盖层、状态栏
   `窗口：<标题> W×H · fps · path=direct_udp · rtt`
 - 输入：触摸/射线坐标 → viewport 局部坐标（对端负责加 origin），发送 MouseMove / MouseButton 左键
+- **文本输入（2026-12-06）**：串流页「文本输入」框承接 PICO 系统键盘/语音听写，点「发送到远端」后
+  按 Unicode 码点发 `KeyUnicode`（down+up）；Linux 被控端按 X11 keysym 用 XTEST 注入（中文/emoji 可用）
+- **剪贴板同步（2026-12-06）**：`Clipboard(0x37)` 文本双向同步；本机剪贴板变化推给对端（与刚收到的
+  远端文本相同则跳过，防回声），对端推来的写进本机。只有双方都声明 `CLIPBOARD`(bit7) 才启用
 - 会话结束/断开后回到连接页；显示端尺寸来自 ServerHello
 
-未实现（下一步）：音频真机出声验证、HEVC 视频、视频内存复用、键盘与输入法、滚轮/右键/中键、
+未实现（下一步）：音频真机出声验证、HEVC 视频、视频内存复用、物理键盘按键（Key/扫描码）、滚轮/右键/中键、
 多屏切换、断线自动重连、窗口级采集（W-B）、多窗口并流。
 
 ## 关键文件
@@ -69,7 +73,7 @@ PICO OS 6 / Spatial SDK 6.3.4 的可安装 APK，把 D:\lrc 的自研远控协�
 | 路径 | 职责 |
 | --- | --- |
 | `.../net/Wire.kt` | 小端 Reader/Writer，对应 `D:\lrc\crates\lrc-proto\src\wire.rs` |
-| `.../net/Proto.kt` | 消息类型、编码/解码、InputEvent；窗口模式 4 条消息（0x33–0x36） |
+| `.../net/Proto.kt` | 消息类型、编码/解码、InputEvent（含 KeyUnicode 文本）；窗口模式 4 条消息（0x33–0x36） |
 | `.../net/ScreenBuffer.kt` | 块解码 + 帧空间（视口）切换；宽高/pixels/Bitmap 同锁保护 |
 | `.../net/Link.kt` | `Link` 接口、`Path`（`direct_udp` / `relay_udp`）、`Endpoint`（信令+房间）、`LinkStats` |
 | `.../net/UdpWire.kt` | 可靠 UDP 线格式（大端）纯函数：分片/ACK/控制包 |
@@ -126,7 +130,9 @@ D:\lrc\target\ship\release\lrc-host.exe --password 1234 --audio off --video off 
 4. 断开/取消 → 控制端用 `/v1/end` 释放授权（`active`/`disconnected` 只由被控端上报）；
    连接中可取消，目标设备名始终可见
 
-调试用 extras：`--es lrc.window 100`、`--ez lrc.minimize/picker true`、`--es lrc.connect <device_id>`。
+调试用 extras：`--es lrc.window 100`、`--ez lrc.minimize/picker true`、`--es lrc.connect <device_id>`、
+`--es lrc.text <文本>`（连上后自动发一次 KeyUnicode，用于文本注入免点击联调）。
+`--es lrc.clipsend <文本>`（连上后把这段文本当作本机剪贴板推给对端，用于剪贴板回路免点击联调）。
 `lrc.connect` 可在头显不佩戴/无 UI 时自动连接目标设备（拿到目录快照后触发），用于音频/视频免点击联调。
 已移除：`lrc.host`、`lrc.path`、`lrc.probe`、`lrc.signal`、`lrc.room`、`lrc.password`、`lrc.auto`。
 
@@ -204,8 +210,8 @@ D:\lrc\target\ship\release\lrc-host.exe --password 1234 --audio off --video off 
 - 协议以 `D:\lrc\crates\lrc-proto` 为准；改协议先改 Rust 再同步 Kotlin
 - 可靠 UDP / 信令线格式以 `D:\lrc\crates\lrc-udp`、`lrc-relay` 为准；
   relay 媒体信封（`0x10`/`0x90`）按 `lrc-relay` 实现，`dst_tag` 恒为 0（由 relay 按房间路由）
-- **能力协商已接入**（Phase 0；Phase 1 起声明 H.264 + Opus）：鉴权后发 `ClientCaps`（窗口+多屏+帧率提示+
-  H.264+Opus），收 `HostCaps` 后按协商结果工作；被控端按 caps 自动启停编码器（不再需要 `--video off`）。
+- **能力协商已接入**（Phase 0；Phase 1 起声明 H.264 + Opus）：鉴权后发 `ClientCaps`（窗口+多屏+键盘+
+  输入法+帧率提示+H.264+Opus），收 `HostCaps` 后按协商结果工作；被控端按 caps 自动启停编码器（不再需要 `--video off`）。
   被控端声明 `VIEW_ONLY` 时本端丢弃所有输入事件。
 - **面板比例跟随远端**（2026-12-05）：`Main.kt` 改用 `WindowContainer(defaultSize = WindowContainerSize(...))`，
   以 `WindowShape.aspect`（`onConnected` 时由 ServerHello 宽高更新）决定竖屏/横屏面板：

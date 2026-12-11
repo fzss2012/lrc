@@ -1346,7 +1346,7 @@ struct Index {
           .fontSize(12).fontColor('#8B949E').width('100%')
         Text(AccessibilityBridge.isReady()
           ? '能力声明：可控制（无障碍输入已启用）——对端可点击/滑动本机；键盘文本/滚轮暂不支持。'
-          : '能力声明 VIEW_ONLY（投屏/协助）：零售 HarmonyOS 不开放第三方无障碍注入入口，对端只能看屏；真远控请走 HDC 通道。')
+          : '能力声明 VIEW_ONLY（投屏/协助）：零售 HarmonyOS 不开放第三方无障碍注入入口，对端只能看屏。')
           .fontSize(12).fontColor('#8B949E').width('100%')
       } else {
         Text('未登录账号：当前只能用下方「直连（调试）」手动连接。')
@@ -1431,7 +1431,7 @@ struct Index {
       Text(this.token.length > 0
         ? (AccessibilityBridge.isReady()
           ? '账号模式：无障碍输入已启用 → 主控端可点击/滑动本机。'
-          : '账号模式：仅观看（零售系统不开放第三方无障碍注入；真远控请用 HDC 通道）')
+          : '账号模式：仅观看（零售系统不开放第三方无障碍注入）')
         : this.a11yHint())
         .fontSize(11).fontColor('#484F58').width('100%')
       if (this.hostDebugOpen) {

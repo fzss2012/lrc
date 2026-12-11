@@ -213,9 +213,22 @@ fps=30 recv_kbps=1204.5 decoded_blocks=510 rtt_ms=12.300 mode=blocks video_fps=0
 | `path` | 本次会话的传输路径：`tcp` / `direct_udp` / `relay_udp`（见 §4.4）。host 侧已实现，client 侧字段待 client-app 交付后补 |
 | `udp_rtt` / `udp_loss` | UDP 路径的链路 RTT（毫秒）/ 丢包（千分比）；`path=tcp` 时为 0（同上，待交付） |
 
+### 3.1 剪贴板同步（文本，双向）
+
+两端都声明 `CLIPBOARD`(bit 7) 时自动启用，无需开关：本机复制一段文本，对端剪贴板立即变成它；反之亦然。要点：
+
+- 消息 `Clipboard(0x37)`：`kind:u8 + length:u32 + UTF-8`，`kind=0 SET`（推文本）、`kind=1 REQUEST`（预留，当前未用）；
+- **回声抑制**：收到对端文本写入本机后不会再回发同一份，判断依据是“最近一次见到的文本”；
+- **上限 256 KiB**：超长截断到合法 UTF-8 边界；Windows INCR / X11 INCR 的超大剪贴板直接跳过；
+- Windows 端用 `AddClipboardFormatListener` + `WM_CLIPBOARDUPDATE`（`crates/lrc-clipboard`），监听窗口是 message-only 窗口，写剪贴板也在同一线程，避免跟正在复制的程序争 `OpenClipboard`；
+- Linux 端轮询 selection owner（`crates/lrc-linux/src/clipboard.rs`），同时自己持有 owner 以应答别人的粘贴请求；
+- 只同步**纯文本**（`CF_UNICODETEXT` / `UTF8_STRING`）：图片、HTML、文件列表不同步；
+- 会话建立时**被控端**会把当前剪贴板推一次（初始同步，连上就能直接粘贴）；控制端只在本地变化时推送，不覆盖被控端已有内容。
+
 ---
 
 ## 4. 网络与带宽
+
 
 ### 4.1 端口与连接模型
 

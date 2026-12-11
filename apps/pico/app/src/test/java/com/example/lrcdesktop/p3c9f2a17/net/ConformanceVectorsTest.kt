@@ -78,9 +78,10 @@ class ConformanceVectorsTest {
         val payload = Proto.clientCaps(caps)
         assertEquals(MsgType.CLIENT_CAPS, payload[0].toInt() and 0xff)
         assertEquals(11, payload.size) // 1 字节类型 + 10 字节固定载荷
-        // 手工核对小端布局（features=0x10b, fps=60, block=64, codec=0xf, audio=0）
+        // 手工核对小端布局（features=0x1eb = 窗口+多屏+键盘+输入法+剪贴板+帧率提示+H.264，
+        // fps=60, block=64, codec=0xf, audio=0）
         assertEquals(
-            "080b0100003c0040000f00",
+            "08eb0100003c0040000f00",
             hexOf(payload),
         )
         // 能力位语义：声明 H.264 视频；音频暂停（MediaCodec Opus 不出 PCM）

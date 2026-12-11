@@ -12,6 +12,7 @@
 //! - `bin/lrc-client-linux.rs`                      → client-app
 
 pub mod capture;
+pub mod clipboard;
 pub mod cursor;
 pub mod display;
 pub mod ime;

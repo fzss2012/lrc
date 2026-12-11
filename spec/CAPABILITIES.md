@@ -2,6 +2,7 @@
 
 > 状态：2026-12-05。协议版本仍为 1；ClientCaps/HostCaps 是可选追加消息。
 > 目标：让被控端知道客户端支持什么，避免“移动端必须加 --video off”这类隐式契约。
+> **v2 目标态**：扩展能力走 [REALTIME-MEDIA.md](REALTIME-MEDIA.md) 的 `MediaCaps(0x0A)`；本文的 v1 能力位不变。
 
 ## 1. 消息
 
@@ -31,6 +32,8 @@
 | 5 | KEYBOARD | 支持键盘事件 |
 | 6 | IME | 支持输入法 / KeyUnicode |
 | 7 | CLIPBOARD | 支持剪贴板（预留） |
+
+> CLIPBOARD（bit 7）自 2026-12-06 起实装：Clipboard(0x37) 文本双向同步，见 PROTOCOL.md §5.6。
 | 8 | FRAME_RATE_HINT | 支持 FrameRate(0x36) |
 | 9 | VIEW_ONLY | 被控端只投屏/协助，不接收远程控制（仅 HostCaps 有意义） |
 
@@ -117,3 +120,15 @@ scripts/verify-window-host.ps1（新客户端 17 项 + 老客户端 5 项）覆�
 - Harmony：scripts/gen-vectors-ets.mjs 从 spec/vectors 生成 entry/src/test/ConformanceVectors.ets，
   由 Conformance.test.ets 断言；CI 校验生成物无漂移。
 - 改线格式的顺序：改 spec + vectors → Rust 参考实现 → conformance 全绿 → 两个客户端同步。
+
+## 9. v2 媒体能力（MediaCaps 0x0A）
+
+v2 不再扩展 ClientCaps/HostCaps，而是新增双向 MediaCaps(0x0A)，完整定义见 [REALTIME-MEDIA.md](REALTIME-MEDIA.md) §5.2。这里只列与 v1 能力表的关系：
+
+- v2 视频/块编码选择只读 MediaCaps.codec_mask_ext 与 features_ext；v1 Caps.codec_mask 只用于 v1 路径。v2 会话的 ClientCaps/HostCaps 仍需填真实 max_fps 与兼容 codec 子集。
+- v2 媒体启动的必要位：MEDIA_DATAGRAM、LATEST_WINS、FRAME_FEEDBACK、PATCH_LAYER；声明 PATCH_LAYER 必须同时声明至少一种块编码。缺少任一 → 关闭连接、客户端以 v1 重连一次。
+- 双方能力取交集；宽度/高度、刷新率、FEC 上限取较小值；max_fps 0 归一 60 后取 min(v1 Caps.max_fps, MediaCaps.max_fps, ContentHint.max_decode_fps)。
+- features_ext 是能力上限，flags 是本会话启用状态；不得只凭 flags 启用对端未声明的能力。
+- 4:4:4/HDR/10-bit 由对应 codec 位 + flags 双重门控；v2.0 的 MEDIA_ENCRYPTION 必须 0。
+
+实现状态（2026-12-11）：lrc-proto 已有 MediaCaps 编解码、协商函数与单测；spec/vectors/caps-v2.json 与 lrc-conformance 已纳入三端同一组向量；Rust Windows host/client 已默认 v2 会话（v2 优先、失败降级 v1 一次），Linux/PICO/Harmony 仍走 v1。

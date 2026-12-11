@@ -1,6 +1,9 @@
 package com.example.lrcdesktop.p3c9f2a17.content
 
 import android.util.Log
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,6 +20,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.awaitCancellation
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -109,7 +113,13 @@ fun HomePage() {
     var devicePage by remember { mutableIntStateOf(0) }
     var targetDevice by remember { mutableStateOf<Device?>(null) }
     var grant by remember { mutableStateOf<ConnectionGrant?>(null) }
+    // 剪贴板同步：本机变化推给对端；对端推来的写进本机（避免回声，记下最后一份远端文本）
+    var clipboardNotice by remember { mutableStateOf("") }
+    var lastRemoteClip by remember { mutableStateOf("") }
     var panelNotice by remember { mutableStateOf("") }
+    // 串流页文本输入：承接系统输入法/语音听写，发送为 KeyUnicode 码点
+    var textDraft by remember { mutableStateOf("") }
+    var showTextInput by remember { mutableStateOf(false) }
 
     // ---- 窗口模式（窗口模式规范 §7.3） ----
     var windows by remember { mutableStateOf<List<WindowInfo>>(emptyList()) }
@@ -135,6 +145,31 @@ fun HomePage() {
 
     val sessionRef = remember { arrayOfNulls<LrcSession>(1) }
     val launchIntent = remember { (context as? android.app.Activity)?.intent }
+    // 调试用：--es lrc.text <文本>，连上后自动发一次 KeyUnicode（真机验证文本注入）
+    val debugText = remember { launchIntent?.getStringExtra("lrc.text") }
+    var debugTextSent by remember { mutableStateOf(false) }
+    // 调试用：--es lrc.clipsend <文本>，连上后把这段文本当作本机剪贴板推给对端（验证剪贴板回路）
+    val debugClip = remember { launchIntent?.getStringExtra("lrc.clipsend") }
+    var debugClipSent by remember { mutableStateOf(false) }
+
+    LaunchedEffect(connected) {
+        val text = debugText
+        if (connected && text != null && !debugTextSent) {
+            debugTextSent = true
+            sessionRef[0]?.sendText(text)
+            Log.i("lrc", "调试文本已发送 " + text.length + " 字")
+            notice = "调试文本已发送 " + text.length + " 字"
+        }
+    }
+
+    LaunchedEffect(connected) {
+        val text = debugClip
+        if (connected && text != null && !debugClipSent) {
+            debugClipSent = true
+            sessionRef[0]?.sendClipboard(text)
+            Log.i("lrc", "调试剪贴板已发送 " + text.length + " 字")
+        }
+    }
 
     fun resetWindowState() {
         windows = emptyList()
@@ -155,6 +190,15 @@ fun HomePage() {
         stats = null
         currentPath = null
         if (reason != null) status = reason
+    }
+
+    fun sendDraftText() {
+        val s = sessionRef[0] ?: return
+        if (textDraft.isEmpty()) return
+        s.sendText(textDraft)
+        Log.i("lrc", "文本输入发送 " + textDraft.length + " 字")
+        notice = "已发送 " + textDraft.length + " 字到远端"
+        textDraft = ""
     }
 
     fun switchWindow(w: WindowInfo?) {
@@ -363,6 +407,14 @@ fun HomePage() {
                 if (wasActive) status = "断开：" + reason
                 releaseSession(g.id)
             }
+
+            override fun onClipboard(text: String) {
+                lastRemoteClip = text
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("lrc", text))
+                clipboardNotice = "已接收剪贴板 " + text.length + " 字"
+                Log.i("lrc", "收到远端剪贴板 " + text.length + " 字")
+            }
         }
         val session = LrcSession(
             // 房间号在目录里是 u32，信令线格式也是 u32：按位截断成 Int 不会改变线上字节
@@ -478,6 +530,29 @@ fun HomePage() {
             delay(1000)
             stats = sessionRef[0]?.stats()
             currentPath = sessionRef[0]?.path() ?: currentPath
+        }
+    }
+
+    // 本机剪贴板变化 → 推给对端（与刚收到的远端文本相同的跳过，避免回声）
+    LaunchedEffect(connected) {
+        if (!connected) return@LaunchedEffect
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            ?: return@LaunchedEffect
+        val listener = object : ClipboardManager.OnPrimaryClipChangedListener {
+            override fun onPrimaryClipChanged() {
+                val text = cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)
+                    ?.coerceToText(context)?.toString().orEmpty()
+                if (text.isEmpty() || text == lastRemoteClip) return
+                sessionRef[0]?.sendClipboard(text)
+                clipboardNotice = "已发送剪贴板 " + text.length + " 字"
+                Log.i("lrc", "推送本机剪贴板 " + text.length + " 字")
+            }
+        }
+        cm.addPrimaryClipChangedListener(listener)
+        try {
+            awaitCancellation()
+        } finally {
+            cm.removePrimaryClipChangedListener(listener)
         }
     }
 
@@ -651,6 +726,34 @@ fun HomePage() {
             Text(fps.toString() + " fps · path=" + (currentPath?.wireName ?: "-") + rtt)
             if (notice.isNotEmpty()) Text(notice)
             if (windowModeAvailable == false) Text("对端不支持窗口模式")
+        }
+
+        // 文本输入（语音听写）：系统 IME 把文字放进 TextField，发送时逐码点发 KeyUnicode。
+        Column(
+            modifier = Modifier.align(Alignment.BottomCenter).padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Button(onClick = { showTextInput = !showTextInput }) {
+                    Text(if (showTextInput) "收起文本" else "文本输入")
+                }
+            }
+            if (showTextInput) {
+                TextField(
+                    value = textDraft,
+                    onValueChange = { textDraft = it },
+                    modifier = Modifier.fillMaxWidth(0.8f),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(onClick = { sendDraftText() }) {
+                        Text("发送到远端")
+                    }
+                    Button(onClick = { textDraft = "" }) {
+                        Text("清空")
+                    }
+                }
+                Text("点输入框用系统键盘/语音听写；发送后由远端当前焦点窗口接收")
+            }
         }
 
         if (showPicker || forcePicker) {

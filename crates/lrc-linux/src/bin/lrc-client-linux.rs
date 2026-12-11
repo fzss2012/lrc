@@ -23,7 +23,7 @@ use hmac::{Hmac, Mac};
 use lrc_codec as codec;
 use lrc_proto::{
     auth_reason, codec_tag, ClientHello, Grid, InputEvent, Message, Pong, VideoAu, VideoFrame,
-    PROTO_VERSION,
+    PROTO_VERSION_V1,
 };
 use lrc_transport::link::{self, LinkReader, LinkWriter};
 use lrc_transport::Conn;
@@ -600,7 +600,7 @@ fn handshake(
     send_link(
         &mut writer,
         &Message::ClientHello(ClientHello {
-            version: PROTO_VERSION,
+            version: PROTO_VERSION_V1,
             client_id,
             nonce_c,
         })
@@ -623,10 +623,10 @@ fn handshake(
         }
         Err(e) => return Err(e),
     };
-    if server.version != PROTO_VERSION {
+    if server.version != PROTO_VERSION_V1 {
         return Err(HandshakeError::Terminal(format!(
             "协议版本不匹配：对端 v{}，本地 v{}",
-            server.version, PROTO_VERSION
+            server.version, PROTO_VERSION_V1
         )));
     }
     *lock(&shared.remote) = Some((server.width, server.height));

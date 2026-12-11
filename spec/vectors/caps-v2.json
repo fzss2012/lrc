@@ -1,0 +1,178 @@
+[
+  {
+    "name": "media_caps-full",
+    "kind": "message",
+    "message": "media_caps",
+    "direction": "C2H",
+    "hex": "0affff0000ff01000f700890ff50c30000d00700003200f000",
+    "fields": {
+      "features_ext": 65535,
+      "codec_mask_ext": 511,
+      "max_width": 3840,
+      "max_height": 2160,
+      "max_refresh_hz": 144,
+      "flags": 255,
+      "max_bitrate_kbps": 50000,
+      "min_bitrate_kbps": 2000,
+      "fec_max_pct": 50,
+      "max_fps": 240
+    },
+    "notes": "24B 全字段：所有已知能力位/codec/边界上限（fec_max_pct=50、max_fps=240、refresh=144）"
+  },
+  {
+    "name": "media_caps-zero",
+    "kind": "message",
+    "message": "media_caps",
+    "direction": "C2H",
+    "hex": "0a000000000000000000000000000000000000000000000000",
+    "fields": {
+      "features_ext": 0,
+      "codec_mask_ext": 0,
+      "max_width": 0,
+      "max_height": 0,
+      "max_refresh_hz": 0,
+      "flags": 0,
+      "max_bitrate_kbps": 0,
+      "min_bitrate_kbps": 0,
+      "fec_max_pct": 0,
+      "max_fps": 0
+    },
+    "notes": "全 0：refresh/fps/fec 按默认归一（60/60/0），不是非法包"
+  },
+  {
+    "name": "media_caps-unknown-bits",
+    "kind": "message",
+    "message": "media_caps",
+    "direction": "C2H",
+    "hex": "0a470002800ffe800738043c00204e0000e80300000a003c00",
+    "fields": {
+      "features_ext": 2147614791,
+      "codec_mask_ext": 65039,
+      "max_width": 1920,
+      "max_height": 1080,
+      "max_refresh_hz": 60,
+      "flags": 0,
+      "max_bitrate_kbps": 20000,
+      "min_bitrate_kbps": 1000,
+      "fec_max_pct": 10,
+      "max_fps": 60
+    },
+    "notes": "features_ext bit31/bit17、codec_mask_ext bit9..15 保留：必须原样保留并忽略"
+  },
+  {
+    "name": "media_caps-boundary",
+    "kind": "message",
+    "message": "media_caps",
+    "direction": "H2C",
+    "hex": "0a570000000f00ffffffff9008ffffffffffffffff3200f000",
+    "fields": {
+      "features_ext": 87,
+      "codec_mask_ext": 15,
+      "max_width": 65535,
+      "max_height": 65535,
+      "max_refresh_hz": 144,
+      "flags": 8,
+      "max_bitrate_kbps": 4294967295,
+      "min_bitrate_kbps": 4294967295,
+      "fec_max_pct": 50,
+      "max_fps": 240
+    },
+    "notes": "边界：max_width/height=65535、bitrate=u32::MAX、fec=50、fps=240、refresh=144"
+  },
+  {
+    "name": "media_caps-common",
+    "kind": "message",
+    "message": "media_caps",
+    "direction": "H2C",
+    "hex": "0af74000001b00800738047878204e0000dc0500000a007800",
+    "fields": {
+      "features_ext": 16631,
+      "codec_mask_ext": 27,
+      "max_width": 1920,
+      "max_height": 1080,
+      "max_refresh_hz": 120,
+      "flags": 120,
+      "max_bitrate_kbps": 20000,
+      "min_bitrate_kbps": 1500,
+      "fec_max_pct": 10,
+      "max_fps": 120
+    },
+    "notes": "常见协商：H.264/HEVC + 块编码、120Hz、FEC 10%"
+  },
+  {
+    "name": "keyframe_request-loss",
+    "kind": "message",
+    "message": "keyframe_request",
+    "direction": "C2H",
+    "hex": "190104030201",
+    "fields": {
+      "reason": 1,
+      "base_frame_id": 16909060
+    },
+    "notes": "丢包触发：base_frame_id 指向请求重发的基底"
+  },
+  {
+    "name": "keyframe_request-manual",
+    "kind": "message",
+    "message": "keyframe_request",
+    "direction": "C2H",
+    "hex": "190300000000",
+    "fields": {
+      "reason": 3,
+      "base_frame_id": 0
+    },
+    "notes": "手动请求：base_frame_id=0 表示无特定基底"
+  },
+  {
+    "name": "content_hint-144hz-text",
+    "kind": "message",
+    "message": "content_hint",
+    "direction": "C2H",
+    "hex": "399000900078000500",
+    "fields": {
+      "display_hz": 144,
+      "preferred_fps": 144,
+      "max_decode_fps": 120,
+      "flags": 5
+    },
+    "notes": "144Hz 屏幕 + 文本优先 + 4:4:4 优先；max_decode_fps 进入帧率协商"
+  },
+  {
+    "name": "content_hint-low-power",
+    "kind": "message",
+    "message": "content_hint",
+    "direction": "C2H",
+    "hex": "393c001e003c000a00",
+    "fields": {
+      "display_hz": 60,
+      "preferred_fps": 30,
+      "max_decode_fps": 60,
+      "flags": 10
+    },
+    "notes": "省电模式：preferred_fps=30、flags 低功耗+HDR"
+  },
+  {
+    "name": "media_control-bitrate",
+    "kind": "message",
+    "message": "media_control",
+    "direction": "C2H",
+    "hex": "3a0000127a00",
+    "fields": {
+      "kind": 0,
+      "value": 8000000
+    },
+    "notes": "码率 bps"
+  },
+  {
+    "name": "media_control-resolution",
+    "kind": "message",
+    "message": "media_control",
+    "direction": "C2H",
+    "hex": "3a0238048007",
+    "fields": {
+      "kind": 2,
+      "value": 125830200
+    },
+    "notes": "分辨率 (w<<16)+h"
+  }
+]

@@ -2,6 +2,7 @@
 
 use crate::grid::Grid;
 use crate::input::InputEvent;
+use crate::media::{ClockSync, ContentHint, KeyframeRequest, MediaCaps, MediaControl};
 use crate::wire::{ProtoError, ProtoResult, Reader, Writer};
 
 pub const MSG_CLIENT_HELLO: u8 = 0x01;
@@ -15,6 +16,8 @@ pub const MSG_SESSION_ENDED: u8 = 0x07;
 pub const MSG_CLIENT_CAPS: u8 = 0x08;
 /// 被控端对 CLIENT_CAPS 的回应；只在收到客户端能力时发送。
 pub const MSG_HOST_CAPS: u8 = 0x09;
+/// v2 媒体能力（spec/REALTIME-MEDIA.md §5.2）；双向、必须交换。
+pub const MSG_MEDIA_CAPS: u8 = 0x0A;
 pub const MSG_VIDEO_FRAME: u8 = 0x10;
 pub const MSG_CURSOR_SHAPE: u8 = 0x11;
 pub const MSG_CURSOR_POS: u8 = 0x12;
@@ -37,6 +40,16 @@ pub const MSG_SELECT_WINDOW: u8 = 0x34;
 pub const MSG_CAPTURE_RECT: u8 = 0x35;
 /// 主控端 → 被控端：目标帧率提示（可选）
 pub const MSG_FRAME_RATE: u8 = 0x36;
+/// 剪贴板文本（双向；能力位 CLIPBOARD 门控，见 CAPABILITIES.md）。
+pub const MSG_CLIPBOARD: u8 = 0x37;
+/// v2 会话时钟同步（NTP 式四时间戳）。
+pub const MSG_CLOCK_SYNC: u8 = 0x38;
+/// v2 客户端内容提示（显示刷新率/期望帧率/文本优先）。
+pub const MSG_CONTENT_HINT: u8 = 0x39;
+/// v2 客户端可选媒体控制（码率/帧率/分辨率/编码器）。
+pub const MSG_MEDIA_CONTROL: u8 = 0x3A;
+/// v2 客户端请求关键帧。
+pub const MSG_KEYFRAME_REQUEST: u8 = 0x19;
 pub const MSG_PING: u8 = 0x40;
 pub const MSG_PONG: u8 = 0x41;
 
@@ -62,6 +75,8 @@ pub const MAX_VIEWPORT: u32 = 16_384;
 pub const WINDOW_DESKTOP: u32 = 0;
 /// 窗口 id 保留值：刷新列表。
 pub const WINDOW_REFRESH: u32 = u32::MAX;
+/// 一次剪贴板同步的 UTF-8 文本上限（超出的内容不发送，避免撑爆帧长）。
+pub const MAX_CLIPBOARD: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClientHello {
@@ -311,6 +326,21 @@ pub struct FrameRate {
     pub fps: u16,
 }
 
+/// Clipboard（0x37）的 kind 取值。
+pub mod clipboard_kind {
+    /// 携带文本：接收方把它写进自己的剪贴板。
+    pub const SET: u8 = 0;
+    /// 请求对端当前剪贴板（无文本负载）。
+    pub const REQUEST: u8 = 1;
+}
+
+/// 剪贴板文本。`kind = SET` 时 `text` 有效；`REQUEST` 时为空串。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Clipboard<'a> {
+    pub kind: u8,
+    pub text: &'a str,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameAck {
     pub seq: u32,
@@ -340,6 +370,11 @@ pub enum Message<'a> {
     AuthResult(AuthResult),
     ClientCaps(Caps),
     HostCaps(Caps),
+    MediaCaps(MediaCaps),
+    KeyframeRequest(KeyframeRequest),
+    ClockSync(ClockSync),
+    ContentHint(ContentHint),
+    MediaControl(MediaControl),
     VideoFrame(VideoFrame<'a>),
     VideoAu(VideoAu<'a>),
     AudioFrame(AudioFrame<'a>),
@@ -354,6 +389,7 @@ pub enum Message<'a> {
     SelectWindow(SelectWindow),
     CaptureRect(CaptureRect),
     FrameRate(FrameRate),
+    Clipboard(Clipboard<'a>),
     Ping(Ping),
     Pong(Pong),
 }
@@ -370,6 +406,11 @@ impl<'a> Message<'a> {
             Message::AuthResult(_) => MSG_AUTH_RESULT,
             Message::ClientCaps(_) => MSG_CLIENT_CAPS,
             Message::HostCaps(_) => MSG_HOST_CAPS,
+            Message::MediaCaps(_) => MSG_MEDIA_CAPS,
+            Message::KeyframeRequest(_) => MSG_KEYFRAME_REQUEST,
+            Message::ClockSync(_) => MSG_CLOCK_SYNC,
+            Message::ContentHint(_) => MSG_CONTENT_HINT,
+            Message::MediaControl(_) => MSG_MEDIA_CONTROL,
             Message::VideoFrame(_) => MSG_VIDEO_FRAME,
             Message::VideoAu(_) => MSG_VIDEO_AU,
             Message::AudioFrame(_) => MSG_AUDIO_FRAME,
@@ -384,6 +425,7 @@ impl<'a> Message<'a> {
             Message::SelectWindow(_) => MSG_SELECT_WINDOW,
             Message::CaptureRect(_) => MSG_CAPTURE_RECT,
             Message::FrameRate(_) => MSG_FRAME_RATE,
+            Message::Clipboard(_) => MSG_CLIPBOARD,
             Message::Ping(_) => MSG_PING,
             Message::Pong(_) => MSG_PONG,
         }
@@ -425,6 +467,11 @@ impl<'a> Message<'a> {
                 w.u8(caps.codec_mask);
                 w.u8(caps.audio_mask);
             }
+            Message::MediaCaps(caps) => caps.encode_into(&mut w),
+            Message::KeyframeRequest(req) => req.encode_into(&mut w),
+            Message::ClockSync(clock) => clock.encode_into(&mut w),
+            Message::ContentHint(hint) => hint.encode_into(&mut w),
+            Message::MediaControl(control) => control.encode_into(&mut w),
             Message::VideoFrame(frame) => {
                 let count = frame.entries.len().min(MAX_BLOCKS_PER_FRAME);
                 w.u32(frame.seq);
@@ -514,6 +561,12 @@ impl<'a> Message<'a> {
             Message::FrameRate(fps) => {
                 w.u16(fps.fps);
             }
+            Message::Clipboard(c) => {
+                w.u8(c.kind);
+                let text = truncate_utf8(c.text, MAX_CLIPBOARD);
+                w.u32(text.len() as u32);
+                w.bytes(text.as_bytes());
+            }
             Message::RequestFull => {}
             Message::Ping(p) => w.u64(p.ts_ms),
             Message::Pong(p) => w.u64(p.ts_ms),
@@ -561,6 +614,11 @@ impl<'a> Message<'a> {
             }),
             MSG_CLIENT_CAPS => Message::ClientCaps(read_caps(&mut r)?),
             MSG_HOST_CAPS => Message::HostCaps(read_caps(&mut r)?),
+            MSG_MEDIA_CAPS => Message::MediaCaps(MediaCaps::decode_from(&mut r)?),
+            MSG_KEYFRAME_REQUEST => Message::KeyframeRequest(KeyframeRequest::decode_from(&mut r)?),
+            MSG_CLOCK_SYNC => Message::ClockSync(ClockSync::decode_from(&mut r)?),
+            MSG_CONTENT_HINT => Message::ContentHint(ContentHint::decode_from(&mut r)?),
+            MSG_MEDIA_CONTROL => Message::MediaControl(MediaControl::decode_from(&mut r)?),
             MSG_VIDEO_FRAME => {
                 let seq = r.u32()?;
                 let flags = r.u8()?;
@@ -654,9 +712,7 @@ impl<'a> Message<'a> {
                 }
                 Message::DisplayList(list)
             }
-            MSG_SELECT_DISPLAY => {
-                Message::SelectDisplay(SelectDisplay { index: r.u8()? })
-            }
+            MSG_SELECT_DISPLAY => Message::SelectDisplay(SelectDisplay { index: r.u8()? }),
             MSG_WINDOW_LIST => {
                 let n = usize::from(r.u8()?);
                 if n > MAX_WINDOWS {
@@ -699,6 +755,15 @@ impl<'a> Message<'a> {
                 reason: r.u8()?,
             }),
             MSG_FRAME_RATE => Message::FrameRate(FrameRate { fps: r.u16()? }),
+            MSG_CLIPBOARD => {
+                let kind = r.u8()?;
+                let len = r.u32()? as usize;
+                if len > MAX_CLIPBOARD {
+                    return Err(ProtoError::BadValue);
+                }
+                let text = std::str::from_utf8(r.take(len)?).map_err(|_| ProtoError::BadValue)?;
+                Message::Clipboard(Clipboard { kind, text })
+            }
             MSG_PING => Message::Ping(Ping { ts_ms: r.u64()? }),
             MSG_PONG => Message::Pong(Pong { ts_ms: r.u64()? }),
             other => return Err(ProtoError::UnknownMessage(other)),
@@ -996,9 +1061,7 @@ mod tests {
         let buf = list.encode();
         assert_eq!(Message::decode(&buf).expect("decode"), list);
 
-        let select = Message::SelectWindow(SelectWindow {
-            id: WINDOW_REFRESH,
-        });
+        let select = Message::SelectWindow(SelectWindow { id: WINDOW_REFRESH });
         let buf = select.encode();
         assert_eq!(Message::decode(&buf).expect("decode"), select);
 
@@ -1069,5 +1132,39 @@ mod tests {
         assert!(Message::decode(&[0x7f]).is_err());
         // 空 payload
         assert!(Message::decode(&[]).is_err());
+    }
+
+    #[test]
+    fn roundtrip_clipboard_text() {
+        let text = "复制中文 🚀 done";
+        let msg = Message::Clipboard(Clipboard {
+            kind: clipboard_kind::SET,
+            text,
+        });
+        let buf = msg.encode();
+        assert_eq!(buf[0], MSG_CLIPBOARD);
+        match Message::decode(&buf).expect("decode") {
+            Message::Clipboard(c) => {
+                assert_eq!(c.kind, clipboard_kind::SET);
+                assert_eq!(c.text, text);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clipboard_rejects_bad_utf8_and_oversize() {
+        let mut w = Writer::new();
+        w.u8(MSG_CLIPBOARD);
+        w.u8(clipboard_kind::SET);
+        w.u32(2);
+        w.bytes(&[0xff, 0xfe]);
+        assert!(Message::decode(&w.into_vec()).is_err());
+
+        let mut w = Writer::new();
+        w.u8(MSG_CLIPBOARD);
+        w.u8(clipboard_kind::SET);
+        w.u32((MAX_CLIPBOARD + 1) as u32);
+        assert!(Message::decode(&w.into_vec()).is_err());
     }
 }

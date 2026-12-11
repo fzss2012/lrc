@@ -15,6 +15,7 @@ mod cli;
 mod integrity;
 mod input;
 mod managed;
+mod media;
 mod path;
 mod session;
 mod stats;

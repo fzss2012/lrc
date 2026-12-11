@@ -5,7 +5,7 @@
 
 use std::io;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::{Conn, ConnReader, ConnWriter};
 use lrc_udp::{UdpConn, UdpStats};
@@ -22,6 +22,13 @@ fn udp_path(mode: lrc_udp::PeerMode) -> &'static str {
     }
 }
 
+/// 链路事件：可靠控制消息，或 v2 媒体数据报（out 里是完整数据报，含首字节 kind）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkPacket {
+    Control,
+    Media(u8),
+}
+
 /// 写半边。
 pub enum LinkWriter {
     Tcp(ConnWriter),
@@ -29,6 +36,29 @@ pub enum LinkWriter {
 }
 
 impl LinkWriter {
+    /// 鉴权完成且双方版本为 2 后调用：控制消息走 v2 framing，媒体改发数据报。
+    pub fn enter_v2(&mut self) {
+        match self {
+            LinkWriter::Tcp(w) => w.set_v2(true),
+            LinkWriter::Udp(u) => u.set_v2(true),
+        }
+    }
+
+    pub fn is_v2(&self) -> bool {
+        match self {
+            LinkWriter::Tcp(w) => w.is_v2(),
+            LinkWriter::Udp(u) => u.is_v2(),
+        }
+    }
+
+    /// 发送一条 v2 媒体数据报（首字节 kind；不可靠、不分片、不进可靠窗口）。
+    pub fn send_media(&mut self, datagram: &[u8]) -> io::Result<()> {
+        match self {
+            LinkWriter::Tcp(w) => w.send_media(datagram),
+            LinkWriter::Udp(u) => u.send_media(datagram),
+        }
+    }
+
     pub fn send(&mut self, payload: &[u8]) -> io::Result<()> {
         match self {
             LinkWriter::Tcp(w) => w.send(payload),
@@ -65,8 +95,60 @@ pub enum LinkReader {
 }
 
 impl LinkReader {
+    /// 鉴权完成且双方版本为 2 后调用（与 LinkWriter::enter_v2 成对使用）。
+    pub fn enter_v2(&mut self) {
+        match self {
+            LinkReader::Tcp(r) => r.set_v2(true),
+            LinkReader::Udp(u) => u.set_v2(true),
+        }
+    }
+
+    pub fn is_v2(&self) -> bool {
+        match self {
+            LinkReader::Tcp(r) => r.is_v2(),
+            LinkReader::Udp(u) => u.is_v2(),
+        }
+    }
+
+    /// v2 混合读：控制消息优先，其次媒体数据报。
+    ///
+    /// `Ok(None)` 只表示真超时；对端关闭仍按 UnexpectedEof 报错。
+    pub fn recv_event(
+        &mut self,
+        out: &mut Vec<u8>,
+        timeout: Duration,
+    ) -> io::Result<Option<LinkPacket>> {
+        match self {
+            LinkReader::Tcp(r) => {
+                r.set_read_timeout(Some(timeout))?;
+                match r.recv_event(out) {
+                    Ok(Some(0)) => Ok(Some(LinkPacket::Control)),
+                    Ok(Some(kind)) => Ok(Some(LinkPacket::Media(kind))),
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(e),
+                }
+            }
+            LinkReader::Udp(u) => match u.recv_event(out, timeout) {
+                Ok(Some(0)) => Ok(Some(LinkPacket::Control)),
+                Ok(Some(kind)) => Ok(Some(LinkPacket::Media(kind))),
+                Ok(None) => Ok(None),
+                Err(e) => Err(e),
+            },
+        }
+    }
+
     /// 阻塞读一条完整消息；`Ok(None)` 表示对端关闭（UDP 下不会返回 None）。
     pub fn recv(&mut self, out: &mut Vec<u8>) -> io::Result<Option<usize>> {
+        if self.is_v2() {
+            loop {
+                match self.recv_event(out, Duration::from_millis(200)) {
+                    Ok(Some(LinkPacket::Control)) => return Ok(Some(out.len())),
+                    Ok(Some(LinkPacket::Media(_))) => continue,
+                    Ok(None) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         match self {
             LinkReader::Tcp(r) => r.recv(out),
             LinkReader::Udp(u) => loop {
@@ -88,6 +170,22 @@ impl LinkReader {
     /// 没有任何阻塞点 → 单核 100% 空转，且永远不会退出会话去 accept 下一条连接。
     /// 所以这里：超时 → `Ok(None)`；对端关闭 → `Err(UnexpectedEof)`。
     pub fn recv_timeout(&mut self, out: &mut Vec<u8>, timeout: Duration) -> io::Result<Option<usize>> {
+        if self.is_v2() {
+            let deadline = Instant::now() + timeout;
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                match self.recv_event(out, remaining) {
+                    Ok(Some(LinkPacket::Control)) => return Ok(Some(out.len())),
+                    Ok(Some(LinkPacket::Media(_))) => continue,
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            return Ok(None);
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         match self {
             LinkReader::Tcp(r) => {
                 r.set_read_timeout(Some(timeout))?;
@@ -280,5 +378,55 @@ mod tests {
         assert!(timeouts > 0, "这条用例应当至少撞到一次读超时");
         assert_eq!(got.len(), payload.len(), "超时把已到达的字节丢了");
         assert!(got == payload, "拼接后的内容不一致");
+    }
+
+    /// v2 framing：0x80 控制 + 0x81..0x84 媒体共用一条 TCP，读端按 kind 分流。
+    #[test]
+    fn tcp_v2_control_and_media_events() {
+        let (listener, addr) = bind_local();
+        let server = thread::spawn(move || {
+            let (_writer, mut reader) = accept_link(listener);
+            reader.enter_v2();
+            let mut out = Vec::new();
+            assert_eq!(
+                reader
+                    .recv_event(&mut out, Duration::from_secs(2))
+                    .expect("recv")
+                    .expect("event"),
+                LinkPacket::Control
+            );
+            assert_eq!(out, b"ctrl-v2");
+            assert_eq!(
+                reader
+                    .recv_event(&mut out, Duration::from_secs(2))
+                    .expect("recv")
+                    .expect("event"),
+                LinkPacket::Media(0x81)
+            );
+            assert_eq!(out, b"\x81\x09\x09");
+            // v2 下 recv_timeout 只交付控制消息（媒体事件被跳过）
+            let n = reader
+                .recv_timeout(&mut out, Duration::from_secs(2))
+                .expect("recv")
+                .expect("len");
+            assert_eq!(n, 4);
+            assert_eq!(out, b"ctrl");
+        });
+        let conn = Conn::connect(&addr.to_string()).expect("connect");
+        let (mut writer, _reader) = from_tcp(conn).expect("split");
+        writer.enter_v2();
+        writer.send(b"ctrl-v2").expect("send control");
+        writer.send_media(&[0x81, 9, 9]).expect("send media");
+        writer.send(b"ctrl").expect("send control 2");
+        assert!(
+            writer.send_media(&[0x01, 2]).is_err(),
+            "媒体 kind 必须 0x81..0x84"
+        );
+        assert!(
+            writer.send_media(&vec![0x81; 1201]).is_err(),
+            "媒体数据报上限 1200B"
+        );
+        drop(writer);
+        server.join().expect("server");
     }
 }

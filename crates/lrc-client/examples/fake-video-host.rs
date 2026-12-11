@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use lrc_proto::{
     auth_reason, codec_tag, frame_flags, AuthResult, BlockEntry, Grid, Message, Pong, ServerHello,
-    VideoAu, VideoFrame, PROTO_VERSION,
+    VideoAu, VideoFrame, PROTO_VERSION_V1,
 };
 use lrc_transport::{Conn, ConnReader, ConnWriter};
 use lrc_video::{EncoderConfig, FfmpegEncoder, VideoEncoder};
@@ -264,7 +264,10 @@ fn handshake(conn: &mut Conn) -> Result<(), String> {
     match conn.recv(&mut buf) {
         Ok(Some(_)) => match Message::decode(&buf) {
             Ok(Message::ClientHello(hello)) => {
-                println!("ClientHello v{} nonce_c={:02x?}", hello.version, hello.nonce_c);
+                println!(
+                    "ClientHello v{} nonce_c={:02x?}",
+                    hello.version, hello.nonce_c
+                );
             }
             _ => return Err(String::from("期望 ClientHello")),
         },
@@ -276,7 +279,7 @@ fn handshake(conn: &mut Conn) -> Result<(), String> {
         *byte = (seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> ((i % 8) * 8)) as u8;
     }
     let hello = Message::ServerHello(ServerHello {
-        version: PROTO_VERSION,
+        version: PROTO_VERSION_V1,
         width: WIDTH,
         height: HEIGHT,
         rotation: 0,
@@ -383,7 +386,10 @@ fn scenario_recover(
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let got = flags.request_full.load(Ordering::SeqCst).saturating_sub(base);
+    let got = flags
+        .request_full
+        .load(Ordering::SeqCst)
+        .saturating_sub(base);
     mark(markers, &format!("MARK got_request_full={got}"));
 
     // 重建编码器（保证从新的 IDR 开始），发 IDR + 后续帧

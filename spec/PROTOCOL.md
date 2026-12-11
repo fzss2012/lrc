@@ -2,6 +2,7 @@
 
 > 状态：2026-12-05。本文是线格式与行为契约；能力协商细节见 CAPABILITIES.md。
 > 适用范围：Rust core / Windows & Linux desktop、PICO Kotlin、HarmonyOS ArkTS。
+> **v2 目标态**：实时媒体管线（控制/媒体分离、不可靠媒体+FEC/CC、双模编码）见 [REALTIME-MEDIA.md](REALTIME-MEDIA.md)；本文仍描述 v1 现行线格式。
 
 ## 0. 约定
 
@@ -10,7 +11,7 @@
 - 一个 UDP 数据报 = 一条消息；TCP 路径是 4 字节小端长度前缀 + 一条消息。
 - 未识别消息类型必须丢弃并继续，不能断开连接。
 - 字符串默认 UTF-8；窗口标题按字符边界截断。
-- 当前 PROTO_VERSION = 1。
+- 当前 PROTO_VERSION = 2（v2 会话默认启用；老 host/协商异常时客户端降级 v1 重试一次）。
 
 ## 1. 消息表
 
@@ -39,8 +40,27 @@
 | 0x34 | C→H | SelectWindow |
 | 0x35 | H→C | CaptureRect |
 | 0x36 | C→H | FrameRate |
+| 0x37 | 双向 | Clipboard |
 | 0x40 | C→H | Ping |
 | 0x41 | H→C | Pong |
+
+### 1.1 v2 媒体消息（仅 PROTO_VERSION = 2 发送）
+
+v2 会话的完整线格式、媒体数据报与状态机见 [REALTIME-MEDIA.md](REALTIME-MEDIA.md) §5；本节只列消息 ID，v1 对端按未知消息丢弃，不得改变 v1 语义。
+
+| ID | 方向 | 名称 | 载荷 |
+|---|---|---|---|
+| 0x0A | 双向 | MediaCaps | 24B 固定头（features_ext/codec_mask_ext/尺寸/刷新率/flags/码率/FEC/fps） |
+| 0x19 | C→H | KeyframeRequest | reason:u8 + base_frame_id:u32（5B） |
+| 0x38 | 双向 | ClockSync | kind:u8 + reserved:u8 + seq:u32 + t0..t3:u64（38B） |
+| 0x39 | C→H | ContentHint | display_hz/preferred_fps/max_decode_fps:u16 + flags:u8 + reserved（8B） |
+| 0x3A | C→H | MediaControl | kind:u8 + value:u32（5B） |
+
+媒体数据报不带消息类型，首字节是 kind：0x80 CONTROL（内层是 v1 可靠 UDP 包）、0x81 MEDIA_VIDEO、0x82 MEDIA_PATCH、0x83 MEDIA_FEC、0x84 MEDIA_FEEDBACK。0x01..0x7F 仍是 v1 可靠 UDP 命名空间；relay 路径先剥 0x10/0x90 + tag(4) 5B 信封再分流。媒体包不进入可靠窗口、不重传。
+
+> v2 会话在 AuthResult(ok) 后切换 framing：TCP 控制 0x80|len|payload、媒体 kind|len|payload；UDP 控制包外层 0x80、媒体数据报首字节 kind；v1 阶段 A（ClientHello→AuthResult）仍用 v1 framing。
+>
+> 实现状态（2026-12-11）：Rust Windows host/client 已默认 v2 会话（MediaCaps/ContentHint、MediaPacket/FEC/补丁/feedback/ClockSync，TCP+UDP direct e2e 通过）；v1 兼容保留。窗口模式、Linux/PICO/Harmony 与硬件编码/采集/呈现仍按 §12 推进。
 
 ## 2. 握手
 
@@ -206,6 +226,23 @@ count=0 表示无可用窗口。标题按 UTF-8 字符边界截断。id=0 保留
 ## 6. 控制
 
 RequestFull（0x30）：无字段，视口重建/解码异常时发送。
+
+### 5.6 Clipboard（0x37，双向）
+
+     kind:u8, length:u32, text:[length]B（UTF-8）
+
+| kind | 含义 |
+|---|---|
+| 0 (SET) | 把 `text` 写进自己的剪贴板（发送方的剪贴板内容） |
+| 1 (REQUEST) | 请求对端当前剪贴板；`length` 必须为 0，对端回 SET |
+
+约束：
+
+- 只有双方 `Caps.features` 都置了 CLIPBOARD（bit 7）才允许发送；未声明的对端按旧行为忽略本消息。
+- 单次文本上限 256 KiB（`MAX_CLIPBOARD`）；超过则截断到合法 UTF-8 边界后发送。
+- **回声抑制**：收到 SET 后写入本机剪贴板，不得因为这次写入而再回发同一条文本；
+  实现上比较“上次见到的文本”，相同即丢弃。
+- 空文本（`length=0` 且 `kind=SET`）表示清空剪贴板，接收方可忽略。
 
 Ping（0x40）/Pong（0x41）：ts_ms:u64。客户端每秒 Ping；Pong 原样回显；客户端算 RTT。
 

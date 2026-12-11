@@ -7,11 +7,12 @@
 //!   跨越两次模式切换的脏码流；
 //! - 编码器任何一次失败 → 打印一次告警并永久回块模式，不重试。
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use lrc_capture::Frame;
+use lrc_proto::media::MAX_MEDIA_FRAME;
 use lrc_proto::{Message, VideoAu};
 use lrc_video::{EncoderConfig, FfmpegEncoder, VideoEncoder};
 
@@ -24,6 +25,11 @@ const ENTER_FRAMES: u32 = 3;
 /// 回块模式：变化块比例 < EXIT_RATIO 连续 EXIT_FRAMES 帧
 const EXIT_RATIO: f32 = 0.10;
 const EXIT_FRAMES: u32 = 30;
+
+/// 编码线程的待处理关键帧请求（v2 用：普通 IDR 或 ANCHOR）。
+const KEY_REQ_NONE: u8 = 0;
+const KEY_REQ_IDR: u8 = 1;
+const KEY_REQ_ANCHOR: u8 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -154,6 +160,8 @@ struct Job {
     generation: u32,
     /// 抓帧完成时刻的 GetTickCount64() 低 32 位（客户端用同一时钟算 lat_ms）
     ts_ms: u32,
+    /// 抓帧时刻的会话单调微秒（v2 MediaPacket.capture_ts_us）
+    capture_ts_us: u64,
 }
 
 /// 编码线程与采集线程共享的状态。
@@ -164,8 +172,8 @@ struct Pipe {
     stop: AtomicBool,
     /// 模式世代：切模式 +1，worker 发之前比对
     generation: AtomicU32,
-    /// 下一个编码帧要 IDR
-    keyframe_req: AtomicBool,
+    /// 下一个编码帧的关键帧请求：0=无 / 1=普通 IDR / 2=ANCHOR
+    key_req: AtomicU8,
     /// 编码失败 → 永久回块模式
     broken: AtomicBool,
     /// 写 socket 失败 → 会话该结束了
@@ -213,11 +221,18 @@ impl VideoPipeline {
 
     /// 请求下一个编码帧为 IDR。
     pub fn request_keyframe(&self) {
-        self.pipe.keyframe_req.store(true, Ordering::Relaxed);
+        self.pipe.key_req.store(KEY_REQ_IDR, Ordering::Relaxed);
+    }
+
+    /// 请求下一个编码帧为 **ANCHOR keyframe**（v2 补丁基底，KEY|ANCHOR）。
+    pub fn request_anchor(&self) {
+        self.pipe.key_req.store(KEY_REQ_ANCHOR, Ordering::Relaxed);
     }
 
     /// 开始一个新的模式世代，返回新世代号；旧世代的在途 AU 会被丢掉。
     pub fn new_generation(&self) -> u32 {
+        // 换世代后旧的关键帧请求不应意外落到新码流上。
+        self.pipe.key_req.store(KEY_REQ_NONE, Ordering::Relaxed);
         self.pipe
             .generation
             .fetch_add(1, Ordering::Relaxed)
@@ -228,7 +243,14 @@ impl VideoPipeline {
     ///
     /// ts_ms 是**抓帧完成时刻**的 GetTickCount64 低 32 位（不是发送时刻）：
     /// 这样客户端算出的 lat_ms 才包含"排队 + 编码 + 网络 + 解码"的整条管线耗时。
-    pub fn submit(&self, frame: Arc<Frame>, seq: u32, generation: u32, ts_ms: u32) {
+    pub fn submit(
+        &self,
+        frame: Arc<Frame>,
+        seq: u32,
+        generation: u32,
+        ts_ms: u32,
+        capture_ts_us: u64,
+    ) {
         {
             let mut slot = self.pipe.lock_slot();
             if slot.is_some() {
@@ -239,6 +261,7 @@ impl VideoPipeline {
                 seq,
                 generation,
                 ts_ms,
+                capture_ts_us,
             });
         }
         self.pipe.cv.notify_one();
@@ -296,6 +319,7 @@ pub fn start(
     shared: Arc<Shared>,
     h264_allowed: bool,
     hevc_allowed: bool,
+    fps_cap: u32,
 ) -> Option<VideoPipeline> {
     if args.video.is_off() {
         return None;
@@ -319,7 +343,8 @@ pub fn start(
         log::warn!("视频通道不可用（未知编码器 {ffmpeg_codec}），永久使用块模式");
         return None;
     };
-    let fps = args.video_max_fps.max(1);
+    // v2 会话传协商出的帧率（可能是 60/120）；v1 传 --video-max-fps，行为不变。
+    let fps = fps_cap.max(1);
     let cfg = EncoderConfig {
         width,
         height,
@@ -355,7 +380,7 @@ pub fn start(
         cv: Condvar::new(),
         stop: AtomicBool::new(false),
         generation: AtomicU32::new(0),
-        keyframe_req: AtomicBool::new(false),
+        key_req: AtomicU8::new(KEY_REQ_NONE),
         broken: AtomicBool::new(false),
         send_failed: AtomicBool::new(false),
         bitrate_req: AtomicU32::new(0),
@@ -423,9 +448,12 @@ fn encode_loop(mut encoder: FfmpegEncoder, pipe: Arc<Pipe>, shared: Arc<Shared>,
                 Err(e) => log::warn!("视频：切换码率失败：{e}"),
             }
         }
-        if pipe.keyframe_req.swap(false, Ordering::Relaxed) {
+        // 关键帧请求（v2 的 ANCHOR/普通 IDR 也走这里）
+        let mut key_req = pipe.key_req.swap(KEY_REQ_NONE, Ordering::Relaxed);
+        if key_req != KEY_REQ_NONE {
             if let Err(e) = encoder.request_keyframe() {
                 log::warn!("视频：请求 IDR 失败：{e}");
+                key_req = KEY_REQ_NONE;
             }
         }
 
@@ -439,9 +467,56 @@ fn encode_loop(mut encoder: FfmpegEncoder, pipe: Arc<Pipe>, shared: Arc<Shared>,
             }
         };
         let key = encoder.last_au_was_keyframe();
+        // 请求了关键帧但编码器没给（罕见）：把请求放回去，下一帧再试。
+        if key_req != KEY_REQ_NONE && !key {
+            let _ = pipe.key_req.compare_exchange(
+                KEY_REQ_NONE,
+                key_req,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+        let v2 = shared.v2_media().is_some();
+        let mut anchor_sent = false;
         for au in aus {
             if job.generation != pipe.generation.load(Ordering::Relaxed) {
                 break;
+            }
+            if v2 {
+                // v2：AU 不再走 Message::VideoAu，而是编码成 1155B 分片的 MediaPacket 数据报。
+                if au.len() > MAX_MEDIA_FRAME as usize {
+                    log::warn!("v2: 视频 AU 过大 {} > {}，丢弃并请求 IDR", au.len(), MAX_MEDIA_FRAME);
+                    pipe.key_req.store(KEY_REQ_IDR, Ordering::Relaxed);
+                    continue;
+                }
+                let anchor = key && key_req == KEY_REQ_ANCHOR && !anchor_sent;
+                if shared.v2_patching() && !anchor {
+                    // 补丁模式下只允许 ANCHOR keyframe：普通 KEY/P 帧会把客户端基底推走，
+                    // 后续补丁的 base_frame_id 就对不上了（TCP 静态桌面实测踩到）。
+                    log::debug!("v2: 补丁模式丢弃非 ANCHOR 视频 AU key={key}");
+                    continue;
+                }
+                match shared.v2_send_video_au(&au, key, anchor, job.capture_ts_us, &job.frame) {
+                    Ok((frame_id, frame_bytes)) => {
+                        anchor_sent |= anchor;
+                        shared.note_send(job.seq);
+                        pipe.aus.fetch_add(1, Ordering::Relaxed);
+                        pipe.bytes.fetch_add(frame_bytes, Ordering::Relaxed);
+                        log::debug!(
+                            "v2: 视频 AU frame_id={frame_id} key={key} anchor={anchor} {}B",
+                            au.len()
+                        );
+                    }
+                    Err(e) => {
+                        // 媒体发送失败只记日志、不重连；连续失败由会话超时/接收线程收尾。
+                        log::warn!("v2：发送视频媒体包失败：{e}");
+                        if anchor {
+                            // 锚点丢了：把请求放回去，让后续关键帧继续当锚点。
+                            pipe.key_req.store(KEY_REQ_ANCHOR, Ordering::Relaxed);
+                        }
+                    }
+                }
+                continue;
             }
             if au.len() > lrc_proto::message::MAX_VIDEO_AU {
                 log::warn!(

@@ -13,7 +13,7 @@ use hmac::{Hmac, Mac};
 use lrc_codec as codec;
 use lrc_proto::{
     auth_reason, frame_flags, AuthRequest, ClientHello, FrameAck, InputEvent, Message, Ping,
-    PROTO_VERSION,
+    PROTO_VERSION_V1,
 };
 use sha2::Sha256;
 
@@ -111,7 +111,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let nonce_c = [0x5au8; 16];
     conn.send(
         &Message::ClientHello(ClientHello {
-            version: PROTO_VERSION,
+            version: PROTO_VERSION_V1,
             client_id: [7u8; 16],
             nonce_c,
         })
