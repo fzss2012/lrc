@@ -46,6 +46,8 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+pub mod media;
+
 /// 单条消息上限（与 TCP 传输层的 MAX_PAYLOAD 对齐）。
 pub const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 /// 单个分片承载的负载字节数（留出头部，总包 < 1400）。
@@ -61,6 +63,14 @@ const TYPE_ACK: u8 = 0x02;
 const TYPE_PING: u8 = 0x03;
 /// 保活回应。
 const TYPE_PONG: u8 = 0x04;
+
+/// v2 媒体命名空间：可靠控制包外层 kind（内层仍是 0x01..0x04 可靠包）。
+const CONTROL_KIND: u8 = 0x80;
+/// v2 媒体数据报 kind 范围（0x81 视频 / 0x82 补丁 / 0x83 FEC / 0x84 feedback）。
+const MEDIA_KIND_MIN: u8 = 0x81;
+const MEDIA_KIND_MAX: u8 = 0x84;
+/// 待交付媒体数据报上限（收包线程来不及处理时丢最旧，交给 latest-wins/FEC）。
+const RECV_MEDIA_MAX: usize = 1024;
 /// relay 出站信封。
 const RELAY_OUT: u8 = 0x10;
 /// relay 入站信封。
@@ -379,6 +389,10 @@ struct Inner {
     ping_sent: Option<Instant>,
     dead: bool,
     queue_dropped: u64,
+    /// v2 会话：可靠控制包外层加 0x80 CONTROL，媒体数据报走独立队列。
+    v2: bool,
+    /// 收到的 v2 媒体数据报（0x81..0x84，完整含首字节 kind）。
+    recv_media: VecDeque<Vec<u8>>,
 }
 
 impl Inner {
@@ -388,13 +402,28 @@ impl Inner {
 
     /// 把一包按当前模式封好（relay 模式加信封）。
     fn wrap(&self, inner: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(RELAY_HDR + 1 + inner.len());
+        if let PeerMode::Relay { dst_tag, .. } = self.mode {
+            out.push(RELAY_OUT);
+            out.extend_from_slice(&dst_tag.to_be_bytes());
+        }
+        // v2：所有可靠控制包走 0x80 CONTROL 外层；v1 保持原样。
+        if self.v2 {
+            out.push(CONTROL_KIND);
+        }
+        out.extend_from_slice(inner);
+        out
+    }
+
+    /// 封一个 v2 媒体数据报（首字节 kind 由调用方给；relay 模式只加信封）。
+    fn wrap_media(&self, media: &[u8]) -> Vec<u8> {
         match self.mode {
-            PeerMode::Direct => inner.to_vec(),
+            PeerMode::Direct => media.to_vec(),
             PeerMode::Relay { dst_tag, .. } => {
-                let mut out = Vec::with_capacity(RELAY_HDR + inner.len());
+                let mut out = Vec::with_capacity(RELAY_HDR + media.len());
                 out.push(RELAY_OUT);
                 out.extend_from_slice(&dst_tag.to_be_bytes());
-                out.extend_from_slice(inner);
+                out.extend_from_slice(media);
                 out
             }
         }
@@ -465,6 +494,28 @@ impl Inner {
         } else {
             raw
         };
+        let Some(&kind) = inner.first() else {
+            return;
+        };
+        let now = Instant::now();
+        if self.v2 {
+            match kind {
+                CONTROL_KIND => self.handle_reliable(&inner[1..], now),
+                k if (MEDIA_KIND_MIN..=MEDIA_KIND_MAX).contains(&k) => {
+                    self.last_recv_any = now;
+                    self.push_media(inner);
+                }
+                // 切换前后的 v1 可靠包仍按可靠层处理（SPEC §5.3）。
+                TYPE_DATA | TYPE_ACK | TYPE_PING | TYPE_PONG => self.handle_reliable(inner, now),
+                _ => {}
+            }
+            return;
+        }
+        self.handle_reliable(inner, now);
+    }
+
+    /// v1/v2 共用的可靠包处理。
+    fn handle_reliable(&mut self, inner: &[u8], now: Instant) {
         if inner.len() < CTRL_LEN {
             return;
         }
@@ -472,7 +523,8 @@ impl Inner {
         if self.confirmed_peer.is_some_and(|peer| conn_id != peer) {
             return;
         }
-        let now = Instant::now();
+        // 只有通过 peer 过滤的包才算"对端还活着"：relay 换了对端之后，
+        // 旧/伪对端的包不能刷新 last_recv_any，否则判死永远不触发。
         self.last_recv_any = now;
         match inner[0] {
             TYPE_DATA => self.on_data(inner, conn_id, now),
@@ -492,6 +544,14 @@ impl Inner {
             }
             other => log::debug!("udp: 未知包类型 {other:#04x}"),
         }
+    }
+
+    /// 收到 v2 媒体数据报：只入队，解析交给上层（latest-wins/FEC 在客户端）。
+    fn push_media(&mut self, datagram: &[u8]) {
+        if self.recv_media.len() >= RECV_MEDIA_MAX {
+            self.recv_media.pop_front();
+        }
+        self.recv_media.push_back(datagram.to_vec());
     }
 
     fn send_control(&mut self, kind: u8, nonce: u32) {
@@ -1152,6 +1212,8 @@ impl UdpConn {
             ping_sent: None,
             dead: false,
             queue_dropped: 0,
+            v2: false,
+            recv_media: VecDeque::new(),
         };
         Ok(Self {
             inner: Mutex::new(inner),
@@ -1234,6 +1296,89 @@ impl UdpConn {
         }
         g.flush();
         Ok(())
+    }
+
+    /// 切换为 v2 会话 framing：可靠控制包外层加 0x80，媒体数据报独立队列。
+    pub fn set_v2(&self, enabled: bool) {
+        self.lock().v2 = enabled;
+    }
+
+    pub fn is_v2(&self) -> bool {
+        self.lock().v2
+    }
+
+    /// 发送一个 v2 媒体数据报（首字节是 0x81..0x84；不可靠、不分片、不走 ACK 窗口）。
+    ///
+    /// 上层负责分片（≤1155B 载荷）与 FEC；relay 模式下自动加 5B 信封。
+    pub fn send_media(&self, datagram: &[u8]) -> io::Result<()> {
+        let Some(&kind) = datagram.first() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "udp: 媒体数据报不能为空",
+            ));
+        };
+        if !(MEDIA_KIND_MIN..=MEDIA_KIND_MAX).contains(&kind) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("udp: 非法媒体 kind {kind:#04x}"),
+            ));
+        }
+        if datagram.len() > lrc_proto::media::MEDIA_DATAGRAM_MAX {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("udp: 媒体数据报 {}B 超过 1200B", datagram.len()),
+            ));
+        }
+        let mut g = self.lock();
+        let wrapped = g.wrap_media(datagram);
+        g.emit(wrapped);
+        Ok(())
+    }
+
+    /// v2 会话的混合读取：可靠控制消息优先，其次媒体数据报。
+    ///
+    /// - Ok(Some(0))：out 是一条完整 v1 可靠消息（交给 Message::decode）
+    /// - Ok(Some(0x81..=0x84))：out 是一条完整 v2 媒体数据报（含首字节 kind）
+    /// - Ok(None)：超时；Err(TimedOut)：连续 DEAD_AFTER 无对端任何包（断线）
+    pub fn recv_event(&self, out: &mut Vec<u8>, timeout: Duration) -> io::Result<Option<u8>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let (msg, media, dead) = {
+                let mut g = self.lock();
+                g.pump();
+                g.drive();
+                let msg = g.ready.pop_front();
+                // 只有没有控制消息时才取媒体；否则媒体会被 pop 出来丢掉
+                let media = if msg.is_none() {
+                    g.recv_media.pop_front()
+                } else {
+                    None
+                };
+                (msg, media, g.dead)
+            };
+            if let Some(m) = msg {
+                out.clear();
+                out.extend_from_slice(&m.payload);
+                return Ok(Some(0));
+            }
+            if let Some(m) = media {
+                let kind = m.first().copied().unwrap_or(0);
+                out.clear();
+                out.extend_from_slice(&m);
+                return Ok(Some(kind));
+            }
+            if dead {
+                let secs = dead_after().as_millis() as f64 / 1000.0;
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("udp: 对端 {secs:.1} 秒无响应（NAT 映射可能已过期）"),
+                ));
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(POLL);
+        }
     }
 
     /// 阻塞最多 timeout 等一条完整消息。
@@ -1421,6 +1566,76 @@ mod tests {
         let ca = UdpConn::new(a, b_addr, PeerMode::Direct).expect("conn a");
         let cb = UdpConn::new(b, a_addr, PeerMode::Direct).expect("conn b");
         (ca, cb)
+    }
+
+    /// v2：可靠控制与媒体数据报共用一条 UDP 连接，但走不同命名空间。
+    #[test]
+    fn v2_control_and_media_share_socket() {
+        let (a, b) = pair();
+        a.set_v2(true);
+        b.set_v2(true);
+        a.send(b"hello-v2").expect("send control");
+        let media = vec![0x81u8, 1, 2, 3, 4];
+        a.send_media(&media).expect("send media");
+
+        let mut out = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let (mut got_control, mut got_media) = (false, false);
+        while Instant::now() < deadline && !(got_control && got_media) {
+            match b.recv_event(&mut out, Duration::from_millis(50)) {
+                Ok(Some(0)) => {
+                    assert_eq!(out, b"hello-v2");
+                    got_control = true;
+                }
+                Ok(Some(0x81)) => {
+                    assert_eq!(out, media);
+                    got_media = true;
+                }
+                Ok(Some(other)) => panic!("unexpected kind {other:#04x}"),
+                Ok(None) => {}
+                Err(e) => panic!("recv: {e}"),
+            }
+        }
+        assert!(got_control, "v2 下可靠控制消息必须照常交付");
+        assert!(got_media, "v2 媒体数据报必须从独立队列交付");
+
+        b.send_media(&[0x84, 9, 9]).expect("b media");
+        let mut out2 = Vec::new();
+        let mut got = false;
+        for _ in 0..20 {
+            match a.recv_event(&mut out2, Duration::from_millis(50)) {
+                Ok(Some(0x84)) => {
+                    assert_eq!(out2, vec![0x84, 9, 9]);
+                    got = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) => panic!("recv: {e}"),
+            }
+        }
+        assert!(got);
+        assert!(a.send_media(&[0x01]).is_err());
+        assert!(a.send_media(&[]).is_err());
+    }
+
+    /// v1 会话不认 0x81..0x84：媒体包被忽略，可靠控制不受影响。
+    #[test]
+    fn v1_ignores_media_datagrams() {
+        let (a, b) = pair();
+        a.send_media(&[0x81, 7, 7, 7]).expect("raw media");
+        let mut out = Vec::new();
+        assert!(
+            b.recv_timeout(&mut out, Duration::from_millis(150))
+                .expect("recv")
+                .is_none(),
+            "v1 不能把媒体 kind 当成消息"
+        );
+        a.send(b"after-media").expect("send control");
+        let n = b
+            .recv_timeout(&mut out, Duration::from_secs(3))
+            .expect("recv control")
+            .expect("control must arrive");
+        assert_eq!(&out[..n], b"after-media");
     }
 
     /// 造一条可校验的消息：前 4 字节是序号，后面是可复算的模式。

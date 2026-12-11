@@ -14,6 +14,7 @@ mod auth;
 mod cli;
 mod integrity;
 mod input;
+mod media;
 use lrc_transport::managed;
 mod path;
 mod session;

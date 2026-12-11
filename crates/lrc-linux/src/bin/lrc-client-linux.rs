@@ -23,9 +23,9 @@ use hmac::{Hmac, Mac};
 use lrc_codec as codec;
 use lrc_proto::{
     auth_reason, codec_bits, codec_tag, feature_bits, legacy_peer_caps, Caps, ClientHello,
-    DisplayInfo, FrameAck, FrameRate, Grid, InputEvent, Message, NegotiatedCaps, Pong, SelectDisplay,
-    SelectWindow, SessionRoute, VideoAu, VideoFrame, WindowInfo, MSG_INPUT_EVENT, PROTO_VERSION,
-    WINDOW_DESKTOP, WINDOW_REFRESH,
+    DisplayInfo, FrameAck, FrameRate, Grid, InputEvent, Message, NegotiatedCaps, Pong,
+    SelectDisplay, SelectWindow, SessionRoute, VideoAu, VideoFrame, WindowInfo, MSG_INPUT_EVENT,
+    PROTO_VERSION_V1, WINDOW_DESKTOP, WINDOW_REFRESH,
 };
 use lrc_transport::link::{self, LinkReader, LinkWriter};
 use lrc_transport::account::{self, Role, ViewerGrant};
@@ -1013,7 +1013,7 @@ fn handshake(
 ) -> Result<(LinkWriter, LinkReader, lrc_proto::ServerHello, Vec<Vec<u8>>), HandshakeError> {
     let nonce = || random_id().map_err(|e| HandshakeError::Transient(e.to_string()));
     let hello = ClientHello {
-        version: PROTO_VERSION,
+        version: PROTO_VERSION_V1,
         client_id: match cfg.session_id {
             Some(id) => id,
             None => nonce()?,
@@ -1050,10 +1050,10 @@ fn handshake(
         }
         Err(e) => return Err(e),
     };
-    if server.version != PROTO_VERSION {
+    if server.version != PROTO_VERSION_V1 {
         return Err(HandshakeError::Terminal(format!(
             "协议版本不匹配：对端 v{}，本地 v{}",
-            server.version, PROTO_VERSION
+            server.version, PROTO_VERSION_V1
         )));
     }
     log::info!(

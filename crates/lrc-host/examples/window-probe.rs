@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use hmac::{Hmac, Mac};
 use lrc_proto::{
     capture_reason, feature_bits, frame_flags, AuthRequest, Caps, ClientHello, CursorPos, Message,
-    Ping, PROTO_VERSION, WINDOW_DESKTOP, WINDOW_REFRESH,
+    Ping, PROTO_VERSION_V1, WINDOW_DESKTOP, WINDOW_REFRESH,
 };
 use sha2::Sha256;
 
@@ -395,7 +395,7 @@ fn run_checks(opts: &Opts, checks: &mut Checks) -> Result<(), Box<dyn std::error
     let nonce_c = [0x42u8; 16];
     conn.send(
         &Message::ClientHello(ClientHello {
-            version: PROTO_VERSION,
+            version: PROTO_VERSION_V1,
             client_id: [9u8; 16],
             nonce_c,
         })
@@ -408,7 +408,7 @@ fn run_checks(opts: &Opts, checks: &mut Checks) -> Result<(), Box<dyn std::error
     };
     checks.check(
         "握手/ServerHello",
-        srv.version == PROTO_VERSION,
+        srv.version == PROTO_VERSION_V1,
         format!(
             "协议 v{}，采集输出 {}x{}",
             srv.version, srv.width, srv.height

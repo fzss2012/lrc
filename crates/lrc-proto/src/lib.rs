@@ -6,28 +6,55 @@
 pub mod caps;
 pub mod grid;
 pub mod input;
+pub mod media;
 pub mod message;
 pub mod wire;
 
+pub use caps::{legacy_peer_caps, NegotiatedCaps};
 pub use grid::{Grid, Rect};
 pub use input::InputEvent;
-pub use message::{
-    AudioFrame, AuthRequest, AuthResult, BlockEntry, Caps, CaptureRect, ClientHello, CursorPos,
-    CursorShape, DisplayInfo, FrameAck, FrameRate, Message, Ping, Pong, SelectDisplay,
-    SelectWindow, ServerHello, VideoAu, VideoFrame, WindowInfo, MSG_AUDIO_FRAME,
-    MSG_AUTH_REQUEST, MSG_AUTH_RESULT, MSG_CAPTURE_RECT, MSG_CLIENT_CAPS, MSG_CLIENT_HELLO,
-    MSG_CURSOR_POS, MSG_CURSOR_SHAPE, MSG_DISPLAY_LIST, MSG_FRAME_RATE, MSG_HOST_CAPS,
-    MSG_INPUT_EVENT, MSG_PING, MSG_PONG, MSG_REQUEST_FULL, MSG_SELECT_DISPLAY,
-    MSG_SELECT_WINDOW, MSG_SERVER_HELLO, MSG_VIDEO_ACK, MSG_VIDEO_AU, MSG_VIDEO_FRAME,
-    MSG_WINDOW_LIST, MAX_VIEWPORT, MAX_WINDOWS, MAX_WINDOW_TITLE, WINDOW_DESKTOP,
-    WINDOW_REFRESH,
+pub use media::{
+    ClockSample, ClockSync, ContentHint, Datagram, FecPacket, KeyframeRequest, MediaCaps,
+    MediaControl, MediaFeedback, MediaPacket, NegotiatedMedia, VideoCodec,
 };
-pub use caps::{legacy_peer_caps, NegotiatedCaps};
-pub use wire::{ProtoError, Reader, Writer};
 pub use message::SessionRoute;
+pub use message::{
+    clipboard_kind, AudioFrame, AuthRequest, AuthResult, BlockEntry, Caps, CaptureRect,
+    ClientHello, Clipboard, CursorPos, CursorShape, DisplayInfo, FrameAck, FrameRate, Message,
+    Ping, Pong, SelectDisplay, SelectWindow, ServerHello, VideoAu, VideoFrame, WindowInfo,
+    MAX_CLIPBOARD, MAX_VIEWPORT, MAX_WINDOWS, MAX_WINDOW_TITLE, MSG_AUDIO_FRAME, MSG_AUTH_REQUEST,
+    MSG_AUTH_RESULT, MSG_CAPTURE_RECT, MSG_CLIENT_CAPS, MSG_CLIENT_HELLO, MSG_CLIPBOARD,
+    MSG_CURSOR_POS, MSG_CURSOR_SHAPE, MSG_DISPLAY_LIST, MSG_FRAME_RATE, MSG_HOST_CAPS,
+    MSG_INPUT_EVENT, MSG_PING, MSG_PONG, MSG_REQUEST_FULL, MSG_SELECT_DISPLAY, MSG_SELECT_WINDOW,
+    MSG_SERVER_HELLO, MSG_VIDEO_ACK, MSG_VIDEO_AU, MSG_VIDEO_FRAME, MSG_WINDOW_LIST,
+    WINDOW_DESKTOP, WINDOW_REFRESH,
+};
+pub use wire::{ProtoError, Reader, Writer};
 
-/// 协议版本。握手双方都必须一致。
-pub const PROTO_VERSION: u16 = 1;
+/// 本构建默认发起握手时使用的协议版本。
+///
+/// v2 媒体管线已接入 host/client 会话；客户端优先以 v2 发起，老 host 不认时
+/// 由客户端降级到 v1 重试一次（spec/REALTIME-MEDIA.md §5.1）。
+pub const PROTO_VERSION: u16 = PROTO_VERSION_V2;
+
+/// v1 线格式版本（当前产品路径）。
+pub const PROTO_VERSION_V1: u16 = 1;
+/// v2 实时媒体管线版本（spec/REALTIME-MEDIA.md，破坏性变更）。
+pub const PROTO_VERSION_V2: u16 = 2;
+/// 本端可接受的最低/最高协议版本。
+pub const SUPPORTED_MIN: u16 = 1;
+pub const SUPPORTED_MAX: u16 = 2;
+
+/// 服务端按 ClientHello.version 选择版本：ServerHello.version = min(client, SUPPORTED_MAX)。
+///
+/// 低于 SUPPORTED_MIN 返回 None（应回 AuthResult(reason=2) 并关闭）。
+pub fn negotiate_version(client_version: u16) -> Option<u16> {
+    if client_version < SUPPORTED_MIN {
+        None
+    } else {
+        Some(client_version.min(SUPPORTED_MAX))
+    }
+}
 
 /// 单条消息 payload 的硬上限（防对端乱发导致内存爆炸）。
 pub const MAX_PAYLOAD: usize = 32 * 1024 * 1024;
@@ -125,4 +152,26 @@ pub mod auth_reason {
     pub const RATE_LIMITED: u8 = 3;
     /// 服务端环境暂不可用（采集失败 / 桌面不支持），换台机器或调整后再试。
     pub const SERVER_UNAVAILABLE: u8 = 4;
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn supported_version_window_matches_spec() {
+        assert_eq!(SUPPORTED_MIN, 1);
+        assert_eq!(SUPPORTED_MAX, 2);
+        assert_eq!(PROTO_VERSION_V1, 1);
+        assert_eq!(PROTO_VERSION_V2, 2);
+        assert_eq!(PROTO_VERSION, PROTO_VERSION_V2, "v2 会话已默认启用");
+        assert_eq!(negotiate_version(1), Some(1));
+        assert_eq!(negotiate_version(2), Some(2));
+        assert_eq!(
+            negotiate_version(3),
+            Some(2),
+            "ServerHello.version = min(client, host_max)"
+        );
+        assert_eq!(negotiate_version(0), None);
+    }
 }

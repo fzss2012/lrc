@@ -47,6 +47,7 @@
 工程规范见 [spec/DEVELOPMENT-GUIDE.md](spec/DEVELOPMENT-GUIDE.md)，长期路线见 [docs/PLATFORM-ROADMAP.md](docs/PLATFORM-ROADMAP.md)，
 使用手册见 `docs/USAGE.md`，实测数据见 `docs/MEASUREMENTS.md`，
 **Linux（X11）被控端/控制端/图形控制面板见 `docs/LINUX.md`**（面板见其中「控制面板（lrc-panel-linux）」一节），
+**yanfa2 运维见 `docs/YANFA2.md`**，
 **VPS 部署（lrc-relay）见 `docs/VPS-DEPLOY.md`**（含本次腾讯云部署的真实记录与排障清单）。
 
 ## 快速开始
@@ -108,4 +109,3 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-window-host.p
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-pico-device.ps1      # PICO 真机：装 APK→连接→窗口列表（需 adb 设备）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1 -Version 0.2.0-rc.1
 ```
-

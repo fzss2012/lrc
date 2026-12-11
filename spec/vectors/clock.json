@@ -1,0 +1,70 @@
+[
+  {
+    "name": "clock_sync-request",
+    "kind": "message",
+    "message": "clock_sync",
+    "direction": "C2H",
+    "hex": "3800000100000040420f0000000000000000000000000000000000000000000000000000000000",
+    "fields": {
+      "kind": 0,
+      "seq": 1,
+      "t0_us": 1000000,
+      "t1_us": 0,
+      "t2_us": 0,
+      "t3_us": 0
+    },
+    "notes": "request：填 t0/seq，t1/t2/t3=0（payload 38B）"
+  },
+  {
+    "name": "clock_sync-response",
+    "kind": "message",
+    "message": "clock_sync",
+    "direction": "H2C",
+    "hex": "3801000100000040420f0000000000b8420f0000000000f4420f000000000034440f0000000000",
+    "fields": {
+      "kind": 1,
+      "seq": 1,
+      "t0_us": 1000000,
+      "t1_us": 1000120,
+      "t2_us": 1000180,
+      "t3_us": 1000500,
+      "rtt_us": 440,
+      "offset_us": -100
+    },
+    "notes": "response：host 回显 t0/seq 并填 t1/t2，client 填 t3；rtt=(t3-t0)-(t2-t1)，offset=(t1-t0+t2-t3)/2"
+  },
+  {
+    "name": "clock_sync-request-seq-wrap",
+    "kind": "message",
+    "message": "clock_sync",
+    "direction": "C2H",
+    "hex": "380000ffffffff0000000010000000000000000000000000000000000000000000000000000000",
+    "fields": {
+      "kind": 0,
+      "seq": 4294967295,
+      "t0_us": 68719476736,
+      "t1_us": 0,
+      "t2_us": 0,
+      "t3_us": 0
+    },
+    "notes": "seq 回绕到 0xFFFFFFFF；四时间戳为大 u64"
+  },
+  {
+    "name": "clock_sync-response-seq-wrap",
+    "kind": "message",
+    "message": "clock_sync",
+    "direction": "H2C",
+    "hex": "380100ffffffff00000000100000006400000010000000c8000000100000005802000010000000",
+    "fields": {
+      "kind": 1,
+      "seq": 4294967295,
+      "t0_us": 68719476736,
+      "t1_us": 68719476836,
+      "t2_us": 68719476936,
+      "t3_us": 68719477336,
+      "rtt_us": 500,
+      "offset_us": -150
+    },
+    "notes": "seq=0xFFFFFFFF 的 response；RTT/offset 必须按 u64 差值计算"
+  }
+]

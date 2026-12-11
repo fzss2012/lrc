@@ -1,0 +1,142 @@
+[
+  {
+    "name": "feedback-normal",
+    "kind": "datagram",
+    "datagram": "feedback",
+    "direction": "C2H",
+    "hex": "840001000000040302010a0000000c00000040420f000000000000127a00f401000005000200030005003c003c000a000000",
+    "fields": {
+      "flags": 0,
+      "feedback_seq": 1,
+      "media_id": 16909060,
+      "frame_id": 10,
+      "highest_seen": 12,
+      "recv_bytes": 1000000,
+      "recv_bitrate_bps": 8000000,
+      "delay_gradient_us": 500,
+      "loss_permille": 5,
+      "fec_recovered": 2,
+      "decode_ms": 3,
+      "present_ms": 5,
+      "display_hz": 60,
+      "target_fps": 60,
+      "fec_observed_pct": 10,
+      "late_drop": 0
+    },
+    "notes": "稳定状态：无标志位、loss=5‰、FEC 10%"
+  },
+  {
+    "name": "feedback-negative-gradient",
+    "kind": "datagram",
+    "datagram": "feedback",
+    "direction": "C2H",
+    "hex": "84030200000004030201090000000d00000050690f0000000000e0707200c7cfffff28000700030005003c003c000a000200",
+    "fields": {
+      "flags": 3,
+      "feedback_seq": 2,
+      "media_id": 16909060,
+      "frame_id": 9,
+      "highest_seen": 13,
+      "recv_bytes": 1010000,
+      "recv_bitrate_bps": 7500000,
+      "delay_gradient_us": -12345,
+      "loss_permille": 40,
+      "fec_recovered": 7,
+      "decode_ms": 3,
+      "present_ms": 5,
+      "display_hz": 60,
+      "target_fps": 60,
+      "fec_observed_pct": 10,
+      "late_drop": 2
+    },
+    "notes": "负延迟梯度 -12345us + 等 keyframe_missing/recovering 标志"
+  },
+  {
+    "name": "feedback-degraded",
+    "kind": "datagram",
+    "datagram": "feedback",
+    "direction": "C2H",
+    "hex": "840603000000040302010a0000000c00000040420f000000000000127a00d00700002c01320003000500900078001e000500",
+    "fields": {
+      "flags": 6,
+      "feedback_seq": 3,
+      "media_id": 16909060,
+      "frame_id": 10,
+      "highest_seen": 12,
+      "recv_bytes": 1000000,
+      "recv_bitrate_bps": 8000000,
+      "delay_gradient_us": 2000,
+      "loss_permille": 300,
+      "fec_recovered": 50,
+      "decode_ms": 3,
+      "present_ms": 5,
+      "display_hz": 144,
+      "target_fps": 120,
+      "fec_observed_pct": 30,
+      "late_drop": 5
+    },
+    "notes": "降级：loss=300‰、fec=30%、late_drop=5、144Hz/120fps"
+  },
+  {
+    "name": "feedback-boundaries",
+    "kind": "datagram",
+    "datagram": "feedback",
+    "direction": "C2H",
+    "hex": "8407ffffffff04030201ffffffffffffffffffffffffffffffffffffffff00000080e803ffffffffffff9000f0003200ffff",
+    "fields": {
+      "flags": 7,
+      "feedback_seq": 4294967295,
+      "media_id": 16909060,
+      "frame_id": 4294967295,
+      "highest_seen": 4294967295,
+      "recv_bitrate_bps": 4294967295,
+      "delay_gradient_us": -2147483648,
+      "loss_permille": 1000,
+      "fec_recovered": 65535,
+      "decode_ms": 65535,
+      "present_ms": 65535,
+      "display_hz": 144,
+      "target_fps": 240,
+      "fec_observed_pct": 50,
+      "late_drop": 65535,
+      "recv_bytes": "18446744073709551615"
+    },
+    "notes": "边界：loss=1000、fec_observed=50、recv_bytes=u64::MAX（JSON 用十进制字符串）、i32::MIN 梯度、seq/frame_id=u32::MAX"
+  },
+  {
+    "name": "invalid-feedback-loss-permille",
+    "kind": "invalid_datagram",
+    "hex": "840001000000040302010a0000000c00000040420f000000000000127a00f4010000e9030200030005003c003c000a000000",
+    "notes": "loss_permille=1001 超过 1000"
+  },
+  {
+    "name": "invalid-feedback-fec-pct",
+    "kind": "invalid_datagram",
+    "hex": "840001000000040302010a0000000c00000040420f000000000000127a00f401000005000200030005003c003c0033000000",
+    "notes": "fec_observed_pct=51 超过 50"
+  },
+  {
+    "name": "invalid-feedback-media-id-zero",
+    "kind": "invalid_datagram",
+    "hex": "840001000000000000000a0000000c00000040420f000000000000127a00f401000005000200030005003c003c000a000000",
+    "notes": "media_id=0"
+  },
+  {
+    "name": "invalid-feedback-kind",
+    "kind": "invalid_datagram",
+    "hex": "850001000000040302010a0000000c00000040420f000000000000127a00f401000005000200030005003c003c000a000000",
+    "notes": "首字节不是 0x84"
+  },
+  {
+    "name": "invalid-feedback-short",
+    "kind": "invalid_datagram",
+    "hex": "840001000000040302010a0000000c00000040420f000000000000127a00f401000005000200030005003c003c000a0000",
+    "notes": "49B 不足固定 50B"
+  },
+  {
+    "name": "invalid-feedback-long",
+    "kind": "invalid_datagram",
+    "hex": "840001000000040302010a0000000c00000040420f000000000000127a00f401000005000200030005003c003c000a00000000",
+    "notes": "51B 超过固定 50B"
+  }
+]

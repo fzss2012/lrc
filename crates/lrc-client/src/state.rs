@@ -4,12 +4,14 @@
 //! 由 8ms 定时器在主线程 drain。
 
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use lrc_proto::{Caps, DisplayInfo, Grid, Message, NegotiatedCaps, SelectDisplay};
+use lrc_proto::{
+    Caps, DisplayInfo, Grid, MediaCaps, Message, NegotiatedCaps, NegotiatedMedia, SelectDisplay,
+};
 use lrc_udp::UdpStats;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 
@@ -23,14 +25,29 @@ pub mod audio_state {
     pub const ERR: u8 = 2;
 }
 
+/// 发送线程的两种出站数据：可靠控制消息，或 v2 媒体数据报（不可靠、不分片）。
+///
+/// 窗口/输入/剪贴板只发 Outbound::Control；v2 会话线程发 feedback 时用
+/// Outbound::Media。发送线程按类型分别调用 LinkWriter::send /
+/// LinkWriter::send_media，控制消息永远走可靠通道，不会被媒体帧挡在后面。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outbound {
+    Control(Vec<u8>),
+    Media(Vec<u8>),
+}
+
 /// 连接状态：窗口线程据此改标题栏提示。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConnStatus {
     /// 没连上（首次连接中或断线重连中）；`attempt` 从 1 开始
-    Reconnecting { attempt: u32 },
+    Reconnecting {
+        attempt: u32,
+    },
     Connected,
     /// 终止状态（认证失败/版本不符）：不再重连，窗口保留并显示提示
-    Terminal { message: String },
+    Terminal {
+        message: String,
+    },
 }
 
 /// 重连退避：第 1/2/3/4 次分别等 1s/2s/4s/8s，之后封顶 10s。
@@ -135,7 +152,7 @@ pub struct Shared {
     /// 成功重连次数（第一次连接不算）
     pub reconnects: AtomicU32,
     /// 当前会话的发送端；断线期间为 None
-    out_tx: Mutex<Option<Sender<Vec<u8>>>>,
+    out_tx: Mutex<Option<Sender<Outbound>>>,
     /// 光标状态 + 版本号（版本变了主线程才重绘光标）
     cursor: Mutex<CursorSnapshot>,
     cursor_version: AtomicU64,
@@ -183,6 +200,31 @@ pub struct Shared {
     negotiated: Mutex<Option<NegotiatedCaps>>,
     /// 对端声明 VIEW_ONLY：只观看/协助，键鼠入口禁用
     view_only: AtomicBool,
+    /// 本机显示刷新率（ContentHint / MediaFeedback 用；窗口线程启动时探测）
+    display_hz: AtomicU16,
+    /// 最近一帧的呈现耗时（毫秒，窗口线程写，v2 feedback 读）
+    present_ms: AtomicU32,
+    /// 最近一帧的解码耗时（毫秒，接收线程写）
+    decode_ms: AtomicU32,
+    /// 当前会话协议版本（0=未连接，1/2）
+    session_version: AtomicU16,
+    /// 当前 v2 会话的 media_id（v1 为 0）
+    media_id: AtomicU32,
+    /// 对端（host）的 MediaCaps
+    host_media_caps: Mutex<Option<MediaCaps>>,
+    /// v2 协商后的媒体能力（给窗口/统计用）
+    session_media: Mutex<Option<NegotiatedMedia>>,
+    /// 是否因 v2 不可用而降级到 v1（进程级，不随重连清除）
+    compat_mode: AtomicBool,
+    /// v2 会话统计
+    pub v2_patch_frames: AtomicU64,
+    pub v2_late_drop: AtomicU64,
+    pub v2_fec_recovered: AtomicU64,
+    pub v2_feedback_sent: AtomicU64,
+    pub v2_keyframe_requests: AtomicU64,
+    /// 会话时钟（host_clock - client_clock，微秒）；None = 未校准
+    clock_offset_us: Mutex<Option<i64>>,
+    clock_rtt_micros: AtomicU64,
 }
 
 impl Shared {
@@ -227,6 +269,21 @@ impl Shared {
             host_caps: Mutex::new(None),
             negotiated: Mutex::new(None),
             view_only: AtomicBool::new(false),
+            display_hz: AtomicU16::new(60),
+            present_ms: AtomicU32::new(0),
+            decode_ms: AtomicU32::new(0),
+            session_version: AtomicU16::new(0),
+            media_id: AtomicU32::new(0),
+            host_media_caps: Mutex::new(None),
+            session_media: Mutex::new(None),
+            compat_mode: AtomicBool::new(false),
+            v2_patch_frames: AtomicU64::new(0),
+            v2_late_drop: AtomicU64::new(0),
+            v2_fec_recovered: AtomicU64::new(0),
+            v2_feedback_sent: AtomicU64::new(0),
+            v2_keyframe_requests: AtomicU64::new(0),
+            clock_offset_us: Mutex::new(None),
+            clock_rtt_micros: AtomicU64::new(0),
         }
     }
 
@@ -234,7 +291,8 @@ impl Shared {
     pub fn set_caps(&self, host: Caps, negotiated: NegotiatedCaps) {
         *lock_or_recover(&self.host_caps) = Some(host);
         *lock_or_recover(&self.negotiated) = Some(negotiated);
-        self.view_only.store(negotiated.view_only(), Ordering::Relaxed);
+        self.view_only
+            .store(negotiated.view_only(), Ordering::Relaxed);
     }
 
     #[allow(dead_code)] // 供诊断/后续窗口模式 UI 使用
@@ -287,7 +345,7 @@ impl Shared {
     }
 
     /// 会话建立时窗口线程从这里拿发送端；断开时置 None。
-    pub fn set_out_tx(&self, tx: Option<Sender<Vec<u8>>>) {
+    pub fn set_out_tx(&self, tx: Option<Sender<Outbound>>) {
         *lock_or_recover(&self.out_tx) = tx;
     }
 
@@ -298,11 +356,22 @@ impl Shared {
         }
         let tx = lock_or_recover(&self.out_tx).clone();
         match tx {
-            Some(tx) => tx.send(payload).is_ok(),
+            Some(tx) => tx.send(Outbound::Control(payload)).is_ok(),
             None => false,
         }
     }
 
+    /// 往当前会话发一条 v2 媒体数据报（不可靠）。断线时直接丢弃。
+    pub fn send_media(&self, payload: Vec<u8>) -> bool {
+        if self.is_quit() {
+            return false;
+        }
+        let tx = lock_or_recover(&self.out_tx).clone();
+        match tx {
+            Some(tx) => tx.send(Outbound::Media(payload)).is_ok(),
+            None => false,
+        }
+    }
     /// 会话结束/重连：清掉旧会话的脏块与视频帧，避免旧状态串台。
     pub fn clear_session_state(&self) {
         lock_or_recover(&self.pending).clear();
@@ -316,6 +385,107 @@ impl Shared {
         *lock_or_recover(&self.host_caps) = None;
         *lock_or_recover(&self.negotiated) = None;
         self.view_only.store(false, Ordering::Relaxed);
+        // v2 会话状态随连接走（display_hz / compat_mode 是进程级，不清）
+        self.session_version.store(0, Ordering::Relaxed);
+        self.media_id.store(0, Ordering::Relaxed);
+        *lock_or_recover(&self.host_media_caps) = None;
+        *lock_or_recover(&self.session_media) = None;
+        *lock_or_recover(&self.clock_offset_us) = None;
+        self.clock_rtt_micros.store(0, Ordering::Relaxed);
+        self.present_ms.store(0, Ordering::Relaxed);
+        self.decode_ms.store(0, Ordering::Relaxed);
+    }
+
+    // ---- v2 会话 / 媒体协商 ----
+
+    /// 记录一次 v2 握手/媒体协商结果（供窗口标题与 --stats 使用）。
+    pub fn set_session_media(
+        &self,
+        version: u16,
+        media_id: u32,
+        host_media: Option<MediaCaps>,
+        negotiated: Option<NegotiatedMedia>,
+    ) {
+        self.session_version.store(version, Ordering::Relaxed);
+        self.media_id.store(media_id, Ordering::Relaxed);
+        *lock_or_recover(&self.host_media_caps) = host_media;
+        *lock_or_recover(&self.session_media) = negotiated;
+    }
+
+    pub fn session_version(&self) -> u16 {
+        self.session_version.load(Ordering::Relaxed)
+    }
+
+    pub fn media_id(&self) -> u32 {
+        self.media_id.load(Ordering::Relaxed)
+    }
+
+    pub fn host_media_caps(&self) -> Option<MediaCaps> {
+        *lock_or_recover(&self.host_media_caps)
+    }
+
+    pub fn session_media(&self) -> Option<NegotiatedMedia> {
+        *lock_or_recover(&self.session_media)
+    }
+
+    /// 本进程已从 v2 降级到 v1（窗口标题显示"兼容模式"）。
+    pub fn set_compat_mode(&self, on: bool) {
+        self.compat_mode.store(on, Ordering::Relaxed);
+    }
+
+    pub fn compat_mode(&self) -> bool {
+        self.compat_mode.load(Ordering::Relaxed)
+    }
+
+    // ---- 呈现/解码耗时、显示刷新率（v2 feedback 输入）----
+
+    pub fn set_display_hz(&self, hz: u16) {
+        if hz > 0 {
+            self.display_hz.store(hz, Ordering::Relaxed);
+        }
+    }
+
+    pub fn display_hz(&self) -> u16 {
+        self.display_hz.load(Ordering::Relaxed).max(1)
+    }
+
+    pub fn note_present_ms(&self, ms: u32) {
+        self.present_ms.store(ms, Ordering::Relaxed);
+    }
+
+    pub fn present_ms(&self) -> u32 {
+        self.present_ms.load(Ordering::Relaxed)
+    }
+
+    pub fn note_decode_ms(&self, ms: u32) {
+        self.decode_ms.store(ms, Ordering::Relaxed);
+    }
+
+    pub fn decode_ms(&self) -> u32 {
+        self.decode_ms.load(Ordering::Relaxed)
+    }
+
+    // ---- 会话时钟 / v2 统计 ----
+
+    pub fn set_clock(&self, offset_us: Option<i64>, rtt_micros: u64) {
+        *lock_or_recover(&self.clock_offset_us) = offset_us;
+        self.clock_rtt_micros.store(rtt_micros, Ordering::Relaxed);
+    }
+
+    pub fn clock_offset_us(&self) -> Option<i64> {
+        *lock_or_recover(&self.clock_offset_us)
+    }
+
+    pub fn clock_rtt_micros(&self) -> u64 {
+        self.clock_rtt_micros.load(Ordering::Relaxed)
+    }
+
+    pub fn bump_v2_patch_frame(&self) {
+        self.v2_patch_frames.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn bump_v2_keyframe_request(&self) {
+        self.v2_keyframe_requests.fetch_add(1, Ordering::Relaxed);
     }
 
     /// 记录被控端尺寸；返回是否变化。
@@ -664,8 +834,6 @@ impl Shared {
     pub fn is_quit(&self) -> bool {
         self.quit.load(Ordering::SeqCst)
     }
-
-
 }
 
 impl Default for Shared {
@@ -840,15 +1008,14 @@ mod tests {
     fn status_and_send_slot() {
         let shared = Shared::new();
         assert!(!shared.send(vec![1, 2, 3]), "没连接时发送应被丢弃");
-        assert_eq!(
-            shared.status(),
-            ConnStatus::Reconnecting { attempt: 0 }
-        );
+        assert_eq!(shared.status(), ConnStatus::Reconnecting { attempt: 0 });
 
-        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let (tx, rx) = std::sync::mpsc::channel::<Outbound>();
         shared.set_out_tx(Some(tx));
         assert!(shared.send(vec![7]));
-        assert_eq!(rx.recv().expect("payload"), vec![7]);
+        assert_eq!(rx.recv().expect("payload"), Outbound::Control(vec![7]));
+        assert!(shared.send_media(vec![0x84, 1]));
+        assert_eq!(rx.recv().expect("media"), Outbound::Media(vec![0x84, 1]));
 
         shared.set_status(ConnStatus::Connected);
         assert_eq!(shared.status(), ConnStatus::Connected);
@@ -861,9 +1028,48 @@ mod tests {
 
         shared.set_out_tx(None);
         assert!(!shared.send(vec![9]));
+        assert!(!shared.send_media(vec![0x84]));
         shared.bump_reconnects();
         shared.bump_reconnects();
         assert_eq!(shared.reconnect_count(), 2);
+    }
+
+    #[test]
+    fn v2_session_media_and_clock_roundtrip() {
+        use lrc_proto::media::MediaCaps;
+
+        let shared = Shared::new();
+        assert_eq!(shared.session_version(), 0);
+        assert!(shared.session_media().is_none());
+        let host = MediaCaps::v2_host_default(1920, 1080);
+        let local = MediaCaps::v2_client_default();
+        let media = lrc_proto::media::NegotiatedMedia::negotiate(&local, &host, 60, None)
+            .expect("v2 media");
+        shared.set_session_media(2, 7, Some(host), Some(media));
+        assert_eq!(shared.session_version(), 2);
+        assert_eq!(shared.media_id(), 7);
+        assert!(shared.host_media_caps().is_some());
+        assert!(shared.session_media().is_some());
+
+        shared.set_compat_mode(true);
+        assert!(shared.compat_mode());
+        shared.set_clock(Some(12_345), 9_000);
+        assert_eq!(shared.clock_offset_us(), Some(12_345));
+        assert_eq!(shared.clock_rtt_micros(), 9_000);
+        shared.set_display_hz(144);
+        assert_eq!(shared.display_hz(), 144);
+        shared.note_decode_ms(4);
+        shared.note_present_ms(2);
+        assert_eq!(shared.decode_ms(), 4);
+        assert_eq!(shared.present_ms(), 2);
+
+        // 断线清理只清会话态，保留进程级的 compat_mode / display_hz。
+        shared.clear_session_state();
+        assert_eq!(shared.session_version(), 0);
+        assert!(shared.session_media().is_none());
+        assert!(shared.clock_offset_us().is_none());
+        assert!(shared.compat_mode(), "降级标记是进程级");
+        assert_eq!(shared.display_hz(), 144, "刷新率是配置级");
     }
 
     #[test]

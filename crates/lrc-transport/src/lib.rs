@@ -22,6 +22,13 @@ use lrc_proto::MAX_PAYLOAD;
 
 /// 长度前缀的字节数。
 const LEN_PREFIX: usize = 4;
+/// v2 会话：控制消息外层 kind（内层是完整 v1 Message 字节）。
+const CONTROL_KIND: u8 = 0x80;
+/// v2 会话：媒体数据报 kind 范围（0x81 视频 / 0x82 补丁 / 0x83 FEC / 0x84 feedback）。
+const MEDIA_KIND_MIN: u8 = 0x81;
+const MEDIA_KIND_MAX: u8 = 0x84;
+/// 单条媒体数据报上限（与 lrc-proto::media::MEDIA_DATAGRAM_MAX 一致）。
+const V2_MEDIA_MAX: usize = 1200;
 /// 每次非阻塞读最多吃进的字节数。
 const READ_CHUNK: usize = 64 * 1024;
 /// 临时被切成非阻塞时，写遇到 WouldBlock 的重试次数（每次退避 200us）。
@@ -118,12 +125,14 @@ impl Conn {
             ConnWriter {
                 stream: self.stream,
                 sent_bytes: self.sent_bytes,
+                v2: false,
             },
             ConnReader {
                 stream: reader,
                 // 已经缓冲的字节要跟着读半边走，不能丢。
                 rx: self.rx,
                 recv_bytes: self.recv_bytes,
+                v2: false,
             },
         ))
     }
@@ -133,11 +142,39 @@ impl Conn {
 pub struct ConnWriter {
     stream: TcpStream,
     sent_bytes: u64,
+    v2: bool,
 }
 
 impl ConnWriter {
+    /// 切换为 v2 会话 framing：控制消息 0x80|len|payload，媒体 kind|len|payload。
+    pub fn set_v2(&mut self, enabled: bool) {
+        self.v2 = enabled;
+    }
+
+    pub fn is_v2(&self) -> bool {
+        self.v2
+    }
+
     pub fn send(&mut self, payload: &[u8]) -> io::Result<()> {
-        write_frame(&mut self.stream, payload, &mut self.sent_bytes)
+        if self.v2 {
+            write_v2_frame(&mut self.stream, CONTROL_KIND, payload, &mut self.sent_bytes)
+        } else {
+            write_frame(&mut self.stream, payload, &mut self.sent_bytes)
+        }
+    }
+
+    /// 发送一条 v2 媒体数据报（首字节是 kind 0x81..0x84；不可靠，分片由上层做）。
+    pub fn send_media(&mut self, datagram: &[u8]) -> io::Result<()> {
+        if !self.v2 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TCP: 未切换到 v2 framing，不能发媒体数据报",
+            ));
+        }
+        let kind = *datagram.first().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "TCP: 媒体数据报不能为空")
+        })?;
+        write_v2_frame(&mut self.stream, kind, datagram, &mut self.sent_bytes)
     }
 
     pub fn sent_bytes(&self) -> u64 {
@@ -159,12 +196,39 @@ pub struct ConnReader {
     stream: TcpStream,
     rx: Vec<u8>,
     recv_bytes: u64,
+    v2: bool,
 }
 
 impl ConnReader {
+    /// 切换为 v2 会话 framing。切换前必须确保 rx 里没有残留半条 v1 消息。
+    pub fn set_v2(&mut self, enabled: bool) {
+        self.v2 = enabled;
+    }
+
+    pub fn is_v2(&self) -> bool {
+        self.v2
+    }
+
     /// 阻塞读一条完整消息到 out（先清空）；Ok(None) 表示对端关闭。
     pub fn recv(&mut self, out: &mut Vec<u8>) -> io::Result<Option<usize>> {
+        if self.v2 {
+            return recv_v2_blocking(&mut self.stream, &mut self.rx, out, &mut self.recv_bytes);
+        }
         recv_blocking(&mut self.stream, &mut self.rx, out, &mut self.recv_bytes)
+    }
+
+    /// v2 混合读：返回 Some(0) 表示 out 是完整控制消息；Some(kind) 表示媒体数据报。
+    ///
+    /// 当前套接字读超时由调用方（LinkReader）用 set_read_timeout 设定；超时返回 Ok(None)，
+    /// 已收到的半帧字节保留在 rx 里。
+    pub fn recv_event(&mut self, out: &mut Vec<u8>) -> io::Result<Option<u8>> {
+        if !self.v2 {
+            return self.recv(out).map(|got| got.map(|_| 0));
+        }
+        match recv_v2_timeout(&mut self.stream, &mut self.rx, out, &mut self.recv_bytes)? {
+            Some(CONTROL_KIND) => Ok(Some(0)),
+            other => Ok(other),
+        }
     }
 
     /// 非阻塞取出已缓冲的一条完整消息；不够一整条时返回 Ok(None)。
@@ -256,6 +320,148 @@ fn write_frame(stream: &mut TcpStream, payload: &[u8], sent: &mut u64) -> io::Re
     Ok(())
 }
 
+
+/// 写一条 v2 帧：kind(1) + u32 长度前缀 + payload。
+fn write_v2_frame(
+    stream: &mut TcpStream,
+    kind: u8,
+    payload: &[u8],
+    sent: &mut u64,
+) -> io::Result<()> {
+    if kind != CONTROL_KIND && !(MEDIA_KIND_MIN..=MEDIA_KIND_MAX).contains(&kind) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("v2 framing: 非法 kind {kind:#04x}"),
+        ));
+    }
+    let limit = if kind == CONTROL_KIND { MAX_PAYLOAD } else { V2_MEDIA_MAX };
+    if payload.len() > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("v2 framing: {} 字节超过 kind={kind:#04x} 上限 {limit}", payload.len()),
+        ));
+    }
+    let len = u32::try_from(payload.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "消息长度超过 u32"))?;
+    let mut header = [0u8; LEN_PREFIX + 1];
+    header[0] = kind;
+    header[1..].copy_from_slice(&len.to_le_bytes());
+    let mut written = 0u64;
+    write_full(stream, &header, &mut written)?;
+    if !payload.is_empty() {
+        write_full(stream, payload, &mut written)?;
+    }
+    *sent += written;
+    Ok(())
+}
+
+/// 从 rx 里切出一条完整 v2 帧；返回 kind，out 填 payload。
+fn peel_v2(rx: &mut Vec<u8>, out: &mut Vec<u8>) -> io::Result<Option<u8>> {
+    if rx.len() < LEN_PREFIX + 1 {
+        return Ok(None);
+    }
+    let kind = rx[0];
+    if kind != CONTROL_KIND && !(MEDIA_KIND_MIN..=MEDIA_KIND_MAX).contains(&kind) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("v2 framing: 非法 kind {kind:#04x}"),
+        ));
+    }
+    let len = u32::from_le_bytes([rx[1], rx[2], rx[3], rx[4]]) as usize;
+    let limit = if kind == CONTROL_KIND { MAX_PAYLOAD } else { V2_MEDIA_MAX };
+    if len > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("v2 framing: 声明 {len} 字节，超过 kind={kind:#04x} 上限 {limit}"),
+        ));
+    }
+    let total = LEN_PREFIX + 1 + len;
+    if rx.len() < total {
+        return Ok(None);
+    }
+    out.clear();
+    out.extend_from_slice(&rx[LEN_PREFIX + 1..total]);
+    if rx.len() == total {
+        rx.clear();
+    } else {
+        rx.drain(..total);
+    }
+    Ok(Some(kind))
+}
+
+/// v2 读的公共泵：tolerate_timeout=false 时读超时按错误返回（阻塞语义）。
+fn recv_v2_pump(
+    stream: &mut TcpStream,
+    rx: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+    recv_bytes: &mut u64,
+    tolerate_timeout: bool,
+) -> io::Result<Option<u8>> {
+    loop {
+        if let Some(kind) = peel_v2(rx, out)? {
+            return Ok(Some(kind));
+        }
+        let have = rx.len();
+        rx.resize(have + READ_CHUNK, 0);
+        match stream.read(&mut rx[have..]) {
+            Ok(0) => {
+                rx.truncate(have);
+                if have == 0 {
+                    return Ok(None);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("v2 帧被截断：只有 {have} 字节"),
+                ));
+            }
+            Ok(n) => {
+                *recv_bytes += n as u64;
+                rx.truncate(have + n);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                rx.truncate(have);
+            }
+            Err(e)
+                if tolerate_timeout
+                    && (e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut) =>
+            {
+                rx.truncate(have);
+                return Ok(None);
+            }
+            Err(e) => {
+                rx.truncate(have);
+                return Err(e);
+            }
+        }
+    }
+}
+
+/// 带超时的 v2 读（LinkReader::recv_event 用）。
+fn recv_v2_timeout(
+    stream: &mut TcpStream,
+    rx: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+    recv_bytes: &mut u64,
+) -> io::Result<Option<u8>> {
+    recv_v2_pump(stream, rx, out, recv_bytes, true)
+}
+
+/// 阻塞语义的 v2 读：只返回控制消息长度；媒体帧被跳过（v2 会话应走 recv_event）。
+fn recv_v2_blocking(
+    stream: &mut TcpStream,
+    rx: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+    recv_bytes: &mut u64,
+) -> io::Result<Option<usize>> {
+    loop {
+        match recv_v2_pump(stream, rx, out, recv_bytes, false)? {
+            Some(CONTROL_KIND) => return Ok(Some(out.len())),
+            Some(_) => continue,
+            None => return Ok(None),
+        }
+    }
+}
 /// 解析长度前缀（调用前保证 rx.len() >= 4）。
 fn parse_len(rx: &[u8]) -> io::Result<usize> {
     let len = u32::from_le_bytes([rx[0], rx[1], rx[2], rx[3]]) as usize;

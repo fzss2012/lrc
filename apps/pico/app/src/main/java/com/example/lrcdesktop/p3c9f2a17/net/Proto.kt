@@ -29,6 +29,8 @@ object MsgType {
     const val SELECT_WINDOW = 0x34
     const val CAPTURE_RECT = 0x35
     const val FRAME_RATE = 0x36
+    /** 剪贴板文本（双向，CLIPBOARD 能力位门控）。 */
+    const val CLIPBOARD = 0x37
     const val PING = 0x40
     const val PONG = 0x41
 }
@@ -113,6 +115,9 @@ class Caps(
         fun mobileController(maxFps: Int = 60, maxBlockSize: Int = 64): Caps = Caps(
             features = FeatureBits.WINDOW_MODE or
                 FeatureBits.MULTI_DISPLAY or
+                FeatureBits.KEYBOARD or
+                FeatureBits.IME or
+                FeatureBits.CLIPBOARD or
                 FeatureBits.FRAME_RATE_HINT or
                 FeatureBits.VIDEO_H264,
             maxFps = maxFps,
@@ -319,6 +324,9 @@ sealed class Incoming {
     /** 被控端能力回应（HOST_CAPS）：只有发过 ClientCaps 才会收到。 */
     class HostCaps(val caps: Caps) : Incoming()
 
+    /** 剪贴板（CLIPBOARD）：kind=SET 时 text 有效，要求写进本机剪贴板。 */
+    class Clipboard(val kind: Int, val text: String) : Incoming()
+
     /** 窗口列表（WINDOW_LIST）：收到即证明对端支持窗口模式。 */
     class Windows(val list: List<WindowInfo>) : Incoming()
 
@@ -336,6 +344,12 @@ sealed class Incoming {
 }
 
 object Proto {
+    /** 与 lrc-proto 的 MAX_CLIPBOARD 对齐：单次剪贴板文本上限（UTF-8 字节）。 */
+    const val MAX_CLIPBOARD_BYTES = 256 * 1024
+
+    /** CLIPBOARD 的 kind 取值（与 crates/lrc-proto 的 clipboard_kind 一致）。 */
+    const val CLIPBOARD_SET = 0
+    const val CLIPBOARD_REQUEST = 1
     /** 解码一条 payload（首字节是消息类型）。 */
     fun parse(payload: ByteArray): Incoming {
         val r = ByteReader(payload)
@@ -352,6 +366,12 @@ object Proto {
             MsgType.HOST_PROOF -> Incoming.Proof(r.bytes(32))
             MsgType.AUTH_RESULT -> Incoming.Auth(r.bool(), r.u8())
             MsgType.HOST_CAPS -> Incoming.HostCaps(readCaps(r))
+            MsgType.CLIPBOARD -> {
+                val kind = r.u8()
+                val len = r.u32()
+                if (len < 0 || len > MAX_CLIPBOARD_BYTES) throw ProtocolException("clipboard 过长")
+                Incoming.Clipboard(kind, String(r.bytes(len), Charsets.UTF_8))
+            }
             MsgType.DISPLAY_LIST -> {
                 val n = r.u8()
                 val list = ArrayList<DisplayInfo>(n)
@@ -591,6 +611,25 @@ object Proto {
         event.encode(w)
         return w.toByteArray()
     }
+
+    /** CLIPBOARD(kind=SET, text)：把本机剪贴板推给对端。 */
+    fun clipboardText(text: String): ByteArray {
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        val trimmed = if (bytes.size > MAX_CLIPBOARD_BYTES) {
+            // 截断到上限且不切坏多字节字符
+            var cut = MAX_CLIPBOARD_BYTES
+            while (cut > 0 && (bytes[cut - 1].toInt() and 0xC0) == 0x80) cut--
+            bytes.copyOfRange(0, cut)
+        } else {
+            bytes
+        }
+        val w = ByteWriter()
+        w.u8(MsgType.CLIPBOARD)
+        w.u8(CLIPBOARD_SET)
+        w.u32(trimmed.size)
+        w.bytes(trimmed)
+        return w.toByteArray()
+    }
 }
 
 /** 主控端 → 被控端输入事件（crates/lrc-proto/src/input.rs）。 */
@@ -622,6 +661,18 @@ sealed class InputEvent {
             w.i16(dy)
             w.i32(x)
             w.i32(y)
+        }
+    }
+
+    /**
+     * 文本输入（语音听写 / 输入法提交的字符）：kind=4，u32 码点小端 + bool down。
+     * 对齐 crates/lrc-proto/src/input.rs 的 KeyUnicode；被控端按码点注入。
+     */
+    class KeyUnicode(val codepoint: Int, val down: Boolean) : InputEvent() {
+        override fun encode(w: ByteWriter) {
+            w.u8(4)
+            w.u32(codepoint)
+            w.bool(down)
         }
     }
 }

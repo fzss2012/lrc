@@ -21,8 +21,8 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, GetMonitorInfoW,
     InvalidateRect, MonitorFromWindow, ScreenToClient, SetBkMode, SetTextColor, StretchDIBits,
     UpdateWindow, ValidateRect, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, COLOR_WINDOW, DIB_RGB_COLORS,
-    HBRUSH, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, RGBQUAD, SRCCOPY,
-    TRANSPARENT, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
+    DT_LEFT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HGDIOBJ, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, RGBQUAD, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -31,15 +31,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowRect, KillTimer, LoadCursorW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TranslateMessage, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWL_STYLE,
-    GWLP_USERDATA, HICON, IDC_ARROW, MSG, SetCursor, SetWindowTextW, SW_SHOWNORMAL,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, WM_CREATE, WM_DESTROY,
-    WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE,
-    WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CREATESTRUCTW, CS_HREDRAW,
+    CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, GWL_STYLE, HICON, IDC_ARROW, MSG, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOZORDER, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_CREATE,
+    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 use crate::cli::Config;
@@ -63,6 +62,8 @@ fn window_class() -> PCWSTR {
 /// 创建窗口、启动接收线程、跑消息循环，直到窗口销毁。
 pub fn run(cfg: &Config) -> anyhow::Result<()> {
     let shared = Arc::new(Shared::new());
+    // v2 ContentHint / MediaFeedback 的 display_hz 提示（--display-hz 可改）
+    shared.set_display_hz(cfg.display_hz);
     shared.set_managed(cfg.grant.is_some());
     if cfg.grant.is_some() {
         let control = shared.clone();
@@ -260,9 +261,10 @@ impl SoftCanvas {
             else {
                 return;
             };
-            let (Some(src), Some(dst)) =
-                (data.get(src_off..src_end), self.bgra.get_mut(dst_off..dst_end))
-            else {
+            let (Some(src), Some(dst)) = (
+                data.get(src_off..src_end),
+                self.bgra.get_mut(dst_off..dst_end),
+            ) else {
                 return;
             };
             dst.copy_from_slice(src);
@@ -459,8 +461,13 @@ impl AppState {
         }
         // 2) 光标位置/形状/可见性变了：旧包围盒要擦、新包围盒要画
         self.refresh_cursor(&mut damage);
-        // 3) 逐矩形合成（干净帧 + 光标）并提交
-        self.render(damage);
+        // 3) 逐矩形合成（干净帧 + 光标）并提交；present_ms 喂给 v2 feedback
+        let started = Instant::now();
+        let rendered = self.render(damage);
+        if rendered {
+            let ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+            self.shared.note_present_ms(ms);
+        }
     }
 
     /// 收到首帧（flags FULL）后，把客户区调成被控端的宽高比。
@@ -714,9 +721,10 @@ impl AppState {
                 else {
                     break;
                 };
-                let (Some(src_end), Some(dst_end)) =
-                    (src_off.checked_add(clean_stride), dst_off.checked_add(clean_stride))
-                else {
+                let (Some(src_end), Some(dst_end)) = (
+                    src_off.checked_add(clean_stride),
+                    dst_off.checked_add(clean_stride),
+                ) else {
                     break;
                 };
                 let (Some(src), Some(dst)) = (
@@ -752,10 +760,8 @@ impl AppState {
         self.surface_size = Some((width, height));
         let stride = (width as usize).saturating_mul(4);
         self.clean.clear();
-        self.clean.resize(
-            stride.saturating_mul(height as usize + 1),
-            0,
-        );
+        self.clean
+            .resize(stride.saturating_mul(height as usize + 1), 0);
         self.scratch.clear();
         self.cursor.reset();
         self.need_present = true;
@@ -778,13 +784,8 @@ impl AppState {
         // 旧光标包围盒作废：refresh_cursor 会把它重画到重建后的画面上
         self.cursor.drawn = None;
         self.cursor.version = 0;
-        if let Some(rect) = clipped_rect_pixels(
-            0,
-            0,
-            width as i32,
-            height as i32,
-            (width, height),
-        ) {
+        if let Some(rect) = clipped_rect_pixels(0, 0, width as i32, height as i32, (width, height))
+        {
             damage.push(rect);
         }
         self.need_present = true;
@@ -882,20 +883,20 @@ impl AppState {
     /// 把 damage 矩形逐块合成（干净帧 + 光标）并提交。
     ///
     /// 没有光标覆盖的矩形直接引用干净帧（零拷贝）；有覆盖的才拷进 scratch 混一次。
-    fn render(&mut self, damage: Vec<Rect>) {
+    fn render(&mut self, damage: Vec<Rect>) -> bool {
         if damage.is_empty() && !self.need_present {
-            return;
+            return false;
         }
         self.need_present = false;
 
         let Some((screen_w, screen_h)) = self.surface_size else {
-            return;
+            return false;
         };
         let Some(screen_stride) = (screen_w as usize).checked_mul(4) else {
-            return;
+            return false;
         };
         if self.clean.len() < screen_stride.saturating_mul(screen_h as usize) {
-            return;
+            return false;
         }
 
         let hwnd = self.hwnd;
@@ -956,6 +957,7 @@ impl AppState {
         if degrade {
             self.degrade_to_gdi();
         }
+        true
     }
 
     fn degrade_to_gdi(&mut self) {
@@ -1046,7 +1048,14 @@ impl AppState {
                 format!("{} — 重连中(第 {attempt} 次)", self.base_title),
                 Some(format!("连接断开，重连中（第 {attempt} 次）…")),
             ),
-            ConnStatus::Connected => (self.base_title.clone(), None),
+            ConnStatus::Connected => {
+                // v2 不可用而降级到 v1 时给用户一个明确标记（spec §5.1）
+                if self.shared.compat_mode() {
+                    (format!("{}（兼容模式）", self.base_title), None)
+                } else {
+                    (self.base_title.clone(), None)
+                }
+            }
         };
         if desired == self.title_applied {
             return;
@@ -1064,16 +1073,20 @@ impl AppState {
         self.sync_status();
         self.print_stats();
         if self.shared.is_connected() {
-            let ack = FrameAck {
-                seq: self.shared.last_seq.load(Ordering::Relaxed),
-                recv_bytes: self.shared.recv_bytes.load(Ordering::Relaxed),
-            };
-            self.shared.send(Message::VideoAck(ack).encode());
+            // v2 媒体不使用 v1 的 VideoAck/RequestFull（恢复走 KeyframeRequest），
+            // Ping/Pong 仍然保留给 --stats 的 rtt_ms。
+            if self.shared.session_version() != 2 {
+                let ack = FrameAck {
+                    seq: self.shared.last_seq.load(Ordering::Relaxed),
+                    recv_bytes: self.shared.recv_bytes.load(Ordering::Relaxed),
+                };
+                self.shared.send(Message::VideoAck(ack).encode());
+            }
             // RTT：每秒一个 Ping，Pong 回来算最近一次往返（loopback 亚毫秒级）
             let ts = self.shared.begin_ping();
             self.shared.send(Message::Ping(Ping { ts_ms: ts }).encode());
         }
-        if self.shared.take_want_full() {
+        if self.shared.session_version() != 2 && self.shared.take_want_full() {
             log::debug!("请求整帧");
             self.shared.send(Message::RequestFull.encode());
         }
@@ -1129,11 +1142,27 @@ impl AppState {
         // lat_ms 只在视频模式下、且两端用同一时钟源（GetTickCount64）时才是真延迟。
         let audio_pkts = self.shared.audio_pkts.load(Ordering::Relaxed);
         let audio_drop = self.shared.audio_drop.load(Ordering::Relaxed);
+        let proto = self.shared.session_version();
+        let media_id = self.shared.media_id();
+        let v2_patch = self.shared.v2_patch_frames.load(Ordering::Relaxed);
+        let v2_late = self.shared.v2_late_drop.load(Ordering::Relaxed);
+        let v2_fec = self.shared.v2_fec_recovered.load(Ordering::Relaxed);
+        let v2_fb = self.shared.v2_feedback_sent.load(Ordering::Relaxed);
+        let v2_kf = self.shared.v2_keyframe_requests.load(Ordering::Relaxed);
+        let clock_offset = self.shared.clock_offset_us();
+        let clock_rtt_ms = self.shared.clock_rtt_micros() as f64 / 1000.0;
+        let decode_ms = self.shared.decode_ms();
+        let media_fps = self.shared.session_media().map_or(0, |m| m.max_fps);
+        let host_fps = self.shared.host_media_caps().map_or(0, |c| c.fps_cap());
         println!(
             "fps={fps:.0} recv_kbps={kbps:.1} decoded_blocks={blocks} rtt_ms={rtt_ms:.3} \
 mode={mode} video_fps={video_fps:.1} lat_ms={lat_ms:.1} reconnects={} audio={} \
 audio_rms={audio_rms:.4} audio_ms={} audio_pkts={audio_pkts} audio_drop={audio_drop} displays={} \
-path={path} udp_rtt={udp_rtt:.1} udp_loss={udp_loss} render_fps={render_fps:.0}",
+path={path} udp_rtt={udp_rtt:.1} udp_loss={udp_loss} render_fps={render_fps:.0} \
+proto={proto} media_id={media_id} \
+v2_patch={v2_patch} v2_late={v2_late} v2_fec={v2_fec} v2_fb={v2_fb} v2_kf={v2_kf} \
+clock_offset_us={clock_offset:?} clock_rtt_ms={clock_rtt_ms:.1} decode_ms={decode_ms} \
+media_fps={media_fps} host_fps={host_fps}",
             self.shared.reconnect_count(),
             self.shared.audio_state_name(),
             self.shared.audio_buffered_ms(),
@@ -1268,8 +1297,6 @@ path={path} udp_rtt={udp_rtt:.1} udp_loss={udp_loss} render_fps={render_fps:.0}"
             false
         }
     }
-
-
 }
 
 /// 光标本地合成状态（只在窗口线程用）。
@@ -1346,8 +1373,7 @@ impl CursorRender {
                 if sx < rect.x || sx >= rect_right {
                     continue;
                 }
-                let Some(src_off) =
-                    ((py as usize) * (width as usize) + px as usize).checked_mul(4)
+                let Some(src_off) = ((py as usize) * (width as usize) + px as usize).checked_mul(4)
                 else {
                     continue;
                 };
@@ -1506,12 +1532,7 @@ unsafe fn app_state<'a>(hwnd: HWND) -> Option<&'a mut AppState> {
     raw.as_mut()
 }
 
-unsafe extern "system" fn wndproc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_NCCREATE => {
             let create = (lparam.0 as *const CREATESTRUCTW).as_ref();
@@ -1668,8 +1689,14 @@ mod tests {
     #[test]
     fn cursor_bbox_uses_hotspot_and_clips() {
         let screen = (1920u32, 1080u32);
-        assert_eq!(cursor_at(10, 20, (0, 0), true).bbox(screen), Some(rect(10, 20, 2, 2)));
-        assert_eq!(cursor_at(10, 20, (1, 1), true).bbox(screen), Some(rect(9, 19, 2, 2)));
+        assert_eq!(
+            cursor_at(10, 20, (0, 0), true).bbox(screen),
+            Some(rect(10, 20, 2, 2))
+        );
+        assert_eq!(
+            cursor_at(10, 20, (1, 1), true).bbox(screen),
+            Some(rect(9, 19, 2, 2))
+        );
         // 贴右下角：裁成 1x1
         assert_eq!(
             cursor_at(1919, 1079, (0, 0), true).bbox(screen),
@@ -1721,12 +1748,16 @@ mod tests {
         let cursor = cursor_at(0, 0, (0, 0), false);
         let (len, stride, all_clean) = {
             // data 借着 scratch 的生命周期，先算完再放掉
-            let (data, stride) = compose_rect(&clean, &mut scratch, &cursor, 16, rect(1, 1, 2, 2))
-                .expect("compose");
+            let (data, stride) =
+                compose_rect(&clean, &mut scratch, &cursor, 16, rect(1, 1, 2, 2)).expect("compose");
             (data.len(), stride, data.iter().all(|b| *b == 0x11))
         };
         assert_eq!(stride, 16, "无光标时直接用干净帧的 stride");
-        assert_eq!(len, 2 * 16, "两行 * stride（Presenter 要求 len >= stride*h）");
+        assert_eq!(
+            len,
+            2 * 16,
+            "两行 * stride（Presenter 要求 len >= stride*h）"
+        );
         assert!(scratch.is_empty(), "不该动用 scratch");
         assert!(all_clean);
     }
@@ -1738,8 +1769,8 @@ mod tests {
         let mut scratch = Vec::new();
         let mut cursor = cursor_at(0, 0, (0, 0), true);
         cursor.drawn = Some(rect(0, 0, 2, 2));
-        let (data, stride) = compose_rect(&clean, &mut scratch, &cursor, 16, rect(0, 0, 2, 2))
-            .expect("compose");
+        let (data, stride) =
+            compose_rect(&clean, &mut scratch, &cursor, 16, rect(0, 0, 2, 2)).expect("compose");
         assert_eq!(stride, 8, "有光标时用紧排 stride");
         assert_eq!(&data[0..4], &[0, 0, 255, 255]);
         assert_eq!(&data[4..8], &[0, 255, 0, 255]);
@@ -1764,12 +1795,18 @@ mod tests {
 
     #[test]
     fn clipped_rect_pixels_clips_to_screen() {
-        assert_eq!(clipped_rect_pixels(0, 0, 4, 4, (4, 4)), Some(rect(0, 0, 4, 4)));
+        assert_eq!(
+            clipped_rect_pixels(0, 0, 4, 4, (4, 4)),
+            Some(rect(0, 0, 4, 4))
+        );
         assert_eq!(
             clipped_rect_pixels(3, 3, 4, 4, (4, 4)),
             Some(rect(3, 3, 1, 1))
         );
-        assert_eq!(clipped_rect_pixels(-2, -2, 4, 4, (4, 4)), Some(rect(0, 0, 2, 2)));
+        assert_eq!(
+            clipped_rect_pixels(-2, -2, 4, 4, (4, 4)),
+            Some(rect(0, 0, 2, 2))
+        );
         assert_eq!(clipped_rect_pixels(10, 10, 4, 4, (4, 4)), None);
         assert_eq!(clipped_rect_pixels(0, 0, 0, 0, (4, 4)), None);
     }

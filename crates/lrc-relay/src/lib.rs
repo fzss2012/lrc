@@ -297,6 +297,17 @@ pub enum PunchResult {
     Failed,
 }
 
+/// host 侧「等客户端」的结果（[HostSession::wait_peer_or_data]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerWait {
+    /// 收到 PEER_WANTS，可以用这个地址打洞。
+    Peer(SocketAddr),
+    /// 还没收到 PEER_WANTS，但已经收到 relay 转发来的数据：对端显然已经在等，直接用 relay。
+    RelayData,
+    /// 窗口内什么都没来（或被 stop 打断）。
+    Timeout,
+}
+
 fn bind_socket(bind: Option<SocketAddr>) -> RelayResult<UdpSocket> {
     let addr = bind.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
     let sock = UdpSocket::bind(addr).map_err(|e| RelayError::Io(format!("bind {addr}: {e}")))?;
@@ -436,27 +447,53 @@ impl HostSession {
         timeout: Duration,
         stop: &AtomicBool,
     ) -> RelayResult<Option<SocketAddr>> {
+        Ok(match self.wait_peer_or_data(timeout, stop)? {
+            PeerWait::Peer(peer) => Some(peer),
+            PeerWait::RelayData | PeerWait::Timeout => None,
+        })
+    }
+
+    /// 等对端时的结果：收到 PEER_WANTS、或先收到 relay 转发的数据。
+    ///
+    /// 后一条是 PICO 连 Linux 被控端「对端 6 秒无响应」的兜底：host 的等待窗口很短
+    /// （--peer-wait 2），窗口外会关掉 socket 重新登记；客户端只发一次 CONNECT 时，
+    /// 那条 PEER_WANTS 可能落在旧地址上。此时客户端仍在持续往房间里发数据，收到即视为配对，
+    /// 不必再依赖那一次广播。peek_from 只窥探、不取走，数据留给随后的 UdpConn。
+    pub fn wait_peer_or_data(
+        &mut self,
+        timeout: Duration,
+        stop: &AtomicBool,
+    ) -> RelayResult<PeerWait> {
         let deadline = Instant::now() + timeout;
         let mut next_ka = Instant::now();
         let mut buf = vec![0u8; 2048];
+        let mut head = [0u8; 32];
         loop {
             if stop.load(Ordering::Relaxed) {
-                return Ok(None);
+                return Ok(PeerWait::Timeout);
             }
             let now = Instant::now();
             if now >= deadline {
-                return Ok(None);
+                return Ok(PeerWait::Timeout);
             }
             if now >= next_ka {
                 self.send_keepalive();
                 next_ka = now + KEEPALIVE_INTERVAL;
             }
-            match recv_msg(&self.sock, &mut buf)? {
-                Some((RelayMsg::PeerWants { room, client }, _from)) if room == self.room => {
-                    return Ok(Some(client));
+            // 只窥探、不取走：relay 转发来的数据必须留给随后的 UdpConn。
+            match self.sock.peek_from(&mut head) {
+                Ok((n, _)) if n > 0 && head[0] == T_RELAY_IN => {
+                    return Ok(PeerWait::RelayData);
                 }
-                Some(_) => {}
-                None => {}
+                // 其它都是控制包（PEER_WANTS 等）：取走并处理
+                Ok((n, _)) if n > 0 => match recv_msg(&self.sock, &mut buf)? {
+                    Some((RelayMsg::PeerWants { room, client }, _from)) if room == self.room => {
+                        return Ok(PeerWait::Peer(client));
+                    }
+                    Some(_) => {}
+                    None => {}
+                },
+                _ => std::thread::sleep(RECV_SLICE),
             }
         }
     }
@@ -639,18 +676,35 @@ pub fn establish_cancellable(
     if is_host {
         let mut hs = HostSession::register(relay, room, bind)?;
         let tag = hs.tag();
-        let Some(peer) = hs.wait_peer_until(peer_wait, stop)? else {
+        let peer = match hs.wait_peer_or_data(peer_wait, stop)? {
+            // 客户端已经在往房间里发数据：直接走 relay，不再等 PEER_WANTS
+            // （PICO 连 Linux 被控端「对端 6 秒无响应」的兜底，见 wait_peer_or_data）。
+            PeerWait::RelayData => {
+                return Ok(Established {
+                    socket: hs.take_socket(),
+                    mode: lrc_udp::PeerMode::Relay {
+                        relay,
+                        src_tag: tag,
+                        dst_tag: RELAY_DST_TAG_ROOM,
+                    },
+                    direct_peer: None,
+                    peer_seen: true,
+                });
+            }
             // 没人来：仍然给一个 relay 模式（host 会继续被 KEEPALIVE 保活）
-            return Ok(Established {
-                socket: hs.take_socket(),
-                mode: lrc_udp::PeerMode::Relay {
-                    relay,
-                    src_tag: tag,
-                    dst_tag: RELAY_DST_TAG_ROOM,
-                },
-                direct_peer: None,
-                peer_seen: false,
-            });
+            PeerWait::Timeout => {
+                return Ok(Established {
+                    socket: hs.take_socket(),
+                    mode: lrc_udp::PeerMode::Relay {
+                        relay,
+                        src_tag: tag,
+                        dst_tag: RELAY_DST_TAG_ROOM,
+                    },
+                    direct_peer: None,
+                    peer_seen: false,
+                });
+            }
+            PeerWait::Peer(peer) => peer,
         };
         match hs.punch(peer, punch_timeout)? {
             PunchResult::Direct(p) => Ok(Established {

@@ -19,6 +19,7 @@ lrc-adapt.workspace = true
 lrc-audio.workspace = true
 lrc-udp.workspace = true
 lrc-relay.workspace = true
+lrc-clipboard.workspace = true
 windows = { workspace = true, features = ["Win32_Security_Cryptography"] }
 anyhow.workspace = true
 log.workspace = true

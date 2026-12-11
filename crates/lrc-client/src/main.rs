@@ -8,6 +8,7 @@
 mod audio;
 mod cli;
 mod mapping;
+mod media;
 mod net;
 mod state;
 mod window;
