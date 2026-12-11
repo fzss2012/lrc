@@ -22,6 +22,7 @@ members = [
     "crates/lrc-panel-linux",
     "crates/lrc-window",
     "crates/lrc-clipboard",
+    "crates/lrc-media",
 ]
 
 [workspace.package]
@@ -41,6 +42,7 @@ lrc-adapt = { path = "crates/lrc-adapt" }
 lrc-audio = { path = "crates/lrc-audio" }
 lrc-linux = { path = "crates/lrc-linux" }
 lrc-clipboard = { path = "crates/lrc-clipboard" }
+lrc-media = { path = "crates/lrc-media" }
 lrc-udp = { path = "crates/lrc-udp" }
 lrc-relay = { path = "crates/lrc-relay" }
 lrc-supervisor = { path = "crates/lrc-supervisor" }

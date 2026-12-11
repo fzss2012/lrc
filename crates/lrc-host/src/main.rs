@@ -14,9 +14,13 @@ mod auth;
 mod cli;
 mod integrity;
 mod input;
-mod media;
-use lrc_transport::managed;
 mod path;
+
+use lrc_transport::managed;
+
+/// v2 媒体纯逻辑已抽到 `lrc-media`，这里保留 `crate::media::…` 的旧路径。
+pub use lrc_media as media;
+
 mod session;
 mod stats;
 mod video;

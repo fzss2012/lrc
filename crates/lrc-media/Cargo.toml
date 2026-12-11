@@ -1,0 +1,9 @@
+[package]
+name = "lrc-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lrc-proto.workspace = true
+lrc-codec.workspace = true

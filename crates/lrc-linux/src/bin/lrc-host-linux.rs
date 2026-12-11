@@ -11,30 +11,38 @@
 //! - 多显示器：Windows 版按 DXGI 输出逐屏推；Linux 版是**单个 X root**，
 //!   双屏会被合成一张（例如 3840x1080）。只想推一台屏时用 --monitor / --region
 //!   裁出那块矩形，ServerHello 报的是这块的尺寸，输入坐标也按这块换算。
-//! - 不做：视频通道、音频、光标形状、显示器切换（SelectDisplay 忽略）、自适应控制器
+//! - 媒体：v1 块/视频通道保持原样；v2 会话支持 MediaCaps 协商、视频 MediaPacket+FEC、
+//!   块模式补丁层（ANCHOR 基底）、feedback/CC 与 ClockSync（spec/REALTIME-MEDIA.md）。
+//! - 不做：音频、自适应控制器、v2 运行中切显示/窗口模式（遇到会结束会话让客户端回退 v1）
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, Mac};
-use lrc_codec::frame::{pixel_offset, BlockEncoder, BlockFrame};
+use lrc_codec::frame::{pixel_offset, BlockEncoder, BlockFrame, EncodedBlock};
+use lrc_media::sender::FrameSender;
+use lrc_proto::media::{
+    clock_sync_kind, datagram, encode_patch_blob, frame_id_cmp, keyframe_reason,
+    media_id_from_nonce, ClockSync, ContentHint, MediaCaps, MediaFeedback, NegotiatedMedia,
+    PatchTile, VideoCodec, DEFAULT_FEC_PCT, MAX_MEDIA_FRAME,
+};
 use lrc_proto::{
     auth_reason, clipboard_kind, codec_bits, feature_bits, frame_flags, legacy_peer_caps,
-    AuthResult, BlockEntry, Caps, ClientHello, Clipboard, DisplayInfo as ProtoDisplay, Grid,
-    InputEvent, Message, NegotiatedCaps, Pong, ServerHello, SessionRoute, VideoFrame,
-    PROTO_VERSION_V1,
+    negotiate_version, AuthResult, BlockEntry, Caps, ClientHello, Clipboard,
+    DisplayInfo as ProtoDisplay, Grid, InputEvent, Message, NegotiatedCaps, Pong, ServerHello,
+    SessionRoute, VideoFrame, PROTO_VERSION_V2,
 };
-use lrc_transport::link::{self, LinkReader, LinkWriter};
-use lrc_window::{RectI, WindowHost};
 use lrc_transport::account::{self, Role};
+use lrc_transport::link::{self, LinkPacket, LinkReader, LinkWriter};
 use lrc_transport::managed::{self, Managed};
-use lrc_video::{FfmpegEncoder, VideoEncoder};
+use lrc_udp::media::{Cc, CcConfig, CcDecision, FeedbackInbox};
+use lrc_window::{RectI, WindowHost};
 use lrc_udp::UdpConn;
+use lrc_video::{FfmpegEncoder, VideoEncoder};
 use sha2::{Digest, Sha256};
-
 
 // ─────────────────────────── 常量 ───────────────────────────
 
@@ -63,6 +71,21 @@ const NONCE_LEN: usize = 16;
 const PEER_WAIT: Duration = Duration::from_secs(60);
 /// 打洞超时
 const PUNCH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// v2 会话：等客户端 MediaCaps（500ms）与 ContentHint（300ms）的上限（spec §5.1）。
+const V2_MEDIA_CAPS_WAIT: Duration = Duration::from_millis(500);
+const V2_CONTENT_HINT_WAIT: Duration = Duration::from_millis(300);
+/// v2 ANCHOR 已发出但 feedback 迟迟不确认时的兜底等待；超时后先按已发送基底继续补丁。
+const V2_ANCHOR_CONFIRM_TIMEOUT: Duration = Duration::from_secs(2);
+/// ANCHOR 确认后等 100ms 再发补丁：给客户端留出锚点解码/基底切换时间。
+const V2_PATCH_START_DELAY: Duration = Duration::from_millis(100);
+/// 等编码器产出 ANCHOR 的上限；超时结束会话（客户端会回退 v1）。
+const V2_ANCHOR_PRODUCE_TIMEOUT: Duration = Duration::from_secs(6);
+/// v2 CC 的 QP 边界（与 Windows host 一致；本轮不做动态码率/分辨率）。
+const V2_BASE_QP: u8 = 26;
+const V2_MAX_QP: u8 = 40;
+/// v2 端点在 v1 Caps 里报的真实帧率下限（§5.1：≥60，除非硬件上限更低）。
+const V2_ADVERTISED_MIN_FPS: u32 = 60;
 
 // ─────────────────────────── CLI ───────────────────────────
 
@@ -183,7 +206,13 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
             "--no-stats" => stats = false,
             "--password" => password = Some(take_value(&mut it, inline_val.clone(), &name)?),
             "--listen" => listen = take_value(&mut it, inline_val.clone(), &name)?,
-            "--display" => display = Some(normalize_display(&take_value(&mut it, inline_val.clone(), &name)?)),
+            "--display" => {
+                display = Some(normalize_display(&take_value(
+                    &mut it,
+                    inline_val.clone(),
+                    &name,
+                )?))
+            }
             "--region" => {
                 let v = take_value(&mut it, inline_val.clone(), &name)?;
                 region = Some(lrc_linux::Region::parse(&v)?);
@@ -195,9 +224,7 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
                     "off" | "none" | "0" => VidChoice::Off,
                     "auto" => VidChoice::Auto,
                     "h264" => VidChoice::H264,
-                    other => {
-                        return Err(format!("--video 只支持 off|auto|h264，收到 {other}"))
-                    }
+                    other => return Err(format!("--video 只支持 off|auto|h264，收到 {other}")),
                 };
             }
             "--video-bitrate" => {
@@ -222,14 +249,18 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
             }
             "--fps" => {
                 let v = take_value(&mut it, inline_val.clone(), &name)?;
-                fps = v.parse::<u32>().map_err(|_| format!("--fps 需要整数，收到 {v}"))?;
+                fps = v
+                    .parse::<u32>()
+                    .map_err(|_| format!("--fps 需要整数，收到 {v}"))?;
                 if fps == 0 || fps > 240 {
                     return Err(format!("--fps 应在 1..=240，收到 {fps}"));
                 }
             }
             "--quality" => {
                 let v = take_value(&mut it, inline_val.clone(), &name)?;
-                let q = v.parse::<u32>().map_err(|_| format!("--quality 需要整数，收到 {v}"))?;
+                let q = v
+                    .parse::<u32>()
+                    .map_err(|_| format!("--quality 需要整数，收到 {v}"))?;
                 if q == 0 || q > 100 {
                     return Err(format!("--quality 应在 1..=100，收到 {q}"));
                 }
@@ -244,7 +275,9 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
             }
             "--room" => {
                 let v = take_value(&mut it, inline_val.clone(), &name)?;
-                room = v.parse::<u32>().map_err(|_| format!("--room 需要整数，收到 {v}"))?;
+                room = v
+                    .parse::<u32>()
+                    .map_err(|_| format!("--room 需要整数，收到 {v}"))?;
             }
             "--peer-wait" => {
                 let v = take_value(&mut it, inline_val.clone(), &name)?;
@@ -271,7 +304,9 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
                     "off" | "none" | "0" => P2pMode::Off,
                     "direct" => P2pMode::Direct,
                     "relay" => P2pMode::Relay,
-                    other => return Err(format!("--p2p 只支持 auto|off|direct|relay，收到 {other}")),
+                    other => {
+                        return Err(format!("--p2p 只支持 auto|off|direct|relay，收到 {other}"))
+                    }
                 };
             }
             other => return Err(format!("未知参数 {other}")),
@@ -397,14 +432,16 @@ fn can_retry(mode: P2pMode) -> bool {
 /// 主线程阻塞在 TCP accept 上；先到的那条赢，另一条被取消。
 /// 这样两种接入方式真正并存，而不是"等 P2P 60 秒期间 TCP 客户端干等"。
 fn acquire_link(listener: Option<&TcpListener>, args: &Args) -> Result<AcquiredLink, String> {
-    let Some(relay) = args.signal.filter(|_| should_try_p2p(args.p2p, args.signal)) else {
+    let Some(relay) = args
+        .signal
+        .filter(|_| should_try_p2p(args.p2p, args.signal))
+    else {
         return accept_tcp(listener);
     };
     // 只开了 P2P、没有 TCP 兜底：直接在当前线程等（没有别的事可做）
     if listener.is_none() {
-        return establish_udp(relay, args.room, args.p2p, args.peer_wait, None).map_err(|e| {
-            format!("P2P/relay 不可用（{e}），--p2p {} 不降级", args.p2p.label())
-        });
+        return establish_udp(relay, args.room, args.p2p, args.peer_wait, None)
+            .map_err(|e| format!("P2P/relay 不可用（{e}），--p2p {} 不降级", args.p2p.label()));
     }
 
     // P2P 与 TCP 并存：P2P 线程 + 主线程 accept，先到的赢
@@ -461,7 +498,10 @@ fn acquire_link(listener: Option<&TcpListener>, args: &Args) -> Result<AcquiredL
                     .map_err(|e| format!("from_tcp 失败：{e}"))?;
                 let (writer, reader) =
                     link::from_tcp(conn).map_err(|e| format!("拆分流失败：{e}"))?;
-                log::info!("TCP 链路就绪：path={} peer={peer}（已取消 P2P 等待）", link::PATH_TCP);
+                log::info!(
+                    "TCP 链路就绪：path={} peer={peer}（已取消 P2P 等待）",
+                    link::PATH_TCP
+                );
                 return Ok(AcquiredLink {
                     writer,
                     reader,
@@ -716,6 +756,18 @@ struct Shared {
     window_refresh: AtomicBool,
     /// 剪贴板句柄（会话级；对端推来的文本写它）
     clipboard: Mutex<Option<lrc_linux::clipboard::Handle>>,
+    /// 会话起点（v2 媒体 capture/send 时间戳、ClockSync t1/t2 共用同一单调时钟域）。
+    session_start: Instant,
+    /// 协商后的协议版本（stats 用；v1 会话为 1）。
+    proto_version: AtomicU16,
+    /// v2 媒体上下文；OnceLock 未设置 = v1 会话，所有 v2 分支都不进入。
+    v2: OnceLock<Arc<V2Media>>,
+    /// 本端 v1 Caps（v2 会话收到 ClientCaps 时回 HostCaps 用）。
+    host_caps: OnceLock<Caps>,
+    /// 客户端 ContentHint（v2 握手后保存，供诊断/后续 CC 使用）。
+    content_hint: Mutex<Option<ContentHint>>,
+    /// 客户端 MediaCaps（v2 握手时保存，供诊断/迟到消息比对）。
+    client_media_caps: Mutex<Option<MediaCaps>>,
 }
 
 impl Shared {
@@ -736,6 +788,12 @@ impl Shared {
             select_window: Mutex::new(None),
             window_refresh: AtomicBool::new(false),
             clipboard: Mutex::new(None),
+            session_start: Instant::now(),
+            proto_version: AtomicU16::new(1),
+            v2: OnceLock::new(),
+            host_caps: OnceLock::new(),
+            content_hint: Mutex::new(None),
+            client_media_caps: Mutex::new(None),
         }
     }
 
@@ -813,7 +871,8 @@ impl Shared {
 
     /// 接收线程登记"客户端要切显示输出"。
     fn request_display(&self, index: u8) {
-        self.select_display.store(i32::from(index), Ordering::Relaxed);
+        self.select_display
+            .store(i32::from(index), Ordering::Relaxed);
     }
 
     /// 采集线程取走切换请求（-1 = 无）。
@@ -882,6 +941,811 @@ impl Shared {
     fn udp_loss_permille(&self) -> u16 {
         u16::try_from(self.udp_loss_permille.load(Ordering::Relaxed)).unwrap_or(u16::MAX)
     }
+
+    // ------------------------------------------------------------ v2 媒体
+
+    fn set_proto_version(&self, version: u16) {
+        self.proto_version.store(version, Ordering::Relaxed);
+    }
+
+    fn proto_version(&self) -> u16 {
+        self.proto_version.load(Ordering::Relaxed)
+    }
+
+    /// 鉴权成功且双方版本为 2 后调用：控制消息切 v2 framing。
+    fn enter_v2(&self) {
+        self.writer_guard().enter_v2();
+    }
+
+    /// 会话单调微秒（MediaPacket.capture/send_ts_us、ClockSync t1/t2 用）。
+    fn elapsed_us(&self) -> u64 {
+        u64::try_from(self.session_start.elapsed().as_micros()).unwrap_or(u64::MAX)
+    }
+
+    /// 会话单调毫秒（CC/补丁状态机用）。
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.session_start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn v2_media(&self) -> Option<&Arc<V2Media>> {
+        self.v2.get()
+    }
+
+    /// 登记 v2 媒体上下文（只允许设置一次）。
+    fn set_v2_media(&self, media: Arc<V2Media>) {
+        if self.v2.set(media).is_err() {
+            log::warn!("v2 媒体上下文重复设置（忽略）");
+        }
+    }
+
+    fn set_host_caps(&self, caps: Caps) {
+        let _ = self.host_caps.set(caps);
+    }
+
+    fn host_caps(&self) -> Option<&Caps> {
+        self.host_caps.get()
+    }
+
+    fn set_content_hint(&self, hint: Option<ContentHint>) {
+        *lock_mutex(&self.content_hint) = hint;
+    }
+
+    fn set_client_media_caps(&self, caps: MediaCaps) {
+        *lock_mutex(&self.client_media_caps) = Some(caps);
+    }
+
+    /// 发送一批 v2 媒体数据报（≤1200B；不可靠、不重连）；整批一次持锁。
+    fn send_media_batch(&self, datagrams: &[Vec<u8>]) -> std::io::Result<()> {
+        let mut total = 0u64;
+        let mut writer = self.writer_guard();
+        for datagram in datagrams {
+            if datagram.len() > lrc_proto::media::MEDIA_DATAGRAM_MAX {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "v2 媒体数据报 {}B 超过 {}B",
+                        datagram.len(),
+                        lrc_proto::media::MEDIA_DATAGRAM_MAX
+                    ),
+                ));
+            }
+            writer.send_media(datagram)?;
+            total = total.saturating_add(datagram.len() as u64);
+        }
+        self.sent_bytes.fetch_add(total, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// 把一个编码 AU 打包成 v2 MediaPacket/FEC 数据报并发送；返回 frame_id。
+    fn v2_send_video_au(
+        &self,
+        au: &[u8],
+        key: bool,
+        anchor: bool,
+        capture_ts_us: u64,
+        capture_frame: &Arc<lrc_linux::Frame>,
+    ) -> Result<u32, String> {
+        let Some(v2) = self.v2.get() else {
+            return Err("v2 媒体上下文未初始化".to_string());
+        };
+        let send_ts_us = self.elapsed_us();
+        let frame = {
+            let mut sender = lock_mutex(&v2.sender);
+            let fec_pct = sender.fec_pct();
+            let fps = v2.negotiated.max_fps.max(1);
+            sender
+                .build_video_frame(au, key, anchor, capture_ts_us, send_ts_us, fec_pct, fps)
+                .map_err(|e| e.to_string())?
+        };
+        self.send_media_batch(&frame.packets)
+            .map_err(|e| format!("发送媒体包失败：{e}"))?;
+        lock_mutex(&v2.sender).mark_sent(&frame);
+        v2.video_frames.fetch_add(1, Ordering::Relaxed);
+        v2.media_bytes
+            .fetch_add(frame.bytes as u64, Ordering::Relaxed);
+        v2.last_frame_id.store(frame.frame_id, Ordering::Relaxed);
+        v2.last_frame_bits
+            .store((au.len() as u64).saturating_mul(8), Ordering::Relaxed);
+        v2.last_frame_key.store(key, Ordering::Relaxed);
+        if anchor {
+            // 先存锚点画面（采集线程据此刷新“客户端已知哈希”），最后才发布 base。
+            *lock_mutex(&v2.anchor_frame) = Some((frame.frame_id, Arc::clone(capture_frame)));
+            v2.base.store(frame.frame_id, Ordering::Release);
+            v2.anchors.fetch_add(1, Ordering::Relaxed);
+            log::info!(
+                "v2: 发出 ANCHOR keyframe frame_id={}（{}B，{} 包）→ 补丁基底",
+                frame.frame_id,
+                frame.bytes,
+                frame.packets.len()
+            );
+        }
+        Ok(frame.frame_id)
+    }
+
+    /// 发送一帧补丁（base 必须非 0）；返回补丁 frame_id。
+    fn v2_send_patch(
+        &self,
+        blob: &[u8],
+        base_frame_id: u32,
+        capture_ts_us: u64,
+    ) -> Result<u32, String> {
+        let Some(v2) = self.v2.get() else {
+            return Err("v2 媒体上下文未初始化".to_string());
+        };
+        let send_ts_us = self.elapsed_us();
+        let frame = {
+            let mut sender = lock_mutex(&v2.sender);
+            sender
+                .build_patch_frame(blob, base_frame_id, capture_ts_us, send_ts_us)
+                .map_err(|e| e.to_string())?
+        };
+        self.send_media_batch(&frame.packets)
+            .map_err(|e| format!("发送补丁包失败：{e}"))?;
+        lock_mutex(&v2.sender).mark_sent(&frame);
+        v2.patches.fetch_add(1, Ordering::Relaxed);
+        v2.media_bytes
+            .fetch_add(frame.bytes as u64, Ordering::Relaxed);
+        Ok(frame.frame_id)
+    }
+
+    /// 收到客户端 MediaFeedback：去重 + 更新 applied/highest + 喂 CC（补丁模式不喂）。
+    fn v2_on_feedback(&self, feedback: &MediaFeedback) {
+        let Some(v2) = self.v2.get() else {
+            return;
+        };
+        if feedback.media_id != v2.media_id {
+            log::debug!(
+                "v2: 丢弃 media_id 不匹配的 feedback（{} != {:#x}）",
+                feedback.media_id,
+                v2.media_id
+            );
+            return;
+        }
+        if !lock_mutex(&v2.feedback).push(*feedback) {
+            return; // 乱序/重复 feedback
+        }
+        v2.applied.store(feedback.frame_id, Ordering::Relaxed);
+        v2.highest.store(feedback.highest_seen, Ordering::Relaxed);
+        let now_ms = self.elapsed_ms() as i64;
+        // PATCH 模式不喂视频 CC：补丁是几十 KB 的突发，到达间隔抖动不代表视频编码过载
+        // （Windows 侧修正过：补丁突发会把 target 打崩）。applied 已在上面更新（锚点确认要用）。
+        if v2.patching.load(Ordering::Acquire) {
+            log::trace!(
+                "v2: PATCH 模式 feedback 不喂 CC（loss={}‰ late={} grad={}us recv={}kbps）",
+                feedback.loss_permille,
+                feedback.late_drop,
+                feedback.delay_gradient_us,
+                feedback.recv_bitrate_bps / 1000
+            );
+            return;
+        }
+        let _ = lock_mutex(&v2.cc).on_feedback(feedback, now_ms);
+        log::trace!(
+            "v2 feedback: seq={} frame_id={} highest={} loss={}‰ grad={}us late={}",
+            feedback.feedback_seq,
+            feedback.frame_id,
+            feedback.highest_seen,
+            feedback.loss_permille,
+            feedback.delay_gradient_us,
+            feedback.late_drop
+        );
+    }
+
+    /// CC 200ms 决策节拍（内部按时间节流；只在 UDP + 视频模式由采集线程调用）。
+    fn v2_cc_tick(&self, now_ms: i64, rtt_ms: u32) -> Option<CcDecision> {
+        let v2 = self.v2.get()?;
+        let mut cc = lock_mutex(&v2.cc);
+        cc.set_rtt_ms(rtt_ms);
+        let frame_id = v2.last_frame_id.load(Ordering::Relaxed);
+        if frame_id != 0 {
+            cc.note_frame(
+                frame_id,
+                v2.last_frame_bits.load(Ordering::Relaxed),
+                v2.last_frame_key.load(Ordering::Relaxed),
+            );
+        }
+        Some(cc.tick(now_ms))
+    }
+
+    fn v2_set_fec_pct(&self, pct: u16) {
+        if let Some(v2) = self.v2.get() {
+            v2.fec_pct.store(pct, Ordering::Relaxed);
+            lock_mutex(&v2.sender).set_fec_pct(pct);
+        }
+    }
+
+    /// 标记当前是否处于补丁模式：补丁态编码线程只允许发出 ANCHOR keyframe。
+    fn v2_set_patching(&self, patching: bool) {
+        if let Some(v2) = self.v2.get() {
+            v2.patching.store(patching, Ordering::Release);
+        }
+    }
+
+    fn v2_patching(&self) -> bool {
+        self.v2
+            .get()
+            .map(|v| v.patching.load(Ordering::Acquire))
+            .unwrap_or(false)
+    }
+
+    fn v2_base_frame_id(&self) -> u32 {
+        self.v2
+            .get()
+            .map(|v| v.base.load(Ordering::Acquire))
+            .unwrap_or(0)
+    }
+
+    fn v2_applied_frame_id(&self) -> u32 {
+        self.v2
+            .get()
+            .map(|v| v.applied.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    /// 接收线程登记客户端的 KeyframeRequest：普通 IDR；无基底/补丁态再请求 ANCHOR。
+    fn v2_request_keyframe(&self, reason: u8, base_frame_id: u32) {
+        let Some(v2) = self.v2.get() else {
+            return;
+        };
+        v2.keyframe_req.store(true, Ordering::Relaxed);
+        // 补丁态下普通 keyframe 会被编码线程丢弃，必须转成 ANCHOR；
+        // 从未有过基底（首个关键帧）时也需要 ANCHOR。
+        if self.v2_base_frame_id() == 0 || v2.patching.load(Ordering::Acquire) {
+            v2.anchor_req.store(true, Ordering::Relaxed);
+        }
+        log::debug!("v2 KeyframeRequest reason={reason} base={base_frame_id}");
+    }
+
+    /// 请求一帧 KEY|ANCHOR（首次会话/视频→补丁切换/补丁失败时用）。
+    fn v2_request_anchor(&self) {
+        if let Some(v2) = self.v2.get() {
+            v2.keyframe_req.store(true, Ordering::Relaxed);
+            v2.anchor_req.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn v2_anchor_requested(&self) -> bool {
+        self.v2
+            .get()
+            .map(|v| v.anchor_req.load(Ordering::Acquire))
+            .unwrap_or(false)
+    }
+
+    fn v2_clear_anchor_request(&self) {
+        if let Some(v2) = self.v2.get() {
+            v2.anchor_req.store(false, Ordering::Release);
+        }
+    }
+
+    /// 编码线程消费一次关键帧请求；返回是否请求过。
+    fn v2_take_keyframe_request(&self) -> bool {
+        self.v2
+            .get()
+            .map(|v| v.keyframe_req.swap(false, Ordering::Relaxed))
+            .unwrap_or(false)
+    }
+
+    /// 取走编码线程刚发出的 ANCHOR 画面（用来精确刷新块哈希）。
+    fn v2_take_anchor_frame(&self) -> Option<(u32, Arc<lrc_linux::Frame>)> {
+        let v2 = self.v2.get()?;
+        lock_mutex(&v2.anchor_frame).take()
+    }
+
+    /// v2 会话统计摘要（会话结束日志）。
+    fn v2_summary(&self) -> Option<String> {
+        let v2 = self.v2.get()?;
+        let stats = lock_mutex(&v2.sender).stats().clone();
+        Some(format!(
+            "media_id={:#010x} 视频帧={} 补丁={} ANCHOR={} 媒体字节={} 分片帧={} FEC parity={} 丢弃={} 最高已见={}",
+            v2.media_id,
+            v2.video_frames.load(Ordering::Relaxed),
+            v2.patches.load(Ordering::Relaxed),
+            v2.anchors.load(Ordering::Relaxed),
+            v2.media_bytes.load(Ordering::Relaxed),
+            stats.frames_sent,
+            stats.fec_parity_sent,
+            stats.dropped_frames,
+            v2.highest.load(Ordering::Relaxed),
+        ))
+    }
+}
+
+/// 通用 Mutex 取值：毒化时照样用内部值（媒体线程 panic 不该让整条会话卡死）。
+fn lock_mutex<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match m.lock() {
+        Ok(g) => g,
+        Err(poison) => poison.into_inner(),
+    }
+}
+
+/// v2 会话的媒体发送/接收状态（写端仍由 Shared 持有）。
+struct V2Media {
+    media_id: u32,
+    negotiated: NegotiatedMedia,
+    /// 视频 AU / 补丁共享的 frame_id 序列 + FEC 生成。
+    sender: Mutex<FrameSender>,
+    /// 最近一条有效 MediaFeedback（按 feedback_seq 去重）。
+    feedback: Mutex<FeedbackInbox>,
+    /// 延迟梯度拥塞控制（PATCH 模式不 tick）。
+    cc: Mutex<Cc>,
+    /// 当前 FEC 百分比（CC 决策落地，stats/诊断用）。
+    fec_pct: AtomicU16,
+    /// feedback 确认的最新已应用媒体帧（补丁基底确认用）。
+    applied: AtomicU32,
+    /// 客户端已见最高 frame_id。
+    highest: AtomicU32,
+    /// 当前补丁基底（ANCHOR frame_id；0 = 还没有）。
+    base: AtomicU32,
+    /// 当前是否补丁模式（编码线程据此丢弃普通 KEY/P 帧，只放 ANCHOR）。
+    patching: AtomicBool,
+    /// 客户端/CC 请求的关键帧（编码线程消费）。
+    keyframe_req: AtomicBool,
+    /// 下一次关键帧必须是 ANCHOR（编码线程消费）。
+    anchor_req: AtomicBool,
+    video_frames: AtomicU64,
+    patches: AtomicU64,
+    anchors: AtomicU64,
+    media_bytes: AtomicU64,
+    /// 最近发出的媒体帧（CC 帧预算判定用）。
+    last_frame_id: AtomicU32,
+    last_frame_bits: AtomicU64,
+    last_frame_key: AtomicBool,
+    /// ANCHOR 对应的采集画面（采集线程取走刷新块哈希）。
+    anchor_frame: Mutex<Option<(u32, Arc<lrc_linux::Frame>)>>,
+}
+
+impl V2Media {
+    fn new(negotiated: NegotiatedMedia, media_id: u32, display_size: (u32, u32)) -> Self {
+        let fec_max_pct = negotiated.fec_max_pct.min(50);
+        let fec_pct = DEFAULT_FEC_PCT.min(fec_max_pct);
+        let cc = Cc::new_at(CcConfig::from_media(&negotiated, V2_BASE_QP, V2_MAX_QP), 0);
+        log::info!(
+            "v2 媒体上下文：media_id={:#010x} {}x{} 视频={} fps≤{} fec≤{}% cc_target={}kbps",
+            media_id,
+            display_size.0,
+            display_size.1,
+            negotiated
+                .preferred_video_codec()
+                .map(VideoCodec::label)
+                .unwrap_or("none"),
+            negotiated.max_fps,
+            negotiated.fec_max_pct,
+            cc.target_bps() / 1000,
+        );
+        Self {
+            media_id,
+            negotiated,
+            sender: Mutex::new(FrameSender::new(media_id, fec_pct, fec_max_pct)),
+            feedback: Mutex::new(FeedbackInbox::new()),
+            cc: Mutex::new(cc),
+            fec_pct: AtomicU16::new(fec_pct),
+            applied: AtomicU32::new(0),
+            highest: AtomicU32::new(0),
+            base: AtomicU32::new(0),
+            patching: AtomicBool::new(false),
+            keyframe_req: AtomicBool::new(false),
+            anchor_req: AtomicBool::new(false),
+            video_frames: AtomicU64::new(0),
+            patches: AtomicU64::new(0),
+            anchors: AtomicU64::new(0),
+            media_bytes: AtomicU64::new(0),
+            last_frame_id: AtomicU32::new(0),
+            last_frame_bits: AtomicU64::new(0),
+            last_frame_key: AtomicBool::new(false),
+            anchor_frame: Mutex::new(None),
+        }
+    }
+}
+
+// ─────────────────────────── v2 能力交换 ───────────────────────────
+
+/// 本端（Linux 被控端）能力声明。
+///
+/// v1：窗口模式已实现（WindowList/CaptureRect），视频按 `--video` 与客户端交集，音频没接；
+/// 上报字段必须与 yanfa2-base 完全一致（v1 线上字节不变）。
+/// v2：v2 媒体不支持窗口模式，本轮只声明 H.264；max_fps 至少报 60（spec §5.1）。
+fn local_caps(args: &Args, v2: bool) -> Caps {
+    if v2 {
+        let mut features = feature_bits::MULTI_DISPLAY
+            | feature_bits::KEYBOARD
+            | feature_bits::IME
+            | feature_bits::CLIPBOARD;
+        let mut codec_mask = codec_bits::BLOCKS;
+        if args.video != VidChoice::Off {
+            features |= feature_bits::VIDEO_H264;
+            codec_mask |= codec_bits::H264;
+        }
+        return Caps {
+            features,
+            max_fps: u16::try_from(args.fps.max(V2_ADVERTISED_MIN_FPS)).unwrap_or(u16::MAX),
+            max_block_size: BLOCK_SIZE,
+            codec_mask,
+            audio_mask: 0,
+        };
+    }
+    let mut features = feature_bits::WINDOW_MODE
+        | feature_bits::MULTI_DISPLAY
+        | feature_bits::KEYBOARD
+        | feature_bits::IME
+        | feature_bits::FRAME_RATE_HINT;
+    let mut codec_mask = codec_bits::BLOCKS;
+    match args.video {
+        VidChoice::Off => {}
+        VidChoice::H264 => {
+            features |= feature_bits::VIDEO_H264;
+            codec_mask |= codec_bits::H264;
+        }
+        VidChoice::Auto => {
+            features |= feature_bits::VIDEO_H264 | feature_bits::VIDEO_HEVC;
+            codec_mask |= codec_bits::H264 | codec_bits::HEVC;
+        }
+    }
+    Caps {
+        features,
+        max_fps: u16::try_from(args.fps.min(120)).unwrap_or(120),
+        max_block_size: BLOCK_SIZE,
+        codec_mask,
+        audio_mask: 0,
+    }
+}
+
+/// v2 会话的 Host MediaCaps：尺寸/帧率/码率来自 CLI（§5.2）。
+fn host_media_caps(width: u32, height: u32, args: &Args) -> MediaCaps {
+    let mut caps = MediaCaps::v2_host_default(width, height);
+    caps.max_fps = u16::try_from(args.video_max_fps.clamp(1, 240)).unwrap_or(60);
+    caps.max_bitrate_kbps = args.video_bitrate / 1000;
+    caps.fec_max_pct = 30;
+    caps.max_refresh_hz = 60;
+    caps
+}
+
+/// v2 媒体启动判定（§5.1/§5.2）：本轮只接 H.264/HEVC 视频 + 补丁层；
+/// 否则记录原因并关闭会话，让客户端回退 v1。
+fn check_v2_negotiated(media: &NegotiatedMedia) -> Result<(), String> {
+    if !media.patch_layer() {
+        return Err("未协商到补丁层（PATCH_LAYER + 块编码至少一种）".to_string());
+    }
+    match media.preferred_video_codec() {
+        Some(VideoCodec::H264) | Some(VideoCodec::Hevc) => Ok(()),
+        other => Err(format!(
+            "协商视频编码 {other:?} 不是 H.264/HEVC（v2 本轮只支持这两种）"
+        )),
+    }
+}
+
+/// 回一条 ClockSync response：t1=收到请求时刻，t2=发出响应时刻（同一会话单调微秒）。
+fn respond_clock_sync(shared: &Shared, clock: &ClockSync) {
+    if clock.kind != clock_sync_kind::REQUEST {
+        log::debug!(
+            "忽略 ClockSync response（host 只回 request）seq={}",
+            clock.seq
+        );
+        return;
+    }
+    let t1_us = shared.elapsed_us();
+    let t2_us = shared.elapsed_us();
+    match shared.send(&Message::ClockSync(clock.response(t1_us, t2_us)).encode()) {
+        Ok(()) => log::debug!("ClockSync seq={} 已回（t1={t1_us} t2={t2_us}）", clock.seq),
+        Err(e) => log::warn!("回 ClockSync 失败：{e}"),
+    }
+}
+
+/// v2 握手窗口内收集到的能力消息。
+#[derive(Default)]
+struct V2Handshake {
+    client_media: Option<MediaCaps>,
+    hint: Option<ContentHint>,
+    host_caps_sent: bool,
+}
+
+/// 处理 v2 握手窗口内的一条控制消息；返回 true 表示已消费（不再留给读线程）。
+fn take_v2_handshake_message(msg: Message<'_>, shared: &Shared, state: &mut V2Handshake) -> bool {
+    match msg {
+        Message::MediaCaps(caps) => {
+            if state.client_media.is_none() {
+                state.client_media = Some(caps);
+            } else {
+                log::debug!("v2 握手窗口内收到重复 MediaCaps（忽略）");
+            }
+            true
+        }
+        Message::ContentHint(hint) => {
+            if state.hint.is_none() {
+                log::info!(
+                    "v2 ContentHint：display={}Hz preferred_fps={} max_decode_fps={} flags=0x{:02x}",
+                    hint.display_hz,
+                    hint.preferred_fps,
+                    hint.max_decode_fps,
+                    hint.flags
+                );
+                state.hint = Some(hint);
+            } else {
+                log::debug!("v2 握手窗口内收到重复 ContentHint（忽略）");
+            }
+            true
+        }
+        Message::ClientCaps(caps) => {
+            log::info!(
+                "v2 ClientCaps：features=0x{:08x} max_fps={} codec=0x{:02x}",
+                caps.features,
+                caps.max_fps,
+                caps.codec_mask
+            );
+            if !state.host_caps_sent {
+                if let Some(host) = shared.host_caps().copied() {
+                    match shared.send(&Message::HostCaps(host).encode()) {
+                        Ok(()) => state.host_caps_sent = true,
+                        Err(e) => log::warn!("回 HostCaps 失败：{e}"),
+                    }
+                }
+            }
+            true
+        }
+        Message::ClockSync(clock) => {
+            respond_clock_sync(shared, &clock);
+            true
+        }
+        Message::KeyframeRequest(req) => {
+            log::info!(
+                "v2 握手窗口内收到 KeyframeRequest reason={} base_frame_id={}（媒体尚未启动，忽略）",
+                req.reason,
+                req.base_frame_id
+            );
+            true
+        }
+        Message::MediaControl(control) => {
+            log::info!(
+                "v2 MediaControl kind={} value={}（本轮记录但不应用）",
+                control.kind,
+                control.value
+            );
+            true
+        }
+        _ => false,
+    }
+}
+
+/// 在 deadline 前读 v2 能力交换消息；不属于能力交换的消息按原顺序暂存给读线程。
+fn read_v2_handshake_messages(
+    reader: &mut LinkReader,
+    shared: &Shared,
+    state: &mut V2Handshake,
+    pending: &mut Vec<Vec<u8>>,
+    deadline: Instant,
+    done: impl Fn(&V2Handshake) -> bool,
+) -> Result<(), String> {
+    let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024);
+    while !done(state) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match reader.recv_event(&mut buf, left) {
+            Ok(Some(LinkPacket::Control)) => match Message::decode(&buf) {
+                Ok(msg) => {
+                    if !take_v2_handshake_message(msg, shared, state) {
+                        pending.push(buf.clone());
+                    }
+                }
+                Err(e) => log::warn!("v2 能力交换窗口内消息解码失败（丢弃）：{e}"),
+            },
+            // 握手期客户端还不会发媒体；有就丢弃（feedback 需要 V2Media 上下文，尚未建立）。
+            Ok(Some(LinkPacket::Media(kind))) => {
+                log::trace!("v2 握手窗口内忽略媒体 kind=0x{kind:02x}");
+            }
+            Ok(None) => {}
+            Err(e) => return Err(format!("v2 能力交换读取失败：{e}")),
+        }
+    }
+    Ok(())
+}
+
+/// 发送 Host MediaCaps → 等 Client MediaCaps（500ms）→ 等 ContentHint（300ms）→ 协商。
+fn exchange_v2_media_caps(
+    reader: &mut LinkReader,
+    shared: &Shared,
+    pending: &mut Vec<Vec<u8>>,
+    width: u32,
+    height: u32,
+    args: &Args,
+) -> Result<NegotiatedMedia, String> {
+    let host_caps = host_media_caps(width, height, args);
+    shared
+        .send(&Message::MediaCaps(host_caps).encode())
+        .map_err(|e| format!("发送 MediaCaps 失败：{e}"))?;
+    log::info!(
+        "v2 Host MediaCaps 已发：features=0x{:08x} codec=0x{:04x} {}x{} fps≤{} bitrate≤{}kbps fec≤{}%",
+        host_caps.features_ext,
+        host_caps.codec_mask_ext,
+        host_caps.max_width,
+        host_caps.max_height,
+        host_caps.max_fps,
+        host_caps.max_bitrate_kbps,
+        host_caps.fec_max_pct
+    );
+
+    let mut state = V2Handshake::default();
+    read_v2_handshake_messages(
+        reader,
+        shared,
+        &mut state,
+        pending,
+        Instant::now() + V2_MEDIA_CAPS_WAIT,
+        |s| s.client_media.is_some(),
+    )?;
+    let Some(client_media) = state.client_media else {
+        return Err(format!(
+            "{}ms 内未收到客户端 MediaCaps",
+            V2_MEDIA_CAPS_WAIT.as_millis()
+        ));
+    };
+    shared.set_client_media_caps(client_media);
+    log::info!(
+        "v2 Client MediaCaps：features=0x{:08x} codec=0x{:04x} {}x{} fps≤{} fec≤{}%",
+        client_media.features_ext,
+        client_media.codec_mask_ext,
+        client_media.max_width,
+        client_media.max_height,
+        client_media.fps_cap(),
+        client_media.fec_max_pct
+    );
+
+    if state.hint.is_none() {
+        read_v2_handshake_messages(
+            reader,
+            shared,
+            &mut state,
+            pending,
+            Instant::now() + V2_CONTENT_HINT_WAIT,
+            |s| s.hint.is_some(),
+        )?;
+    }
+    if state.hint.is_none() {
+        log::info!(
+            "v2：{}ms 内未收到 ContentHint，按 60Hz/60fps/补丁启用处理（§5.1）",
+            V2_CONTENT_HINT_WAIT.as_millis()
+        );
+    }
+    shared.set_content_hint(state.hint);
+
+    let negotiated = NegotiatedMedia::negotiate(&host_caps, &client_media, 0, state.hint.as_ref())
+        .ok_or_else(|| "MediaCaps 交集为空（必要位/视频编码/块编码/FEC 任一不满足）".to_string())?;
+    check_v2_negotiated(&negotiated)?;
+    log::info!(
+        "v2 媒体协商：features=0x{:08x} codec=0x{:04x} 尺寸上限={}x{} fps={} refresh={}Hz fec_max={}% flags=0x{:02x}",
+        negotiated.features,
+        negotiated.codec_mask,
+        negotiated.max_width,
+        negotiated.max_height,
+        negotiated.max_fps,
+        negotiated.max_refresh_hz,
+        negotiated.fec_max_pct,
+        negotiated.flags
+    );
+    Ok(negotiated)
+}
+
+/// 解码 MediaFeedback：UDP 数据报带首字节 kind（50B），TCP v2 framing 已剥掉 kind（49B）。
+///
+/// Windows host 只按 50B 解，TCP 下永远解不出 feedback，导致锚点永远不确认、补丁发不出去；
+/// Linux 这里两种都接受。
+fn decode_media_feedback(kind: u8, buf: &[u8]) -> Result<MediaFeedback, String> {
+    if buf.len() == MediaFeedback::WIRE_LEN {
+        return MediaFeedback::decode(buf).map_err(|e| e.to_string());
+    }
+    if buf.len() + 1 == MediaFeedback::WIRE_LEN {
+        let mut full = Vec::with_capacity(MediaFeedback::WIRE_LEN);
+        full.push(kind);
+        full.extend_from_slice(buf);
+        return MediaFeedback::decode(&full).map_err(|e| e.to_string());
+    }
+    Err(format!(
+        "MediaFeedback 长度 {} 非法（应为 {} 或 {}）",
+        buf.len(),
+        MediaFeedback::WIRE_LEN,
+        MediaFeedback::WIRE_LEN - 1
+    ))
+}
+
+/// v2 补丁模式在采集线程里的状态机（ANCHOR 门控 + 确认 + CC 落地记录）。
+struct V2CaptureState {
+    /// 客户端已知的补丁基底（ANCHOR frame_id；0 = 还没有）。
+    base_seen: u32,
+    /// 已请求 ANCHOR、等待编码线程产出。
+    anchor_wait: bool,
+    /// ANCHOR 已发出、等待 feedback 确认后才能开始补丁。
+    anchor_confirm: Option<u32>,
+    anchor_wait_start: Option<Instant>,
+    anchor_sent_at: Option<Instant>,
+    /// ANCHOR 确认后 100ms 内不发补丁（等客户端完成基底切换）。
+    patch_start_at: Instant,
+    last_applied: u32,
+    last_fec: u16,
+    last_target_bps: u32,
+    last_step: u8,
+    /// 仅 UDP 路径启用 CC（TCP 按 §5.3 关闭）。
+    cc_enabled: bool,
+    /// 等 ANCHOR 时驱动编码器的节拍（避免按采集帧率猛塞单槽邮箱）。
+    next_drive: Instant,
+}
+
+impl V2CaptureState {
+    fn new(cc_enabled: bool) -> Self {
+        Self {
+            base_seen: 0,
+            anchor_wait: false,
+            anchor_confirm: None,
+            anchor_wait_start: None,
+            anchor_sent_at: None,
+            patch_start_at: Instant::now(),
+            last_applied: 0,
+            last_fec: u16::MAX,
+            last_target_bps: 0,
+            last_step: u8::MAX,
+            cc_enabled,
+            next_drive: Instant::now(),
+        }
+    }
+
+    /// 请求一帧新 ANCHOR，并进入“等编码器产出”状态。
+    fn begin_anchor(&mut self, shared: &Shared) {
+        self.base_seen = shared.v2_base_frame_id();
+        self.anchor_wait = true;
+        self.anchor_confirm = None;
+        self.anchor_wait_start = Some(Instant::now());
+        self.anchor_sent_at = None;
+        shared.v2_request_anchor();
+    }
+}
+
+/// 用 ANCHOR 的实际画面刷新“客户端已知状态”的块哈希（之后只看锚点之后的变化）。
+fn refresh_hashes(
+    hashes: &mut [u64],
+    bgra: &[u8],
+    stride: usize,
+    width: u32,
+    height: u32,
+    grid: &Grid,
+) {
+    for idx in 0..grid.count() {
+        let Some(rect) = grid.block_rect(idx, width, height) else {
+            continue;
+        };
+        let Some(offset) = pixel_offset(&rect, stride) else {
+            continue;
+        };
+        if offset >= bgra.len() {
+            continue;
+        }
+        if let Some(slot) = hashes.get_mut(idx as usize) {
+            *slot = hash_block(&bgra[offset..], stride, rect.w, rect.h);
+        }
+    }
+}
+
+/// 把本帧已编码的变化块组装成补丁 tile 列表（复用 lrc_codec 的编码结果，不重编码）。
+fn patch_tiles_from_blocks<'a>(
+    blocks: &'a [EncodedBlock],
+    grid: &Grid,
+    frame_size: (u32, u32),
+) -> Vec<PatchTile<'a>> {
+    let mut tiles = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        let Some(rect) = grid.block_rect(block.idx, frame_size.0, frame_size.1) else {
+            continue;
+        };
+        let (Ok(w), Ok(h)) = (u16::try_from(rect.w), u16::try_from(rect.h)) else {
+            continue;
+        };
+        tiles.push(PatchTile {
+            idx: block.idx,
+            codec: block.codec,
+            w,
+            h,
+            data: &block.data,
+        });
+    }
+    tiles
 }
 
 // ─────────────────────────── 会话 ───────────────────────────
@@ -915,20 +1779,28 @@ fn run(link: AcquiredLink, args: &Args, control: Option<&Managed>) -> Result<(),
             return Ok(());
         }
     };
-    if hello.version != PROTO_VERSION_V1 {
-        log::warn!(
-            "拒绝：客户端协议 {}，本机只支持 {PROTO_VERSION_V1}",
-            hello.version
-        );
-        let msg = Message::AuthResult(AuthResult {
-            ok: false,
-            reason: auth_reason::VERSION_MISMATCH,
-        })
-        .encode();
-        let _ = writer.send(&msg);
-        writer.shutdown();
-        return Ok(());
-    }
+    // host 同时接受 v1/v2（§5.1）：ServerHello.version = min(client, host_max)。
+    let negotiated = match negotiate_version(hello.version) {
+        Some(v) => v,
+        None => {
+            log::warn!(
+                "拒绝：客户端协议 {}（本机支持 1..=2，见 spec/REALTIME-MEDIA.md §5.1）",
+                hello.version
+            );
+            let msg = Message::AuthResult(AuthResult {
+                ok: false,
+                reason: auth_reason::VERSION_MISMATCH,
+            })
+            .encode();
+            let _ = writer.send(&msg);
+            writer.shutdown();
+            return Ok(());
+        }
+    };
+    log::debug!(
+        "ClientHello version={} → negotiated={negotiated}",
+        hello.version
+    );
 
     if !route.matches_link(path) {
         return Err("传输路径与授权不符".into());
@@ -980,8 +1852,8 @@ fn run(link: AcquiredLink, args: &Args, control: Option<&Managed>) -> Result<(),
         make_nonce(args.room as u64)
     };
     let server = ServerHello {
-        // lrc-linux 被控端只有块模式/窗口模式，没有 v2 媒体管线：只报 v1。
-        version: PROTO_VERSION_V1,
+        // §5.1：host 同时接受 v1/v2，ServerHello.version = min(client_version, 2)。
+        version: negotiated,
         width: out_w,
         height: out_h,
         rotation: 0,
@@ -1013,12 +1885,6 @@ fn run(link: AcquiredLink, args: &Args, control: Option<&Managed>) -> Result<(),
         writer.shutdown();
         return Ok(());
     }
-    log::info!(
-        "客户端已鉴权，开始推流（块模式，--fps {}，q{}）",
-        args.fps,
-        args.quality
-    );
-
     if let Err(e) = writer.set_write_timeout(Some(SEND_TIMEOUT)) {
         log::warn!("设置写超时失败：{e}");
     }
@@ -1036,7 +1902,16 @@ fn run(link: AcquiredLink, args: &Args, control: Option<&Managed>) -> Result<(),
             return Ok(());
         }
     }
-    let result = stream_authenticated(args, info, region, route.label(), reader, shared);
+    let result = stream_authenticated(
+        args,
+        info,
+        region,
+        route.label(),
+        negotiated,
+        nonce_s,
+        reader,
+        shared,
+    );
     if let Some(control) = control {
         control.disconnected(&id);
     }
@@ -1045,38 +1920,6 @@ fn run(link: AcquiredLink, args: &Args, control: Option<&Managed>) -> Result<(),
 
 /// 能力协商窗口（CAPABILITIES.md §3：300ms 内没收到 ClientCaps 就按 legacy 处理）。
 const CAPS_WAIT: Duration = Duration::from_millis(300);
-
-/// 本端（Linux 被控端）能力声明。
-///
-/// 窗口模式 v1 在 Linux 端尚未实现（没有 WindowList / CaptureRect），所以不声明
-/// WINDOW_MODE；音频也没接。视频按 `--video` 与 ffmpeg 可用编码声明，最终还要与
-/// 客户端交集。
-fn local_caps(args: &Args) -> Caps {
-    let mut features = feature_bits::WINDOW_MODE
-        | feature_bits::MULTI_DISPLAY
-        | feature_bits::KEYBOARD
-        | feature_bits::IME
-        | feature_bits::FRAME_RATE_HINT;
-    let mut codec_mask = codec_bits::BLOCKS;
-    match args.video {
-        VidChoice::Off => {}
-        VidChoice::H264 => {
-            features |= feature_bits::VIDEO_H264;
-            codec_mask |= codec_bits::H264;
-        }
-        VidChoice::Auto => {
-            features |= feature_bits::VIDEO_H264 | feature_bits::VIDEO_HEVC;
-            codec_mask |= codec_bits::H264 | codec_bits::HEVC;
-        }
-    }
-    Caps {
-        features,
-        max_fps: u16::try_from(args.fps.min(120)).unwrap_or(120),
-        max_block_size: BLOCK_SIZE,
-        codec_mask,
-        audio_mask: 0,
-    }
-}
 
 /// 等 ClientCaps；窗口内到达的其他消息（老客户端的 RequestFull 等）按原顺序交给读线程。
 fn await_client_caps(reader: &mut LinkReader, wait: Duration) -> (Option<Caps>, Vec<Vec<u8>>) {
@@ -1134,6 +1977,8 @@ fn stream_authenticated(
     info: lrc_linux::DisplayInfo,
     region: Option<lrc_linux::Region>,
     path: &'static str,
+    negotiated: u16,
+    nonce_s: [u8; NONCE_LEN],
     mut reader: LinkReader,
     shared: Arc<Shared>,
 ) -> Result<(), String> {
@@ -1150,48 +1995,115 @@ fn stream_authenticated(
         )
         .map_err(|e| e.to_string())?;
 
-    // ---- 能力协商（CAPABILITIES.md §3）----
-    // AuthResult 之后客户端才发 ClientCaps；300ms 内没收到按 legacy 处理。
-    let outbound = local_caps(args);
-    let (client_caps, pending) = await_client_caps(&mut reader, CAPS_WAIT);
-    let caps = NegotiatedCaps::intersect(outbound, client_caps.unwrap_or_else(legacy_peer_caps));
-    if client_caps.is_some() {
-        if shared.stop() {
+    let is_v2 = negotiated >= PROTO_VERSION_V2;
+    shared.set_proto_version(negotiated);
+    // HostCaps 用本端声明：v2 会话里读线程收到迟到/重复 ClientCaps 时还要重发一次。
+    let outbound = local_caps(args, is_v2);
+    shared.set_host_caps(outbound);
+    let (out_w, out_h) = match region {
+        Some(r) => (r.width, r.height),
+        None => (info.width, info.height),
+    };
+    // 握手窗口里攒下的控制消息（Input/Ping/Clipboard 等）按原顺序交给读线程，不能丢。
+    let mut pending: Vec<Vec<u8>> = Vec::new();
+    let (caps, window_host) = if is_v2 {
+        shared.enter_v2();
+        reader.enter_v2();
+        log::info!("协议协商：v2（ServerHello.version={negotiated}），已切换 v2 framing");
+        if args.video == VidChoice::Off {
+            log::warn!(
+                "v2 会话需要视频通道（--video off 无法建立补丁基底），关闭会话（客户端会回退 v1）"
+            );
+            shared.shutdown();
             return Ok(());
         }
-        if let Err(e) = shared.send(&Message::HostCaps(outbound).encode()) {
-            log::warn!("发送 HostCaps 失败：{e}");
-            return Ok(());
-        }
-    }
-    log::info!("{}", caps_summary(outbound, client_caps, caps));
-
-    // C1：鉴权 + 协商后 1 秒内先下发一次 WindowList（客户端据此打开窗口入口）。
-    let window_host = if caps.window_mode() {
-        match lrc_linux::X11Source::connect() {
-            Ok(source) => {
-                let mut host = WindowHost::new(display_rect(&info), source);
-                let tick = host.tick(Instant::now());
-                if let Some(list) = tick.list {
-                    let n = list.len();
-                    match shared.send(&Message::WindowList(list).encode()) {
-                        Ok(()) => log::info!("已下发 WindowList（{n} 个窗口）"),
-                        Err(e) => log::warn!("发送 WindowList 失败：{e}"),
-                    }
+        // AuthResult 之后双方同时切 v2 framing：host 立刻发 MediaCaps，并在
+        // 500ms/300ms 窗口里读完 ClientCaps（回 HostCaps）/MediaCaps/ContentHint。
+        let media =
+            match exchange_v2_media_caps(&mut reader, &shared, &mut pending, out_w, out_h, args) {
+                Ok(media) => media,
+                Err(e) => {
+                    log::warn!("v2 媒体初始化失败：{e}；关闭会话（客户端会回退 v1）");
+                    shared.shutdown();
+                    return Ok(());
                 }
-                shared.set_window_mode(true);
-                Some(host)
+            };
+        let media_id = media_id_from_nonce(&nonce_s);
+        shared.set_v2_media(Arc::new(V2Media::new(media, media_id, (out_w, out_h))));
+        log::info!(
+            "v2 媒体协商结果：{}x{} 视频={} fps≤{} fec≤{}% 补丁=on media_id={:#010x}",
+            out_w,
+            out_h,
+            media
+                .preferred_video_codec()
+                .map(VideoCodec::label)
+                .unwrap_or("none"),
+            media.max_fps,
+            media.fec_max_pct,
+            media_id
+        );
+        log::info!(
+            "客户端已鉴权，开始推流（v2 媒体，--fps {}，q{}）",
+            args.fps,
+            args.quality
+        );
+        // v2 不使用 v1 的窗口模式/Caps 门控；capture_loop 的 caps 参数只服务 v1 视频门控。
+        (
+            NegotiatedCaps::intersect(outbound, legacy_peer_caps()),
+            None,
+        )
+    } else {
+        log::info!("协议协商：v1（ServerHello.version={negotiated}），保持 v1 行为不变");
+        // ---- 能力协商（CAPABILITIES.md §3）----
+        // AuthResult 之后客户端才发 ClientCaps；300ms 内没收到按 legacy 处理。
+        let (client_caps, v1_pending) = await_client_caps(&mut reader, CAPS_WAIT);
+        pending = v1_pending;
+        let caps =
+            NegotiatedCaps::intersect(outbound, client_caps.unwrap_or_else(legacy_peer_caps));
+        if client_caps.is_some() {
+            if shared.stop() {
+                return Ok(());
             }
-            Err(e) => {
-                log::warn!("窗口模式不可用（X11 枚举失败）：{e}");
-                None
+            if let Err(e) = shared.send(&Message::HostCaps(outbound).encode()) {
+                log::warn!("发送 HostCaps 失败：{e}");
+                return Ok(());
             }
         }
-    } else {
-        None
+        log::info!("{}", caps_summary(outbound, client_caps, caps));
+        log::info!(
+            "客户端已鉴权，开始推流（块模式，--fps {}，q{}）",
+            args.fps,
+            args.quality
+        );
+
+        // C1：鉴权 + 协商后 1 秒内先下发一次 WindowList（客户端据此打开窗口入口）。
+        let window_host = if caps.window_mode() {
+            match lrc_linux::X11Source::connect() {
+                Ok(source) => {
+                    let mut host = WindowHost::new(display_rect(&info), source);
+                    let tick = host.tick(Instant::now());
+                    if let Some(list) = tick.list {
+                        let n = list.len();
+                        match shared.send(&Message::WindowList(list).encode()) {
+                            Ok(()) => log::info!("已下发 WindowList（{n} 个窗口）"),
+                            Err(e) => log::warn!("发送 WindowList 失败：{e}"),
+                        }
+                    }
+                    shared.set_window_mode(true);
+                    Some(host)
+                }
+                Err(e) => {
+                    log::warn!("窗口模式不可用（X11 枚举失败）：{e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        (caps, window_host)
     };
 
-    // 3.1) 显示输出列表：鉴权与协商之后下发，客户端据此出"切屏"菜单（回 SelectDisplay）
+    // 3.2) 显示输出列表：客户端据此出"切屏"菜单（之后回 SelectDisplay）
     let displays = display_list(&info);
     let summary = displays
         .iter()
@@ -1342,6 +2254,58 @@ fn reader_loop(mut reader: LinkReader, shared: Arc<Shared>, pending: Vec<Vec<u8>
         if shared.stop() {
             break;
         }
+        // v2：recv_event 同时交付控制消息与媒体数据报（0x84 feedback）；
+        // v1 保持 recv_timeout 原路径，字节级行为不变。
+        if reader.is_v2() {
+            match reader.recv_event(&mut buf, READ_POLL) {
+                Ok(Some(LinkPacket::Control)) => {
+                    if let Some(st) = reader.udp_stats() {
+                        shared.set_udp_stats(st);
+                    }
+                    if shared.stop() {
+                        break;
+                    }
+                    handle_incoming(&buf, &shared);
+                }
+                Ok(Some(LinkPacket::Media(kind))) => {
+                    if let Some(st) = reader.udp_stats() {
+                        shared.set_udp_stats(st);
+                    }
+                    if kind == datagram::MEDIA_FEEDBACK {
+                        match decode_media_feedback(kind, &buf) {
+                            Ok(feedback) => shared.v2_on_feedback(&feedback),
+                            Err(e) => log::debug!("v2: 非法 MediaFeedback 丢弃：{e}"),
+                        }
+                    } else {
+                        // 主机侧不消费 0x81/0x82/0x83：v2 客户端只发 MediaFeedback。
+                        log::trace!("v2: 忽略入站媒体 kind=0x{kind:02x}");
+                    }
+                }
+                Ok(None) => {
+                    if let Some(st) = reader.udp_stats() {
+                        shared.set_udp_stats(st);
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    let kind = e.kind();
+                    let peer_closed = matches!(
+                        kind,
+                        std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::BrokenPipe
+                    );
+                    if peer_closed || shared.stop() {
+                        log::info!("客户端连接结束（{e}）");
+                    } else {
+                        log::warn!("v2 读取失败：{e}");
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
         match reader.recv_timeout(&mut buf, READ_POLL) {
             Ok(Some(n)) => {
                 if let Some(st) = reader.udp_stats() {
@@ -1394,6 +2358,10 @@ fn handle_incoming(payload: &[u8], shared: &Shared) {
         Message::RequestFull => {
             shared.request_full.store(true, Ordering::Relaxed);
             log::info!("客户端请求整帧");
+            // v2 没有 v1 的整帧块消息：等价语义是让编码器立刻出一个关键帧。
+            if shared.v2_media().is_some() {
+                shared.v2_request_keyframe(keyframe_reason::MANUAL, 0);
+            }
         }
         Message::Ping(p) => {
             let pong = Message::Pong(Pong { ts_ms: p.ts_ms }).encode();
@@ -1420,6 +2388,67 @@ fn handle_incoming(payload: &[u8], shared: &Shared) {
                 log::debug!("忽略 SelectWindow（本次会话未协商窗口模式）");
             }
         }
+        Message::ClientCaps(caps) => {
+            // v2 会话必须回 HostCaps；v1 会话保持原行为（忽略，不发任何字节）。
+            if shared.v2_media().is_some() {
+                if let Some(host) = shared.host_caps().copied() {
+                    match shared.send(&Message::HostCaps(host).encode()) {
+                        Ok(()) => log::debug!(
+                            "v2 迟到/重复 ClientCaps features=0x{:08x} → 重发 HostCaps",
+                            caps.features
+                        ),
+                        Err(e) => log::warn!("回 HostCaps 失败：{e}"),
+                    }
+                }
+            } else {
+                log::debug!("忽略 v1 会话的 ClientCaps features=0x{:08x}", caps.features);
+            }
+        }
+        Message::MediaCaps(caps) => {
+            // 正常协商已在 run() 完成；迟到/重复的声明只记日志。
+            shared.set_client_media_caps(caps);
+            log::debug!(
+                "v2: 忽略迟到的 MediaCaps features=0x{:08x} codec=0x{:04x}",
+                caps.features_ext,
+                caps.codec_mask_ext
+            );
+        }
+        Message::ContentHint(hint) => {
+            log::info!(
+                "v2 ContentHint：display={}Hz preferred_fps={} max_decode_fps={} flags=0x{:02x}",
+                hint.display_hz,
+                hint.preferred_fps,
+                hint.max_decode_fps,
+                hint.flags
+            );
+            shared.set_content_hint(Some(hint));
+        }
+        Message::KeyframeRequest(req) => {
+            if shared.v2_media().is_some() {
+                log::info!(
+                    "v2 客户端请求关键帧 reason={} base_frame_id={}",
+                    req.reason,
+                    req.base_frame_id
+                );
+                shared.v2_request_keyframe(req.reason, req.base_frame_id);
+            } else {
+                log::debug!("忽略 v1 会话的 KeyframeRequest");
+            }
+        }
+        Message::ClockSync(clock) => {
+            if shared.v2_media().is_some() {
+                respond_clock_sync(shared, &clock);
+            }
+        }
+        Message::MediaControl(control) => {
+            if shared.v2_media().is_some() {
+                log::info!(
+                    "v2 MediaControl kind={} value={}（本轮记录但不应用）",
+                    control.kind,
+                    control.value
+                );
+            }
+        }
         other => log::debug!("忽略消息 {other:?}"),
     }
 }
@@ -1443,12 +2472,7 @@ fn apply_input(ev: InputEvent) {
     log::debug!("输入注入 {ev:?}");
     match ev {
         InputEvent::MouseMove { x, y } => lrc_linux::send_mouse_move(x, y),
-        InputEvent::MouseButton {
-            button,
-            down,
-            x,
-            y,
-        } => {
+        InputEvent::MouseButton { button, down, x, y } => {
             lrc_linux::send_mouse_move(x, y);
             lrc_linux::send_mouse_button(x11_button(button), down);
         }
@@ -1852,10 +2876,7 @@ fn display_region(index: u8) -> Result<Option<lrc_linux::Region>, String> {
 }
 
 /// 纯函数版本：序号 → 显示器区域。
-fn region_of(
-    monitors: &[lrc_linux::MonitorInfo],
-    index: u8,
-) -> Result<lrc_linux::Region, String> {
+fn region_of(monitors: &[lrc_linux::MonitorInfo], index: u8) -> Result<lrc_linux::Region, String> {
     let slot = usize::from(index)
         .checked_sub(1)
         .ok_or_else(|| "0 是整屏，不是显示器".to_string())?;
@@ -1999,6 +3020,8 @@ struct VidJob {
     seq: u32,
     generation: u32,
     ts_ms: u32,
+    /// v2 MediaPacket.capture_ts_us（会话单调微秒）。
+    capture_us: u64,
 }
 
 struct VidPipe {
@@ -2047,7 +3070,7 @@ impl VideoPipe {
     }
 
     /// 把整帧交给编码线程（Arc 复用，不拷贝像素）。邮箱里已有的旧帧会被丢掉。
-    fn submit(&self, frame: Arc<lrc_linux::Frame>, seq: u32, generation: u32) {
+    fn submit(&self, frame: Arc<lrc_linux::Frame>, seq: u32, generation: u32, capture_us: u64) {
         {
             let mut slot = self.pipe.lock_slot();
             if slot.is_some() {
@@ -2058,6 +3081,7 @@ impl VideoPipe {
                 seq,
                 generation,
                 ts_ms: uptime_ms(),
+                capture_us,
             });
         }
         self.pipe.cv.notify_one();
@@ -2134,21 +3158,31 @@ fn start_video(
         log::info!("视频通道：--video off，只用块模式");
         return None;
     }
-    // 视频通道同样受能力协商门控（CAPABILITIES.md §3）：客户端没声明可解码就不启动编码器。
-    // auto：优先 hevc_nvenc（同画质码率更低），不可用再试 h264_nvenc。
-    let hevc = caps.supports_codec(codec_bits::HEVC);
-    let h264 = caps.supports_codec(codec_bits::H264);
-    let candidates: &[&str] = match args.video {
-        VidChoice::H264 if h264 => &["h264_nvenc"],
-        VidChoice::Auto if hevc && h264 => &["hevc_nvenc", "h264_nvenc"],
-        VidChoice::Auto if hevc => &["hevc_nvenc"],
-        VidChoice::Auto if h264 => &["h264_nvenc"],
-        _ => {
-            log::info!(
-                "视频通道按能力协商关闭（--video {}，客户端可解码 h264={h264} hevc={hevc}），块模式兜底",
-                args.video.label()
-            );
-            return None;
+    // v2：编码配置必须与 MediaCaps 协商结果一致（本轮 Host MediaCaps 只声明 H.264）；
+    // v1：auto 优先 hevc_nvenc（同画质码率更低），不可用再试 h264_nvenc；同时受能力
+    // 协商门控（CAPABILITIES.md §3）：客户端没声明可解码就不启动编码器。
+    let candidates: &[&str] = match shared
+        .v2_media()
+        .and_then(|m| m.negotiated.preferred_video_codec())
+    {
+        Some(VideoCodec::Hevc) => &["hevc_nvenc"],
+        Some(_) => &["h264_nvenc"],
+        None => {
+            let hevc = caps.supports_codec(codec_bits::HEVC);
+            let h264 = caps.supports_codec(codec_bits::H264);
+            match args.video {
+                VidChoice::H264 if h264 => &["h264_nvenc"],
+                VidChoice::Auto if hevc && h264 => &["hevc_nvenc", "h264_nvenc"],
+                VidChoice::Auto if hevc => &["hevc_nvenc"],
+                VidChoice::Auto if h264 => &["h264_nvenc"],
+                _ => {
+                    log::info!(
+                        "视频通道按能力协商关闭（--video {}，客户端可解码 h264={h264} hevc={hevc}），块模式兜底",
+                        args.video.label()
+                    );
+                    return None;
+                }
+            }
         }
     };
     let fps = args.video_max_fps.max(1);
@@ -2227,6 +3261,7 @@ fn video_encode_loop(
     shared: Arc<Shared>,
     codec: u8,
 ) {
+    let v2 = shared.v2_media().cloned();
     loop {
         let job = {
             let mut slot = pipe.lock_slot();
@@ -2249,7 +3284,12 @@ fn video_encode_loop(
         if job.generation != pipe.generation.load(Ordering::Relaxed) {
             continue;
         }
-        if pipe.keyframe_req.swap(false, Ordering::Relaxed) {
+        // v1：模式切换请求的 IDR；v2：另有读线程/CC 写入 shared 的 keyframe_req。
+        let mut want_key = pipe.keyframe_req.swap(false, Ordering::Relaxed);
+        if v2.is_some() {
+            want_key |= shared.v2_take_keyframe_request();
+        }
+        if want_key {
             if let Err(e) = encoder.request_keyframe() {
                 log::warn!("视频：请求 IDR 失败：{e}");
             }
@@ -2265,9 +3305,60 @@ fn video_encode_loop(
             }
         };
         let key = encoder.last_au_was_keyframe();
+        // 请求了关键帧但编码器这一帧没给（罕见）：把请求放回去，下一帧再试。
+        if want_key && !key && v2.is_some() {
+            shared.v2_request_keyframe(keyframe_reason::MANUAL, 0);
+        }
+        let mut anchor_sent = false;
         for au in aus {
             if job.generation != pipe.generation.load(Ordering::Relaxed) {
                 break;
+            }
+            if let Some(media) = v2.as_ref() {
+                // v2：AU 不再走 Message::VideoAu，而是编码成 1155B 分片的 MediaPacket 数据报。
+                if au.len() > MAX_MEDIA_FRAME as usize {
+                    log::warn!(
+                        "v2: 视频 AU 过大 {} > {}，丢弃并请求 IDR",
+                        au.len(),
+                        MAX_MEDIA_FRAME
+                    );
+                    shared.v2_request_keyframe(keyframe_reason::LOSS, 0);
+                    continue;
+                }
+                // ANCHOR 只在 anchor_req 被消费且本 AU 确实是关键帧时置真（§5.4/§6.4）。
+                let anchor = media.patching.load(Ordering::Acquire)
+                    && key
+                    && media.anchor_req.load(Ordering::Acquire)
+                    && !anchor_sent;
+                if media.patching.load(Ordering::Acquire) && !anchor {
+                    // 补丁模式下只允许 ANCHOR keyframe：普通 KEY/P 帧会把客户端基底推走，
+                    // 后续补丁的 base_frame_id 就对不上了（Windows 侧实测踩过）。
+                    log::debug!("v2: 补丁模式丢弃非 ANCHOR 视频 AU key={key}");
+                    continue;
+                }
+                match shared.v2_send_video_au(&au, key, anchor, job.capture_us, &job.frame) {
+                    Ok(frame_id) => {
+                        anchor_sent |= anchor;
+                        if anchor {
+                            media.anchor_req.store(false, Ordering::Release);
+                        }
+                        pipe.aus.fetch_add(1, Ordering::Relaxed);
+                        pipe.bytes.fetch_add(au.len() as u64, Ordering::Relaxed);
+                        log::debug!(
+                            "v2: 视频 AU frame_id={frame_id} key={key} anchor={anchor} {}B",
+                            au.len()
+                        );
+                    }
+                    Err(e) => {
+                        // 媒体发送失败只记日志，不 panic；锚点没发出去就把请求留着。
+                        log::warn!("v2: 发送视频媒体包失败：{e}");
+                        if anchor {
+                            media.anchor_req.store(true, Ordering::Release);
+                            media.keyframe_req.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
+                continue;
             }
             if au.len() > lrc_proto::message::MAX_VIDEO_AU {
                 log::warn!(
@@ -2338,6 +3429,16 @@ fn capture_loop(
     };
     // 视频通道（NVENC）：全屏运动内容走它，否则块模式 intra-only 会把链路打爆
     let mut video = start_video(args, out_w, out_h, Arc::clone(&shared), &caps);
+    // v2 媒体上下文（None = v1 会话；所有 v2 分支都不进入）。
+    let v2 = shared.v2_media().cloned();
+    if v2.is_some() && video.is_none() {
+        return Err("v2 会话需要可用的视频编码器（无法建立补丁基底），结束会话".to_string());
+    }
+    // 视频节拍：v1 用 --video-max-fps；v2 用协商帧率（≤ --video-max-fps）。
+    let video_fps = match v2.as_ref() {
+        Some(media) => u32::from(media.negotiated.max_fps.max(1)).min(args.video_max_fps.max(1)),
+        None => args.video_max_fps.max(1),
+    };
     let mut mode_switch = ModeSwitch::new(video.is_some());
     let mut total_video_dropped: u64 = 0;
     match video.as_ref() {
@@ -2346,15 +3447,36 @@ fn capture_loop(
             v.codec_name(),
             args.video.label()
         ),
-        None => log::info!("视频通道：不可用，只用块模式（--video {}）", args.video.label()),
+        None => log::info!(
+            "视频通道：不可用，只用块模式（--video {}）",
+            args.video.label()
+        ),
     }
-    let video_interval = Duration::from_secs_f64(1.0 / f64::from(args.video_max_fps.max(1)));
+    let video_interval = Duration::from_secs_f64(1.0 / f64::from(video_fps.max(1)));
     let mut video_gen: u32 = 0;
     let mut last_video_counters = (0u64, 0u64);
     let mut block_traffic = lrc_adapt::BlockTraffic::default();
     let frame_interval = Duration::from_secs_f64(1.0 / f64::from(args.fps.max(1)));
     let mut next_grab_at = Instant::now();
     let session_start = Instant::now();
+
+    // ---- v2 补丁/锚点/CC 状态（None = v1 会话） ----
+    let mut v2_state = v2.as_ref().map(|_media| {
+        let cc_enabled = path != link::PATH_TCP;
+        if cc_enabled {
+            log::info!("v2: CC 启用（UDP 路径；target/step 本轮只记日志，动态码率未接）");
+        } else {
+            log::info!(
+                "v2: TCP 路径按 §5.3 不启用拥塞控制（编码码率固定 {}kbps）",
+                args.video_bitrate / 1000
+            );
+        }
+        let mut st = V2CaptureState::new(cc_enabled);
+        shared.v2_set_patching(true);
+        st.begin_anchor(&shared);
+        log::info!("v2: 以补丁模式启动（首帧 KEY|ANCHOR keyframe 建立补丁基底；运动后切视频）");
+        st
+    });
 
     let mut seq: u32 = 0;
     let mut block_encoder = BlockEncoder::new();
@@ -2396,9 +3518,54 @@ fn capture_loop(
             break;
         }
 
+        // ---------- v2：CC 200ms 决策（只在 UDP + 视频模式；PATCH 不推进 step） ----------
+        if let (Some(media), Some(st)) = (v2.as_ref(), v2_state.as_mut()) {
+            if st.cc_enabled && !media.patching.load(Ordering::Acquire) {
+                let now_ms = shared.elapsed_ms() as i64;
+                if let Some(decision) = shared.v2_cc_tick(now_ms, shared.udp_rtt_ms()) {
+                    if decision.fec_pct != st.last_fec {
+                        st.last_fec = decision.fec_pct;
+                        shared.v2_set_fec_pct(decision.fec_pct);
+                        log::info!(
+                            "v2 CC: FEC 调整到 {}%（state={}）",
+                            decision.fec_pct,
+                            decision.state.label()
+                        );
+                    }
+                    if decision.target_bps != st.last_target_bps {
+                        st.last_target_bps = decision.target_bps;
+                        log::info!(
+                            "v2 CC: target={}kbps state={}（本轮只记日志，不重启编码器）",
+                            decision.target_bps / 1000,
+                            decision.state.label()
+                        );
+                    }
+                    if decision.step != st.last_step {
+                        st.last_step = decision.step;
+                        log::info!(
+                            "v2 CC: step={}（目标 {}x{}@{}；本轮不调编码分辨率）",
+                            decision.step,
+                            decision.width,
+                            decision.height,
+                            decision.fps
+                        );
+                    }
+                    if decision.request_idr {
+                        shared.v2_request_keyframe(keyframe_reason::MANUAL, 0);
+                    }
+                }
+            }
+        }
+
         // 客户端请求切换显示输出：重建采集器 → 更新区域原点 → 下一帧整帧重同步。
         // 状态更新顺序与 Windows 版一致：采集器、原点、尺寸、整帧标志，最后立刻取帧。
         if let Some(index) = shared.take_display_request() {
+            if v2.is_some() {
+                log::warn!(
+                    "v2 会话暂不支持运行中切换显示输出（#{index}：编码器/补丁基底绑定旧尺寸），结束会话（客户端会回退 v1）"
+                );
+                return Ok(());
+            }
             match display_region(index) {
                 Ok(region) => match lrc_linux::X11Capturer::new_with_region(info, region) {
                     Ok(fresh) => {
@@ -2408,7 +3575,9 @@ fn capture_loop(
                         origin_y = oy;
                         lrc_linux::set_pointer_origin(ox, oy);
                         let (w, h) = capturer.size();
-                        log::info!("已切换到显示输出 #{index}：{w}x{h}+{ox}+{oy}，下一帧整帧重同步");
+                        log::info!(
+                            "已切换到显示输出 #{index}：{w}x{h}+{ox}+{oy}，下一帧整帧重同步"
+                        );
                         // 视频编码器按旧尺寸建的：尺寸不一致就本会话禁用（与 Windows 版一致）
                         if let Some(v) = video.as_ref() {
                             let (vw, vh) = v.frame_size();
@@ -2514,10 +3683,7 @@ fn capture_loop(
             if elapsed >= Duration::from_secs(1) {
                 let d = elapsed.as_secs_f64().max(0.001);
                 // 视频通道累计（这一秒的增量）
-                let (vaus, vbytes) = video
-                    .as_ref()
-                    .map(|v| v.counters())
-                    .unwrap_or((0, 0));
+                let (vaus, vbytes) = video.as_ref().map(|v| v.counters()).unwrap_or((0, 0));
                 let dvaus = vaus.saturating_sub(last_video_counters.0);
                 let dvbytes = vbytes.saturating_sub(last_video_counters.1);
                 last_video_counters = (vaus, vbytes);
@@ -2532,9 +3698,10 @@ fn capture_loop(
                         total_video_dropped = d;
                     }
                 }
-                if mode_switch.mode() == VidMode::Video {
+                if v2.is_none() && mode_switch.mode() == VidMode::Video {
                     block_traffic.finish_video_interval(d, args.video_bitrate);
-                } else if mode_switch.available()
+                } else if v2.is_none()
+                    && mode_switch.available()
                     && block_traffic.should_enter_video(d, args.video_bitrate)
                 {
                     log::info!("分块增量持续超过视频码率阈值，切到视频模式并请求 IDR");
@@ -2545,9 +3712,17 @@ fn capture_loop(
                     mode_switch.force_video();
                     force_full = false;
                 }
+                let (v2_patches, v2_anchors, v2_fec) = match shared.v2_media() {
+                    Some(m) => (
+                        m.patches.load(Ordering::Relaxed),
+                        m.anchors.load(Ordering::Relaxed),
+                        m.fec_pct.load(Ordering::Relaxed),
+                    ),
+                    None => (0, 0, 0),
+                };
                 if args.stats {
-                println!(
-                    "t={:.1} fps={:.1} blocks={} sent_frames={} bytes={} kbps={:.1} idle_frames={} dropped={} sec_bytes={} cursor_msgs={} full_resends={} mode={} video_kbps={:.1} video_fps={:.1} video_drop={} video_avail={} level=0 stage=原生 scale=1.00 path={} udp_rtt={} udp_loss={} enc_us_max={}",
+                    println!(
+                    "t={:.1} fps={:.1} blocks={} sent_frames={} bytes={} kbps={:.1} idle_frames={} dropped={} sec_bytes={} cursor_msgs={} full_resends={} mode={} video_kbps={:.1} video_fps={:.1} video_drop={} video_avail={} level=0 stage=原生 scale=1.00 path={} udp_rtt={} udp_loss={} enc_us_max={} proto={} v2_patch={} anchors={} fec={}",
                     session_start.elapsed().as_secs_f64(),
                     sec.frames as f64 / d,
                     sec.blocks,
@@ -2567,9 +3742,13 @@ fn capture_loop(
                     path,
                     shared.udp_rtt_ms(),
                     shared.udp_loss_permille(),
-                    sec.encode_us_max
+                    sec.encode_us_max,
+                    shared.proto_version(),
+                    v2_patches,
+                    v2_anchors,
+                    v2_fec
                 );
-                let _ = std::io::stdout().flush();
+                    let _ = std::io::stdout().flush();
                 }
                 total.frames = total.frames.saturating_add(sec.frames);
                 total.blocks = total.blocks.saturating_add(sec.blocks);
@@ -2654,8 +3833,21 @@ fn capture_loop(
                 continue;
             }
         };
-        // 尺寸变化（分辨率/旋转）：重建网格
+        let grab_done = Instant::now();
+        let capture_ts_us = shared.elapsed_us();
+
+        // 尺寸变化（分辨率/旋转）：重建网格；v2 编码器/补丁基底绑定旧尺寸，直接结束会话。
         if (frame.width, frame.height) != cur_size {
+            if v2.is_some() {
+                log::warn!(
+                    "v2 会话运行中采集尺寸变化 {}x{} → {}x{}（编码器/补丁基底不一致），结束会话（客户端会回退 v1）",
+                    cur_size.0,
+                    cur_size.1,
+                    frame.width,
+                    frame.height
+                );
+                return Ok(());
+            }
             match Grid::new(BLOCK_SIZE, frame.width, frame.height) {
                 Some(g) => {
                     log::info!(
@@ -2678,8 +3870,8 @@ fn capture_loop(
             }
         }
 
-        // 流控：未确认字节太多就丢这一帧
-        if shared.ack_fresh() && shared.inflight_bytes() > MAX_INFLIGHT_BYTES {
+        // 流控：未确认字节太多就丢这一帧（v2 媒体不走 v1 可靠窗口，不做这条流控）
+        if v2.is_none() && shared.ack_fresh() && shared.inflight_bytes() > MAX_INFLIGHT_BYTES {
             sec.dropped += 1;
             force_full = true;
             next_grab_at = Instant::now() + frame_interval;
@@ -2688,7 +3880,137 @@ fn capture_loop(
         }
 
         let request_full = shared.request_full.swap(false, Ordering::Relaxed);
-        let send_full = force_full || !have_prev || request_full;
+        if request_full && v2.is_some() {
+            shared.v2_request_keyframe(keyframe_reason::MANUAL, 0);
+        }
+        // v2 补丁层不做 v1 的“整帧重发”：客户端已有锚点基底，只发变化 tile。
+        let send_full = v2.is_none() && (force_full || !have_prev || request_full);
+
+        // v2 补丁模式：ANCHOR 产出/确认门控。确认前只驱动编码器产 ANCHOR，绝不发补丁。
+        if let Some(st) = v2_state.as_mut() {
+            let applied = shared.v2_applied_frame_id();
+            if applied != st.last_applied {
+                st.last_applied = applied;
+                log::debug!("v2: feedback 应用进度 frame_id={applied}");
+            }
+            // 补丁态收到客户端关键帧请求：普通 keyframe 会被编码线程丢弃，必须转成新 ANCHOR。
+            if shared.v2_patching()
+                && !st.anchor_wait
+                && st.anchor_confirm.is_none()
+                && shared.v2_anchor_requested()
+            {
+                st.begin_anchor(&shared);
+                log::info!("v2: 补丁模式收到关键帧请求 → 请求新 ANCHOR");
+            }
+            if st.anchor_wait {
+                // 编码器已把 ANCHOR 发出来（base 前进）：用锚点画面刷新已知哈希，等确认。
+                let base = shared.v2_base_frame_id();
+                if base != 0 && base != st.base_seen {
+                    let mut refreshed = false;
+                    if let Some((fid, anchor_frame)) = shared.v2_take_anchor_frame() {
+                        if fid == base {
+                            refresh_hashes(
+                                &mut hashes,
+                                &anchor_frame.bgra,
+                                anchor_frame.stride,
+                                anchor_frame.width,
+                                anchor_frame.height,
+                                &grid,
+                            );
+                            refreshed = true;
+                        }
+                    }
+                    if !refreshed {
+                        // 极端情况：锚点画面没取到，用当前帧近似刷新基线（宁可漏一帧变化，
+                        // 也不要退化成整屏补丁/反复锚点）。
+                        refresh_hashes(
+                            &mut hashes,
+                            &frame.bgra,
+                            frame.stride,
+                            frame.width,
+                            frame.height,
+                            &grid,
+                        );
+                        log::debug!("v2: ANCHOR 画面缺失，用当前帧刷新基线哈希");
+                    }
+                    st.base_seen = base;
+                    st.anchor_wait = false;
+                    st.anchor_wait_start = None;
+                    st.anchor_sent_at = Some(Instant::now());
+                    st.anchor_confirm = Some(base);
+                    // 丢掉编码器邮箱里剩下的旧世代帧，避免 P 帧推进客户端基底。
+                    if let Some(v) = video.as_ref() {
+                        video_gen = v.new_generation();
+                    }
+                    have_prev = true;
+                    force_full = false;
+                    log::info!("v2: ANCHOR frame_id={base} 已发出，等待 feedback 确认后开始补丁");
+                    next_grab_at = grab_done + frame_interval;
+                    continue;
+                }
+                // 编码器还没产出 ANCHOR：持续提交整帧驱动它（单槽邮箱，不排队）。
+                if let Some(v) = video.as_ref() {
+                    if v.is_broken() || v.send_failed() {
+                        log::warn!(
+                            "v2: 视频编码器失效，无法建立 ANCHOR，结束会话（客户端会回退 v1）"
+                        );
+                        return Ok(());
+                    }
+                    if Instant::now() >= st.next_drive {
+                        v.submit(Arc::new(frame), seq, video_gen, capture_ts_us);
+                        seq = seq.wrapping_add(1);
+                        sec.frames += 1;
+                        st.next_drive = Instant::now() + video_interval;
+                    }
+                }
+                let too_long = st
+                    .anchor_wait_start
+                    .map(|start| start.elapsed() >= V2_ANCHOR_PRODUCE_TIMEOUT)
+                    .unwrap_or(false);
+                if too_long {
+                    log::warn!(
+                        "v2: ANCHOR {}s 未产出（编码器未响应关键帧请求），结束会话（客户端会回退 v1）",
+                        V2_ANCHOR_PRODUCE_TIMEOUT.as_secs()
+                    );
+                    return Ok(());
+                }
+                next_grab_at = grab_done + video_interval;
+                continue;
+            }
+            if let Some(fid) = st.anchor_confirm {
+                let confirmed =
+                    applied != 0 && frame_id_cmp(applied, fid) != std::cmp::Ordering::Less;
+                if confirmed {
+                    st.anchor_confirm = None;
+                    st.anchor_sent_at = None;
+                    st.patch_start_at = Instant::now() + V2_PATCH_START_DELAY;
+                    log::info!(
+                        "v2: ANCHOR frame_id={fid} 已确认，{}ms 后开始补丁",
+                        V2_PATCH_START_DELAY.as_millis()
+                    );
+                } else {
+                    let timed_out = st
+                        .anchor_sent_at
+                        .map(|sent| sent.elapsed() >= V2_ANCHOR_CONFIRM_TIMEOUT)
+                        .unwrap_or(false);
+                    if timed_out {
+                        log::warn!(
+                            "v2: ANCHOR frame_id={fid} {:.1}s 未确认，先按已发送基底继续补丁（客户端基底不匹配时会请求关键帧）",
+                            V2_ANCHOR_CONFIRM_TIMEOUT.as_secs_f64()
+                        );
+                        st.anchor_confirm = None;
+                        st.anchor_sent_at = None;
+                        st.patch_start_at = Instant::now();
+                    }
+                }
+                next_grab_at = grab_done + frame_interval;
+                continue;
+            }
+            if Instant::now() < st.patch_start_at {
+                next_grab_at = grab_done + frame_interval;
+                continue;
+            }
+        }
 
         // 全网格哈希 + 差分（Linux 只能全扫）
         changed.clear();
@@ -2729,21 +4051,45 @@ fn capture_loop(
                             VID_ENTER_RATIO
                         );
                         video_gen = v.new_generation();
-                        // 新世代第一帧必须是 IDR，客户端才能立刻接上
-                        v.request_keyframe();
+                        if let Some(st) = v2_state.as_mut() {
+                            // v2：普通 keyframe（非 ANCHOR）让客户端进入 VIDEO；补丁门控作废。
+                            shared.v2_set_patching(false);
+                            shared.v2_clear_anchor_request();
+                            shared.v2_request_keyframe(keyframe_reason::MODE_SWITCH, 0);
+                            st.anchor_wait = false;
+                            st.anchor_confirm = None;
+                            st.anchor_sent_at = None;
+                            st.anchor_wait_start = None;
+                            st.patch_start_at = Instant::now();
+                            log::info!("v2: 进入视频模式（补丁层暂停，普通 keyframe 驱动）");
+                        } else {
+                            // 新世代第一帧必须是 IDR，客户端才能立刻接上
+                            v.request_keyframe();
+                        }
                         // 视频模式不发块帧，这个标志会一直挂着并让判定器误判"整帧重发"，
                         // 必须在切进来的这一刻清掉，否则永远切不回块模式。
                         force_full = false;
                     }
                 }
                 VidMode::Blocks => {
-                    log::info!("切回块模式（运动消退），发一整帧干净画面");
-                    if let Some(v) = video.as_ref() {
-                        video_gen = v.new_generation();
+                    if let Some(st) = v2_state.as_mut() {
+                        log::info!("v2: 切回块模式（运动消退）→ 请求 ANCHOR keyframe 作为补丁基底");
+                        if let Some(v) = video.as_ref() {
+                            video_gen = v.new_generation();
+                        }
+                        shared.v2_set_patching(true);
+                        st.begin_anchor(&shared);
+                        have_prev = false;
+                        force_full = true;
+                    } else {
+                        log::info!("切回块模式（运动消退），发一整帧干净画面");
+                        if let Some(v) = video.as_ref() {
+                            video_gen = v.new_generation();
+                        }
+                        // 回块模式：客户端需要一张完整底图
+                        force_full = true;
+                        have_prev = false;
                     }
-                    // 回块模式：客户端需要一张完整底图
-                    force_full = true;
-                    have_prev = false;
                 }
             }
         }
@@ -2753,6 +4099,16 @@ fn capture_loop(
             match video.as_mut() {
                 Some(v) if !v.is_broken() && !v.send_failed() => {
                     if frame.width != v.frame_size().0 || frame.height != v.frame_size().1 {
+                        if v2.is_some() {
+                            log::warn!(
+                                "v2: 画面尺寸变了（{}x{} != 编码器 {}x{}），编码器/补丁基底失效，结束会话（客户端会回退 v1）",
+                                frame.width,
+                                frame.height,
+                                v.frame_size().0,
+                                v.frame_size().1
+                            );
+                            return Ok(());
+                        }
                         log::warn!(
                             "画面尺寸变了（{}x{} != 编码器 {}x{}），回块模式",
                             frame.width,
@@ -2775,12 +4131,18 @@ fn capture_loop(
                         }
                     }
                     have_prev = true;
-                    v.submit(Arc::new(frame), seq, video_gen);
+                    v.submit(Arc::new(frame), seq, video_gen, capture_ts_us);
                     sec.frames += 1;
                     next_grab_at = next_capture_at(scheduled_grab, now, video_interval);
                     continue;
                 }
                 _ => {
+                    if v2.is_some() {
+                        log::warn!(
+                            "v2: 视频编码器失效，无法继续视频/锚点，结束会话（客户端会回退 v1）"
+                        );
+                        return Ok(());
+                    }
                     // 编码器挂了：永久回块模式
                     log::warn!("视频通道不可用，永久回块模式");
                     mode_switch.disable();
@@ -2817,6 +4179,67 @@ fn capture_loop(
         sec.encode_us_sum = sec.encode_us_sum.saturating_add(encode_us);
         if used == 0 {
             log::warn!("本帧变化块全部编码失败，跳过");
+            continue;
+        }
+
+        // v2：块模式 = 补丁层。把本帧变化块的已编码数据打成补丁 blob（0x82），不发 v1 VideoFrame。
+        if let Some(st) = v2_state.as_mut() {
+            let base = shared.v2_base_frame_id();
+            if base == 0 {
+                log::warn!("v2: 补丁基底 base_frame_id=0，先请求 ANCHOR");
+                st.begin_anchor(&shared);
+                next_grab_at = grab_done + video_interval;
+                continue;
+            }
+            if st.anchor_wait || st.anchor_confirm.is_some() {
+                // 上面的 ANCHOR 门控已经 continue；这里保底，确认前不发补丁。
+                next_grab_at = grab_done + frame_interval;
+                continue;
+            }
+            let tiles = patch_tiles_from_blocks(blocks, &grid, (frame.width, frame.height));
+            let blob = match encode_patch_blob(&tiles) {
+                Ok(blob) => blob,
+                Err(e) => {
+                    log::warn!("v2: 补丁 blob 编码失败（{e}），放弃本轮并请求 ANCHOR");
+                    st.begin_anchor(&shared);
+                    next_grab_at = grab_done + video_interval;
+                    continue;
+                }
+            };
+            if blob.len() > MAX_MEDIA_FRAME as usize {
+                log::warn!(
+                    "v2: 补丁 {}B > {}B（单帧上限），放弃本轮并请求 ANCHOR",
+                    blob.len(),
+                    MAX_MEDIA_FRAME
+                );
+                st.begin_anchor(&shared);
+                next_grab_at = grab_done + video_interval;
+                continue;
+            }
+            match shared.v2_send_patch(&blob, base, capture_ts_us) {
+                Ok(frame_id) => {
+                    // 只有真正发出去，才把“客户端已知状态”推进到当前（零变化零发送）。
+                    for block in blocks {
+                        if let Some(h) = hashes.get_mut(block.idx as usize) {
+                            *h = block.hash;
+                        }
+                    }
+                    have_prev = true;
+                    force_full = false;
+                    sec.frames += 1;
+                    sec.blocks += used as u64;
+                    sec.bytes += blob.len() as u64;
+                    log::debug!(
+                        "v2 补丁 frame_id={frame_id} base={base} tiles={used} blob={}B",
+                        blob.len()
+                    );
+                }
+                Err(e) => {
+                    // 发送失败只记日志：不推进 hashes，下一帧会重新检测到这些变化并重试。
+                    log::warn!("v2: 发送补丁失败：{e}");
+                }
+            }
+            next_grab_at = grab_done + frame_interval;
             continue;
         }
 
@@ -2912,6 +4335,9 @@ fn capture_loop(
         total.full_resends,
         path
     );
+    if let Some(summary) = shared.v2_summary() {
+        log::info!("v2 媒体统计：{summary}");
+    }
     Ok(())
 }
 
@@ -2942,7 +4368,7 @@ mod tests {
     #[test]
     fn local_caps_gate_video_and_never_claim_window_mode() {
         let auto = parse_args(argv(&["--password", "1"])).expect("parse");
-        let caps = local_caps(&auto);
+        let caps = local_caps(&auto, false);
         assert!(caps.supports(feature_bits::VIDEO_H264));
         assert!(caps.supports(feature_bits::VIDEO_HEVC));
         // 窗口模式已实现；音频仍未接。
@@ -2950,7 +4376,7 @@ mod tests {
         assert!(!caps.supports(feature_bits::AUDIO_OPUS));
 
         let off = parse_args(argv(&["--password", "1", "--video", "off"])).expect("parse");
-        assert_eq!(local_caps(&off).codec_mask & codec_bits::H264, 0);
+        assert_eq!(local_caps(&off, false).codec_mask & codec_bits::H264, 0);
 
         // 客户端只声明 H.264：交集里没有 HEVC，编码器回落到 H.264。
         let peer = Caps {
@@ -2958,19 +4384,36 @@ mod tests {
             codec_mask: codec_bits::H264,
             ..Caps::default()
         };
-        let n = NegotiatedCaps::intersect(local_caps(&auto), peer);
+        let n = NegotiatedCaps::intersect(local_caps(&auto, false), peer);
         assert!(n.supports_codec(codec_bits::H264));
         assert!(!n.supports_codec(codec_bits::HEVC));
 
         // 老客户端不发 ClientCaps：按 legacy 交集，视频必须关闭。
-        let legacy = NegotiatedCaps::intersect(local_caps(&auto), legacy_peer_caps());
+        let legacy = NegotiatedCaps::intersect(local_caps(&auto, false), legacy_peer_caps());
         assert_eq!(legacy.preferred_video_codec(), 0);
+    }
+    /// v1 上报必须与 yanfa2-base 逐字段一致；v2 才切换到 v2 媒体声明（不声明窗口模式/HEVC）。
+    #[test]
+    fn local_caps_keeps_v1_wire_values_and_splits_v2() {
+        let args = parse_args(argv(&["--password", "1"])).expect("parse");
+        // v1：窗口模式 + HEVC + --fps 原值（30），与 yanfa2-base 的 local_caps 完全相同。
+        let v1 = local_caps(&args, false);
+        assert!(v1.supports(feature_bits::WINDOW_MODE));
+        assert!(v1.supports(feature_bits::VIDEO_HEVC));
+        assert_eq!(v1.max_fps, 30);
+        // v2：H.264 + 补丁层/剪贴板，不声明窗口模式与 HEVC，max_fps≥60（spec §5.1）。
+        let v2 = local_caps(&args, true);
+        assert!(!v2.supports(feature_bits::WINDOW_MODE));
+        assert!(!v2.supports(feature_bits::VIDEO_HEVC));
+        assert!(v2.supports(feature_bits::VIDEO_H264));
+        assert!(v2.supports(feature_bits::CLIPBOARD));
+        assert_eq!(v2.max_fps, 60);
     }
 
     #[test]
     fn legacy_peer_still_gets_blocks_and_keyboard() {
         let args = parse_args(argv(&["--password", "1"])).expect("parse");
-        let n = NegotiatedCaps::intersect(local_caps(&args), legacy_peer_caps());
+        let n = NegotiatedCaps::intersect(local_caps(&args, false), legacy_peer_caps());
         assert!(n.block_mode());
         assert!(n.supports(feature_bits::KEYBOARD));
         assert!(!n.window_mode());
@@ -3333,5 +4776,305 @@ mod tests {
         let b = make_nonce(2);
         assert_ne!(a, b);
         assert_eq!(a.len(), NONCE_LEN);
+    }
+
+    // ---------------------------------------------------------- v2 媒体纯函数
+
+    #[test]
+    fn v2_host_media_caps_follows_cli() {
+        let a = parse_args(argv(&[
+            "--password",
+            "1",
+            "--video-max-fps",
+            "60",
+            "--video-bitrate",
+            "4000000",
+        ]))
+        .expect("parse");
+        let caps = host_media_caps(1920, 1080, &a);
+        assert_eq!((caps.max_width, caps.max_height), (1920, 1080));
+        assert_eq!(caps.max_fps, 60);
+        assert_eq!(caps.max_bitrate_kbps, 4000);
+        assert_eq!(caps.fec_max_pct, 30);
+        assert_eq!(caps.max_refresh_hz, 60);
+        assert!(caps.patch_layer_ok(), "host 必须声明补丁层 + 块编码");
+        // 低帧率配置原样上报（协商阶段会 min 客户端/ContentHint）。
+        let slow = parse_args(argv(&["--password", "1", "--video-max-fps", "30"])).expect("parse");
+        assert_eq!(host_media_caps(640, 480, &slow).max_fps, 30);
+    }
+
+    #[test]
+    fn v2_negotiation_requires_video_and_patch_layer() {
+        let host = MediaCaps::v2_host_default(1920, 1080);
+        let client = MediaCaps::v2_client_default();
+        let hint = ContentHint::v2_default(60, 60);
+        let media = NegotiatedMedia::negotiate(&host, &client, 0, Some(&hint))
+            .expect("v2 默认能力应可协商");
+        check_v2_negotiated(&media).expect("H.264 + 补丁层应通过启动判定");
+        assert_eq!(media.preferred_video_codec(), Some(VideoCodec::H264));
+        assert_eq!(media.max_fps, 60);
+
+        // 客户端没声明 PATCH_LAYER → 不能启动 v2 媒体。
+        let mut no_patch = client;
+        no_patch.features_ext &= !lrc_proto::media::media_feature::PATCH_LAYER;
+        assert!(NegotiatedMedia::negotiate(&host, &no_patch, 0, None).is_none());
+
+        // ContentHint 的 max_decode_fps 参与帧率上限。
+        let hint30 = ContentHint::v2_default(60, 30);
+        let media30 = NegotiatedMedia::negotiate(&host, &client, 0, Some(&hint30)).expect("hint30");
+        assert_eq!(media30.max_fps, 30);
+    }
+
+    #[test]
+    fn v2_feedback_decode_accepts_udp_and_tcp_framing() {
+        let feedback = MediaFeedback {
+            flags: 0,
+            feedback_seq: 7,
+            media_id: 0x0102_0304,
+            frame_id: 42,
+            highest_seen: 44,
+            recv_bytes: 1234,
+            recv_bitrate_bps: 4_000_000,
+            delay_gradient_us: -500,
+            loss_permille: 3,
+            fec_recovered: 0,
+            decode_ms: 4,
+            present_ms: 1,
+            display_hz: 60,
+            target_fps: 60,
+            fec_observed_pct: 10,
+            late_drop: 0,
+        };
+        let wire = feedback.encode().expect("encode");
+        assert_eq!(wire.len(), MediaFeedback::WIRE_LEN);
+        // UDP：recv_event 交出的数据报含首字节 kind。
+        assert_eq!(
+            decode_media_feedback(wire[0], &wire).expect("udp"),
+            feedback
+        );
+        // TCP：v2 framing 的 peel 已剥掉 kind，只剩 49B payload。
+        assert_eq!(
+            decode_media_feedback(wire[0], &wire[1..]).expect("tcp"),
+            feedback
+        );
+        assert!(decode_media_feedback(wire[0], &wire[..10]).is_err());
+    }
+
+    #[test]
+    fn v2_patch_tiles_reuse_block_encoding() {
+        // 2x2 网格，最后一块是 64x56 的边缘块：验证 grid.block_rect 的尺寸被正确带进 blob。
+        let grid = Grid::new(BLOCK_SIZE, 128, 120).expect("grid");
+        let stride = 128 * 4;
+        let bgra = vec![7u8; stride * 120];
+        let opts = lrc_codec::Options::default();
+        let mut blocks = Vec::new();
+        for idx in [0u32, 3u32] {
+            let rect = grid.block_rect(idx, 128, 120).expect("rect");
+            let offset = pixel_offset(&rect, stride).expect("offset");
+            let mut data = Vec::new();
+            let codec =
+                lrc_codec::encode_block(&bgra[offset..], stride, rect.w, rect.h, &opts, &mut data)
+                    .expect("encode block");
+            blocks.push(EncodedBlock {
+                idx,
+                codec,
+                hash: u64::from(idx) + 1,
+                data,
+            });
+        }
+        let tiles = patch_tiles_from_blocks(&blocks, &grid, (128, 120));
+        assert_eq!(tiles.len(), 2);
+        assert_eq!(
+            (tiles[0].idx, u32::from(tiles[0].w), u32::from(tiles[0].h)),
+            (0, 64, 64)
+        );
+        assert_eq!(
+            (tiles[1].idx, u32::from(tiles[1].w), u32::from(tiles[1].h)),
+            (3, 64, 56)
+        );
+        let blob = encode_patch_blob(&tiles).expect("patch blob");
+        assert!(blob.len() > 2);
+        // 零变化 → 空 tile 列表（零发送）。
+        assert!(patch_tiles_from_blocks(&[], &grid, (128, 120)).is_empty());
+    }
+
+    #[test]
+    fn v2_anchor_hash_refresh_matches_full_scan() {
+        let grid = Grid::new(BLOCK_SIZE, 128, 64).expect("grid");
+        let stride = 128 * 4;
+        let bgra = vec![0u8; stride * 64];
+        let mut hashes = vec![0u64; grid.count() as usize];
+        refresh_hashes(&mut hashes, &bgra, stride, 128, 64, &grid);
+        for idx in 0..grid.count() {
+            let rect = grid.block_rect(idx, 128, 64).expect("rect");
+            let offset = pixel_offset(&rect, stride).expect("offset");
+            assert_eq!(
+                hashes[idx as usize],
+                hash_block(&bgra[offset..], stride, rect.w, rect.h)
+            );
+        }
+    }
+
+    /// 端到端（无采集/编码器）：Shared → TCP v2 framing → 对端 LinkReader 能读出
+    /// MediaPacket（0x81 视频 / 0x82 补丁），且 frame_id/base_frame_id 正确。
+    #[test]
+    fn v2_video_and_patch_datagrams_roundtrip_over_tcp_link() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client = std::net::TcpStream::connect(addr).expect("connect");
+        let (stream, _) = listener.accept().expect("accept");
+        let conn = lrc_transport::Conn::from_tcp(stream).expect("conn");
+        let (mut host_writer, _host_reader) = link::from_tcp(conn).expect("split host");
+        host_writer.enter_v2();
+        let conn = lrc_transport::Conn::from_tcp(client).expect("conn client");
+        let (_client_writer, mut client_reader) = link::from_tcp(conn).expect("split client");
+        client_reader.enter_v2();
+
+        let shared = Shared::new(host_writer);
+        shared.set_proto_version(2);
+        let media = NegotiatedMedia::negotiate(
+            &MediaCaps::v2_host_default(320, 240),
+            &MediaCaps::v2_client_default(),
+            0,
+            None,
+        )
+        .expect("media");
+        shared.set_v2_media(Arc::new(V2Media::new(media, 0x0102_0304, (320, 240))));
+        shared.v2_set_patching(false);
+
+        let frame = Arc::new(lrc_linux::Frame {
+            width: 320,
+            height: 240,
+            stride: 320 * 4,
+            bgra: vec![0u8; 320 * 4 * 240],
+            ts_ms: 0,
+        });
+        let video_id = shared
+            .v2_send_video_au(&[0u8; 32], true, false, 111, &frame)
+            .expect("send video au");
+        assert!(video_id > 0);
+
+        let mut buf = Vec::new();
+        let mut video_packet = None;
+        for _ in 0..8 {
+            match client_reader
+                .recv_event(&mut buf, Duration::from_secs(2))
+                .expect("recv video")
+            {
+                Some(LinkPacket::Media(kind)) => {
+                    assert_eq!(kind, datagram::MEDIA_VIDEO);
+                    let packet =
+                        lrc_proto::media::MediaPacket::decode(&buf).expect("decode media packet");
+                    assert_eq!(packet.media_id, 0x0102_0304);
+                    assert_eq!(packet.frame_id, video_id);
+                    assert!(packet.is_key());
+                    video_packet = Some(());
+                    break;
+                }
+                Some(LinkPacket::Control) => continue,
+                None => break,
+            }
+        }
+        assert!(video_packet.is_some(), "应能读出视频 MediaPacket");
+
+        let blob = lrc_proto::media::encode_patch_blob(&[]).expect("patch blob");
+        let patch_id = shared
+            .v2_send_patch(&blob, video_id, 222)
+            .expect("send patch");
+        assert!(patch_id > video_id);
+        let mut got_patch = false;
+        for _ in 0..8 {
+            match client_reader
+                .recv_event(&mut buf, Duration::from_secs(2))
+                .expect("recv patch")
+            {
+                Some(LinkPacket::Media(kind)) => {
+                    assert_eq!(kind, datagram::MEDIA_PATCH);
+                    let packet =
+                        lrc_proto::media::MediaPacket::decode(&buf).expect("decode patch packet");
+                    assert_eq!(packet.base_frame_id, video_id);
+                    assert_eq!(packet.frame_id, patch_id);
+                    assert!(!packet.is_key());
+                    got_patch = true;
+                    break;
+                }
+                Some(LinkPacket::Control) => continue,
+                None => break,
+            }
+        }
+        assert!(got_patch, "应能读出补丁 MediaPacket");
+    }
+
+    /// v2 握手顺序（与真实 lrc-client 一致）：客户端切 v2 后连发
+    /// ClientCaps → MediaCaps → ContentHint；host 立刻回 Host MediaCaps、
+    /// 收到 ClientCaps 后回 HostCaps，并最终协商出 H.264 + 补丁层。
+    #[test]
+    fn v2_caps_exchange_matches_client_order() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let args = parse_args(argv(&["--password", "1"])).expect("parse");
+
+        let client = std::thread::spawn(move || {
+            let stream = std::net::TcpStream::connect(addr).expect("connect");
+            let conn = lrc_transport::Conn::from_tcp(stream).expect("conn");
+            let (mut writer, mut reader) = link::from_tcp(conn).expect("split");
+            writer.enter_v2();
+            reader.enter_v2();
+            let our_caps = Caps {
+                features: feature_bits::MULTI_DISPLAY | feature_bits::KEYBOARD,
+                max_fps: 60,
+                max_block_size: BLOCK_SIZE,
+                codec_mask: codec_bits::BLOCKS | codec_bits::H264,
+                audio_mask: 0,
+            };
+            writer
+                .send(&Message::ClientCaps(our_caps).encode())
+                .expect("send ClientCaps");
+            writer
+                .send(&Message::MediaCaps(MediaCaps::v2_client_default()).encode())
+                .expect("send MediaCaps");
+            writer
+                .send(&Message::ContentHint(ContentHint::v2_default(60, 60)).encode())
+                .expect("send ContentHint");
+
+            let mut buf = Vec::new();
+            let mut got_host_caps = false;
+            let mut got_host_media = false;
+            while !(got_host_caps && got_host_media) {
+                match reader
+                    .recv_event(&mut buf, Duration::from_secs(2))
+                    .expect("client recv")
+                {
+                    Some(LinkPacket::Control) => match Message::decode(&buf).expect("decode") {
+                        Message::HostCaps(caps) => {
+                            assert_eq!(caps.max_fps, 60, "v2 的 v1 Caps 必须报 ≥60fps");
+                            got_host_caps = true;
+                        }
+                        Message::MediaCaps(caps) => {
+                            assert_eq!(caps.max_width, 320);
+                            assert_eq!(caps.max_height, 240);
+                            got_host_media = true;
+                        }
+                        other => panic!("握手窗口收到意外消息 {other:?}"),
+                    },
+                    other => panic!("握手窗口收到意外事件 {other:?}"),
+                }
+            }
+        });
+
+        let (stream, _) = listener.accept().expect("accept");
+        let conn = lrc_transport::Conn::from_tcp(stream).expect("conn");
+        let (mut writer, mut reader) = link::from_tcp(conn).expect("split");
+        writer.enter_v2();
+        reader.enter_v2();
+        let shared = Shared::new(writer);
+        shared.set_host_caps(local_caps(&args, true));
+        let mut pending: Vec<Vec<u8>> = Vec::new();
+        let media = exchange_v2_media_caps(&mut reader, &shared, &mut pending, 320, 240, &args)
+            .expect("v2 能力交换");
+        assert_eq!(media.preferred_video_codec(), Some(VideoCodec::H264));
+        assert!(media.patch_layer());
+        assert!(pending.is_empty(), "握手消息都应被消费");
+        client.join().expect("client thread");
     }
 }

@@ -1,8 +1,13 @@
-//! host 侧 v2 实时媒体的纯逻辑层（spec/REALTIME-MEDIA.md §4.2、§6.2–§6.5、§8.3）。
+//! v2 实时媒体的纯逻辑层（spec/REALTIME-MEDIA.md §4.2、§6.2–§6.5、§8.3）。
 //!
-//! 这一层不碰网络 / GPU / Windows API / 线程：时间全部由调用方注入（`now_ms`），
+//! 这一层不碰网络 / GPU / 平台 API / 线程：时间全部由调用方注入（`now_ms`），
 //! 采集数据以 BGRA 视图传入，便于在单测里复现状态机、补丁层与发送准备行为。
-//! 后续会话接入时按各模块的公开方法接线。
+//!
+//! 被 Windows host（`lrc-host`）与 Linux host（`lrc-linux`）共用：
+//! - [`classify`]：内容分类（motion/text/video）
+//! - [`patch`]：脏 tile 跟踪与补丁编码
+//! - [`pipeline`]：§4.2 模式状态机
+//! - [`sender`]：帧→MediaPacket/FEC 数据报
 #![allow(dead_code)] // 纯逻辑层尚未接入 session，保留完整接口供后续集成。
 
 pub mod classify;

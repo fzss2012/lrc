@@ -506,6 +506,7 @@ dependencies = [
  "lrc-capture",
  "lrc-clipboard",
  "lrc-codec",
+ "lrc-media",
  "lrc-proto",
  "lrc-relay",
  "lrc-transport",
@@ -526,6 +527,7 @@ dependencies = [
  "log",
  "lrc-adapt",
  "lrc-codec",
+ "lrc-media",
  "lrc-proto",
  "lrc-relay",
  "lrc-transport",
@@ -535,6 +537,14 @@ dependencies = [
  "sha2",
  "thiserror",
  "x11rb",
+]
+
+[[package]]
+name = "lrc-media"
+version = "0.2.0-rc.1"
+dependencies = [
+ "lrc-codec",
+ "lrc-proto",
 ]
 
 [[package]]
