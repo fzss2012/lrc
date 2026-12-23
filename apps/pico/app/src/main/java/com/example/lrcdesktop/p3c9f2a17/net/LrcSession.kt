@@ -3,6 +3,8 @@ package com.example.lrcdesktop.p3c9f2a17.net
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.EOFException
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicBoolean
@@ -59,6 +61,7 @@ class LrcSession(
     /** 测试注入：跳过打洞，直接使用给定链路；生产为 null。 */
     private val linkFactory: (() -> Link)? = null,
     private val dispatcher: SessionDispatcher = AndroidMainDispatcher(),
+    private val syncClipboard: Boolean = false,
 ) {
     interface Listener {
         fun onStatus(text: String)
@@ -125,6 +128,12 @@ class LrcSession(
     @Volatile
     private var hostViewOnly = false
 
+    private data class PendingText(val id: Long, val result: CompletableDeferred<Int>)
+
+    @Volatile
+    private var pendingText: PendingText? = null
+    private var lastTextId = 0L
+
     /** 等待 CAPTURE_RECT 的窗口 id；null = 没有待确认的切换请求。 */
     @Volatile
     private var pendingWindowSelect: Long? = null
@@ -156,6 +165,7 @@ class LrcSession(
 
     fun stop() {
         running = false
+        pendingText?.result?.complete(TextStatus.UNCERTAIN)
         main.remove(windowCapabilityCheck)
         h264?.close()
         h264 = null
@@ -187,10 +197,32 @@ class LrcSession(
         }
     }
 
+    /** 主线程一次只提交一份草稿。超时后的迟到回执不能清空下一份草稿。 */
+    suspend fun commitText(windowId: Long, text: String, submit: Boolean): Int {
+        if (!Proto.validText(text, windowId, submit)) return TextStatus.INVALID
+        val current = link ?: return TextStatus.UNAVAILABLE
+        if (!running || hostViewOnly || hostCaps?.supports(FeatureBits.TEXT_COMMIT) != true ||
+            pendingWindowSelect != null || pendingText != null || lastTextId == 0xffffffffL
+        ) return TextStatus.UNAVAILABLE
+        val request = PendingText(++lastTextId, CompletableDeferred())
+        pendingText = request
+        try {
+            val payload = Proto.textCommit(request.id, windowId, submit, text)
+            try {
+                current.sendMessage(payload)
+            } catch (_: Exception) {
+                return TextStatus.UNCERTAIN
+            }
+            return withTimeoutOrNull(5_000L) { request.result.await() } ?: TextStatus.UNCERTAIN
+        } finally {
+            pendingText = null
+        }
+    }
+
     /** 把本机剪贴板推给对端（对端声明 CLIPBOARD 能力时才发）。 */
     fun sendClipboard(text: String) {
         val caps = hostCaps
-        if (caps != null && !caps.supports(FeatureBits.CLIPBOARD)) return
+        if (!syncClipboard || caps?.supports(FeatureBits.CLIPBOARD) != true) return
         if (hostViewOnly) return
         if (text.isEmpty()) return
         send(Proto.clipboardText(text))
@@ -201,8 +233,10 @@ class LrcSession(
     /** 切换采集窗口；0 = 整桌面，0xFFFFFFFF = 刷新列表（窗口模式规范 §5.3）。 */
     fun selectWindow(id: Long) {
         if (link == null) return
-        pendingWindowSelect = id
-        pendingWindowSinceNs = System.nanoTime()
+        if (id != WindowTopic.REFRESH) {
+            pendingWindowSinceNs = System.nanoTime()
+            pendingWindowSelect = id
+        }
         send(Proto.selectWindow(id))
     }
 
@@ -243,7 +277,7 @@ class LrcSession(
             main.post(Runnable { listener.onConnected(hello, l.path) })
             // 能力协商（CAPABILITIES.md §3）：鉴权成功后先声明本端能力。
             // Phase 1 起声明 H.264 视频（桌面模式硬解）；音频仍不声明。
-            l.sendMessage(Proto.clientCaps(Proto.mobileControllerCaps()))
+            l.sendMessage(Proto.clientCaps(Proto.mobileControllerCaps(clipboard = syncClipboard)))
             l.sendMessage(Proto.requestFull())
             // 首帧率提示：桌面模式 60 会由对端 --fps 钳制，窗口模式下这是目标 60 fps
             l.sendMessage(Proto.frameRate(initialFrameRate))
@@ -260,6 +294,7 @@ class LrcSession(
             Log.w("lrc", "session ended: " + reason, e)
         } finally {
             running = false
+            pendingText?.result?.complete(TextStatus.UNCERTAIN)
             main.remove(windowCapabilityCheck)
             closeQuietly()
             main.post(Runnable { listener.onDisconnected(reason) })
@@ -314,8 +349,8 @@ class LrcSession(
         var lastSeq = 0
         while (running) {
             val payload = link.readMessage(READ_TICK_MS)
+            checkWindowSelectTimeout()
             if (payload == null) {
-                checkWindowSelectTimeout()
                 continue
             }
             receivedBytes += payload.size
@@ -342,8 +377,13 @@ class LrcSession(
                         if (first) listener.onWindowModeAvailable(true)
                     })
                 }
+                is Incoming.TextResult -> {
+                    pendingText?.takeIf { it.id == msg.requestId }?.result?.complete(msg.status)
+                }
                 is Incoming.Clipboard -> {
-                    if (msg.kind == Proto.CLIPBOARD_SET && msg.text.isNotEmpty()) {
+                    if (syncClipboard && hostCaps?.supports(FeatureBits.CLIPBOARD) == true && !hostViewOnly &&
+                        msg.kind == Proto.CLIPBOARD_SET && msg.text.isNotEmpty()
+                    ) {
                         val text = msg.text
                         main.post(Runnable { listener.onClipboard(text) })
                     }
@@ -417,7 +457,12 @@ class LrcSession(
         synchronized(dirtyLock) { dirty.reset() }
         // W4 口径：从发出 SELECT_WINDOW 到 CAPTURE_RECT 生效（协议往返 + 视口重建）
         val switchMs = if (pendingWindowSinceNs > 0L) (System.nanoTime() - pendingWindowSinceNs) / 1_000_000L else -1L
-        pendingWindowSelect = null
+        if (rect.reason == CaptureRectInfo.REASON_DESKTOP ||
+            (rect.reason == CaptureRectInfo.REASON_SWITCH && pendingWindowSelect != WindowTopic.DESKTOP)
+        ) {
+            pendingWindowSelect = null
+            pendingWindowSinceNs = 0L
+        }
         // 规范 §5.4：应用视口后应当再发一次 REQUEST_FULL（幂等，兜底）
         link.sendMessage(Proto.requestFull())
         Log.i("lrc", "viewport " + rect.width + "x" + rect.height + " changed=" + changed + " reason=" + rect.reasonText() + " switchMs=" + switchMs)

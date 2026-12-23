@@ -22,6 +22,8 @@ object MsgType {
     const val VIDEO_AU = 0x14
     const val AUDIO_FRAME = 0x15
     const val INPUT_EVENT = 0x20
+    const val TEXT_COMMIT = 0x21
+    const val TEXT_RESULT = 0x22
     const val REQUEST_FULL = 0x30
     const val SELECT_DISPLAY = 0x31
     const val DISPLAY_LIST = 0x32
@@ -57,6 +59,15 @@ object FeatureBits {
 
     /** 被控端只投屏/协助（只有 HostCaps 有意义）。 */
     const val VIEW_ONLY = 1 shl 9
+    const val TEXT_COMMIT = 1 shl 10
+}
+
+object TextStatus {
+    const val OK = 0
+    const val FOCUS_CHANGED = 1
+    const val UNAVAILABLE = 2
+    const val INVALID = 3
+    const val UNCERTAIN = 4
 }
 
 /** CAPS.codec_mask 的位定义（注意不是 CodecTag 的编号，是能力位）。 */
@@ -112,12 +123,13 @@ class Caps(
          * 视频通道用于桌面模式（窗口模式 v1 仍是块模式，host 选窗后会强制回块）。
          * 只声明 H.264，被控端会自动选 h264_nvenc（HEVC 解码留到后续）。
          */
-        fun mobileController(maxFps: Int = 60, maxBlockSize: Int = 64): Caps = Caps(
+        fun mobileController(maxFps: Int = 60, maxBlockSize: Int = 64, clipboard: Boolean = false): Caps = Caps(
             features = FeatureBits.WINDOW_MODE or
                 FeatureBits.MULTI_DISPLAY or
                 FeatureBits.KEYBOARD or
                 FeatureBits.IME or
-                FeatureBits.CLIPBOARD or
+                FeatureBits.TEXT_COMMIT or
+                (if (clipboard) FeatureBits.CLIPBOARD else 0) or
                 FeatureBits.FRAME_RATE_HINT or
                 FeatureBits.VIDEO_H264,
             maxFps = maxFps,
@@ -323,6 +335,7 @@ sealed class Incoming {
 
     /** 被控端能力回应（HOST_CAPS）：只有发过 ClientCaps 才会收到。 */
     class HostCaps(val caps: Caps) : Incoming()
+    data class TextResult(val requestId: Long, val status: Int) : Incoming()
 
     /** 剪贴板（CLIPBOARD）：kind=SET 时 text 有效，要求写进本机剪贴板。 */
     class Clipboard(val kind: Int, val text: String) : Incoming()
@@ -344,6 +357,7 @@ sealed class Incoming {
 }
 
 object Proto {
+    const val MAX_TEXT_BYTES = 16 * 1024
     /** 与 lrc-proto 的 MAX_CLIPBOARD 对齐：单次剪贴板文本上限（UTF-8 字节）。 */
     const val MAX_CLIPBOARD_BYTES = 256 * 1024
 
@@ -366,6 +380,14 @@ object Proto {
             MsgType.HOST_PROOF -> Incoming.Proof(r.bytes(32))
             MsgType.AUTH_RESULT -> Incoming.Auth(r.bool(), r.u8())
             MsgType.HOST_CAPS -> Incoming.HostCaps(readCaps(r))
+            MsgType.TEXT_RESULT -> {
+                val id = r.u32().toLong() and 0xffffffffL
+                val status = r.u8()
+                if (r.remaining() != 0 || status !in TextStatus.OK..TextStatus.UNCERTAIN) {
+                    throw ProtocolException("非法文本回执")
+                }
+                Incoming.TextResult(id, status)
+            }
             MsgType.CLIPBOARD -> {
                 val kind = r.u8()
                 val len = r.u32()
@@ -504,8 +526,9 @@ object Proto {
         w.u8(caps.audioMask)
     }
 
-    /** 移动端主控端能力（PICO/Harmony 共用口径）：窗口 + 多屏 + 帧率提示。 */
-    fun mobileControllerCaps(maxFps: Int = 60): Caps = Caps.mobileController(maxFps)
+    /** PICO 主控端能力。整段输入无需打开双向剪贴板同步。 */
+    fun mobileControllerCaps(maxFps: Int = 60, clipboard: Boolean = false): Caps =
+        Caps.mobileController(maxFps, clipboard = clipboard)
 
     /** CLIENT_CAPS(0x08)：客户端能力声明（鉴权成功后发一次）。 */
     fun clientCaps(caps: Caps): ByteArray {
@@ -610,6 +633,25 @@ object Proto {
         w.u8(MsgType.INPUT_EVENT)
         event.encode(w)
         return w.toByteArray()
+    }
+
+    fun validText(text: String, windowId: Long, submit: Boolean): Boolean =
+        windowId in 0L until WindowTopic.REFRESH && text.isNotEmpty() &&
+            text.length <= MAX_TEXT_BYTES && text.toByteArray().size <= MAX_TEXT_BYTES &&
+            text.none { (it < ' ' && it != '\n' && it != '\t') || it == '\u007f' } &&
+            (!submit || (windowId != WindowTopic.DESKTOP && '\n' !in text && '\t' !in text))
+
+    fun textCommit(requestId: Long, windowId: Long, submit: Boolean, text: String): ByteArray {
+        require(requestId in 1L..0xffffffffL && validText(text, windowId, submit))
+        val data = text.toByteArray()
+        return ByteWriter().apply {
+            u8(MsgType.TEXT_COMMIT)
+            u32(requestId.toInt())
+            u32(windowId.toInt())
+            bool(submit)
+            u32(data.size)
+            bytes(data)
+        }.toByteArray()
     }
 
     /** CLIPBOARD(kind=SET, text)：把本机剪贴板推给对端。 */

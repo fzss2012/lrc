@@ -4,6 +4,12 @@
 > 应用版本 desktop-v0.x / pico-v0.x / harmony-v0.x；构建产物走 GitHub Releases，不入库。
 > 打包命令：scripts/release.ps1（同时生成 VERSION.txt / SHA256SUMS / RELEASE-<ver>.md）。
 
+## 未发布（2026-12-23 PICO 远程窗口听写）
+
+- PICO 可在每个窗口校对独立草稿、继续听写和撤销。按住手柄 X 或 F8 说话需在语音设置中启用。PPS 需要构建时配置应用 ID，也可使用系统识别或自行部署的电脑转写。[操作与验证](apps/pico/docs/dictation.md)
+- PICO 和 Windows、Linux X11 主机通过 v1 可选能力 `TEXT_COMMIT` 协商整段输入。主机检查选窗、前台焦点与请求编号。仅限窗口单行输入可二次确认回车。旧主机保留手动逐字输入。[协议变更](spec/rfcs/0003-text-commit.md)
+- PICO 双向剪贴板默认关闭，连接前可开启。Linux X11 整段填写仍会覆盖主机剪贴板。
+
 ## 未发布（2026-12-11：v2 实时媒体管线 · 默认启用）
 
 - 协议版本：**PROTO_VERSION = 2**（客户端默认以 2 发起；host 接受 1/2，ServerHello.version=min(client,2)；仅当对端明确拒绝 v2（ServerHello.version=1 / AuthResult.reason=2）或 v2 媒体初始化失败时，对**本次连接**降级 v1 重试一次；瞬时超时/IO 继续 v2 重试，重连重新协商，v2 成功后清除兼容模式标记）。v1 线格式与行为不变。

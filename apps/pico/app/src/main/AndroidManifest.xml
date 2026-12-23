@@ -5,8 +5,17 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- P2P 传输层规范 §10：判断网络环境（Wi-Fi / 蜂窝）用 -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
 
-        <application
+    <queries>
+        <package android:name="com.bytedance.pico.matrix" />
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+    </queries>
+
+    <application
         android:name=".platform.SpatialApplication"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
@@ -16,6 +25,8 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.LrcDesktopTheme"
         tools:targetApi="31">
+
+        <meta-data android:name="pvr.app.id" android:value="${picoAppId}" />
 
         <activity
             android:name=".platform.LaunchActivity"

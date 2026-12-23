@@ -17,6 +17,7 @@ class FakePeerServer(
     private val ignoreSelectWindow: Boolean = false,
     /** true：握手后立刻发一个非法 CAPTURE_RECT（width=0） */
     private val sendBadCaptureRect: Boolean = false,
+    private val hostFeatures: Int? = null,
 ) : AutoCloseable {
 
     private val pair = LoopbackUdpPair()
@@ -82,6 +83,10 @@ class FakePeerServer(
                 val msg = link.readMessage(250) ?: continue
                 received.add(msg)
                 when (msg[0].toInt() and 0xff) {
+                    MsgType.CLIENT_CAPS -> hostFeatures?.let { features ->
+                        val caps = Caps(features, 60, 64, CodecBits.BLOCKS, 0)
+                        link.sendMessage(Proto.hostCaps(caps))
+                    }
                     MsgType.SELECT_WINDOW -> {
                         if (ignoreSelectWindow) continue
                         val id = readLeU32(msg, 1)
@@ -106,6 +111,14 @@ class FakePeerServer(
             }
         } catch (_: Exception) {
         }
+    }
+
+    fun replyToText(id: Int, status: Int) {
+        link.sendMessage(ByteWriter().apply {
+            u8(MsgType.TEXT_RESULT)
+            u32(id)
+            u8(status)
+        }.toByteArray())
     }
 
     private fun sendWindowList() {

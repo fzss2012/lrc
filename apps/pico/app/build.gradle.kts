@@ -10,6 +10,12 @@ android {
 
     defaultConfig {
         applicationId = "com.example.lrcdesktop.p3c9f2a17"
+        // PICO 开发者平台的公开应用 ID。留空时直接使用 Android 系统语音服务。
+        val picoAppId = providers.gradleProperty("PICO_APP_ID")
+            .orElse(providers.environmentVariable("PICO_APP_ID")).orNull.orEmpty().trim()
+        // PPS 用 Bundle.getString 读取 ID，避免 aapt2 把纯数字识别为 Int。
+        manifestPlaceholders["picoAppId"] =
+            if (picoAppId.toIntOrNull() != null) "\\$picoAppId" else picoAppId
         minSdk = 35
         targetSdk = 35
         versionCode = 2
@@ -56,6 +62,7 @@ android {
 // rootProject = apps/pico，再上两级是仓库根。
 tasks.withType<Test>().configureEach {
     val specDir = rootProject.projectDir.parentFile.parentFile.resolve("spec/vectors")
+    inputs.dir(specDir)
     systemProperty("lrc.spec.dir", specDir.absolutePath)
 }
 
@@ -71,6 +78,7 @@ dependencies {
     implementation(libs.androidx.ui.tooling)
     implementation(libs.androidx.annotation)
     implementation(libs.androidx.appcompat)
+    implementation("com.pico.pps:platform-service-speech:1.0.0")
     implementation(files("libs/zstd-jni-1.5.6-8.aar"))
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)

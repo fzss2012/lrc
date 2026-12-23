@@ -30,7 +30,8 @@ class ClipboardProtoTest {
     }
 
     @Test
-    fun clientCapsDeclaresClipboard() {
-        assertTrue(Proto.mobileControllerCaps().supports(FeatureBits.CLIPBOARD))
+    fun clipboardRequiresExplicitOptIn() {
+        assertTrue(!Proto.mobileControllerCaps().supports(FeatureBits.CLIPBOARD))
+        assertTrue(Proto.mobileControllerCaps(clipboard = true).supports(FeatureBits.CLIPBOARD))
     }
 }

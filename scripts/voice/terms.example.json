@@ -1,0 +1,8 @@
+{
+  "prompt": "请用简体中文转写。常用术语有 PICO、LRC、GitHub、WebRTC。",
+  "corrections": {
+    "L R C": "LRC",
+    "Git Hub": "GitHub",
+    "Web RTC": "WebRTC"
+  }
+}

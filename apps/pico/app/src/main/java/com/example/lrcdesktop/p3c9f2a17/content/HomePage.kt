@@ -62,9 +62,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private fun fitRect(canvasW: Float, canvasH: Float, imgW: Int, imgH: Int): Rect {
+private fun fitRect(canvasW: Float, canvasH: Float, imgW: Int, imgH: Int, zoomed: Boolean): Rect {
     if (imgW <= 0 || imgH <= 0 || canvasW <= 0f || canvasH <= 0f) return Rect(0f, 0f, 0f, 0f)
-    val scale = minOf(canvasW / imgW, canvasH / imgH)
+    val scale = minOf(canvasW / imgW, canvasH / imgH) * (if (zoomed) 1.3f else 1f)
     val w = imgW * scale
     val h = imgH * scale
     val left = (canvasW - w) / 2f
@@ -117,9 +117,10 @@ fun HomePage() {
     var clipboardNotice by remember { mutableStateOf("") }
     var lastRemoteClip by remember { mutableStateOf("") }
     var panelNotice by remember { mutableStateOf("") }
-    // 串流页文本输入：承接系统输入法/语音听写，发送为 KeyUnicode 码点
-    var textDraft by remember { mutableStateOf("") }
-    var showTextInput by remember { mutableStateOf(false) }
+    var hostCaps by remember { mutableStateOf<Caps?>(null) }
+    var syncClipboard by remember { mutableStateOf(false) }
+    var zoomed by remember { mutableStateOf(false) }
+    var switching by remember { mutableStateOf(false) }
 
     // ---- 窗口模式（窗口模式规范 §7.3） ----
     var windows by remember { mutableStateOf<List<WindowInfo>>(emptyList()) }
@@ -144,7 +145,10 @@ fun HomePage() {
     var stats by remember { mutableStateOf<LinkStats?>(null) }
 
     val sessionRef = remember { arrayOfNulls<LrcSession>(1) }
-    val launchIntent = remember { (context as? android.app.Activity)?.intent }
+    val launchIntent = remember {
+        val debug = context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
+        (context as? android.app.Activity)?.intent?.takeIf { debug }
+    }
     // 调试用：--es lrc.text <文本>，连上后自动发一次 KeyUnicode（真机验证文本注入）
     val debugText = remember { launchIntent?.getStringExtra("lrc.text") }
     var debugTextSent by remember { mutableStateOf(false) }
@@ -162,9 +166,9 @@ fun HomePage() {
         }
     }
 
-    LaunchedEffect(connected) {
+    LaunchedEffect(connected, hostCaps) {
         val text = debugClip
-        if (connected && text != null && !debugClipSent) {
+        if (connected && syncClipboard && hostCaps != null && text != null && !debugClipSent) {
             debugClipSent = true
             sessionRef[0]?.sendClipboard(text)
             Log.i("lrc", "调试剪贴板已发送 " + text.length + " 字")
@@ -172,6 +176,11 @@ fun HomePage() {
     }
 
     fun resetWindowState() {
+        hostCaps = null
+        syncClipboard = false
+        lastRemoteClip = ""
+        zoomed = false
+        switching = false
         windows = emptyList()
         windowModeAvailable = null
         selectedWindow = null
@@ -192,16 +201,13 @@ fun HomePage() {
         if (reason != null) status = reason
     }
 
-    fun sendDraftText() {
-        val s = sessionRef[0] ?: return
-        if (textDraft.isEmpty()) return
-        s.sendText(textDraft)
-        Log.i("lrc", "文本输入发送 " + textDraft.length + " 字")
-        notice = "已发送 " + textDraft.length + " 字到远端"
-        textDraft = ""
-    }
-
     fun switchWindow(w: WindowInfo?) {
+        if (!switching && w?.id == selectedWindow?.id) {
+            showPicker = false
+            return
+        }
+        switching = true
+        zoomed = false
         selectedWindow = w
         minimized = false
         showPicker = false
@@ -294,12 +300,15 @@ fun HomePage() {
     }
 
     fun startSession(g: ConnectionGrant) {
+        lateinit var session: LrcSession
         val listener = object : LrcSession.Listener {
             override fun onStatus(text: String) {
+                if (sessionRef[0] !== session) return
                 status = text
             }
 
             override fun onConnected(hello: ServerHello, path: Path) {
+                if (sessionRef[0] !== session) return
                 // 面板跟随远端比例：手机竖屏（595x1280）→ 竖屏面板；桌面 1920x1080 → 横屏
                 if (hello.width > 0 && hello.height > 0) {
                     WindowShape.aspect.floatValue = hello.width.toFloat() / hello.height.toFloat()
@@ -316,8 +325,10 @@ fun HomePage() {
             }
 
             override fun onCapabilities(caps: Caps) {
+                if (sessionRef[0] !== session) return
                 // 注意：Kotlin 接口默认实现（jvm-default 未开启）在匿名对象上不会生成桥方法，
                 // 不显式 override 会在收到 HostCaps 时抛 AbstractMethodError（真机踩坑）。
+                hostCaps = caps
                 Log.i("lrc", "能力协商: " + caps.toString())
                 if (caps.viewOnly) {
                     status = "对端声明仅观看/协助（输入已禁用）"
@@ -325,10 +336,12 @@ fun HomePage() {
             }
 
             override fun onDisplays(list: List<DisplayInfo>) {
+                if (sessionRef[0] !== session) return
                 displays = list
             }
 
             override fun onWindows(list: List<WindowInfo>) {
+                if (sessionRef[0] !== session) return
                 windows = list
                 if (windowPage * WINDOW_PAGE_SIZE >= list.size && windowPage > 0) windowPage = 0
                 val auto = autoWindowId
@@ -344,6 +357,7 @@ fun HomePage() {
                 if (cur != null) {
                     val updated = list.firstOrNull { it.id == cur.id }
                     if (updated == null) {
+                        switching = true
                         selectedWindow = null
                         minimized = false
                     } else {
@@ -354,11 +368,16 @@ fun HomePage() {
             }
 
             override fun onWindowModeAvailable(available: Boolean) {
+                if (sessionRef[0] !== session) return
                 windowModeAvailable = available
                 if (!available && showPicker) showPicker = false
             }
 
             override fun onViewportChanged(rect: CaptureRectInfo) {
+                if (sessionRef[0] !== session) return
+                if (rect.reason == CaptureRectInfo.REASON_DESKTOP ||
+                    (rect.reason == CaptureRectInfo.REASON_SWITCH && selectedWindow != null)
+                ) switching = false
                 viewport = rect
                 if (rect.reason == CaptureRectInfo.REASON_DESKTOP || rect.reason == CaptureRectInfo.REASON_OTHER) {
                     selectedWindow = null
@@ -368,10 +387,12 @@ fun HomePage() {
             }
 
             override fun onWindowSelectTimeout() {
-                notice = "对端未响应窗口切换（3 秒无 CAPTURE_RECT）"
+                if (sessionRef[0] !== session) return
+                notice = "窗口切换未确认，请重新选择窗口或返回桌面"
             }
 
             override fun onFrameReady() {
+                if (sessionRef[0] !== session) return
                 frameTick++
                 frameCount++
                 val now = System.currentTimeMillis()
@@ -396,6 +417,9 @@ fun HomePage() {
             }
 
             override fun onDisconnected(reason: String) {
+                releaseSession(g.id)
+                if (sessionRef[0] !== session) return
+                sessionRef[0] = null
                 val wasActive = connected || connecting
                 connected = false
                 connecting = false
@@ -405,10 +429,10 @@ fun HomePage() {
                 targetDevice = null
                 grant = null
                 if (wasActive) status = "断开：" + reason
-                releaseSession(g.id)
             }
 
             override fun onClipboard(text: String) {
+                if (sessionRef[0] !== session || !syncClipboard) return
                 lastRemoteClip = text
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                 cm?.setPrimaryClip(ClipData.newPlainText("lrc", text))
@@ -416,7 +440,7 @@ fun HomePage() {
                 Log.i("lrc", "收到远端剪贴板 " + text.length + " 字")
             }
         }
-        val session = LrcSession(
+        session = LrcSession(
             // 房间号在目录里是 u32，信令线格式也是 u32：按位截断成 Int 不会改变线上字节
             endpoint = Endpoint(signal = g.signal, room = g.room.toInt()),
             password = "",
@@ -425,6 +449,7 @@ fun HomePage() {
             initialFrameRate = targetFps,
             secret = g.secret,
             clientIdHex = g.id,
+            syncClipboard = syncClipboard,
         )
         sessionRef[0] = session
         session.start()
@@ -534,8 +559,8 @@ fun HomePage() {
     }
 
     // 本机剪贴板变化 → 推给对端（与刚收到的远端文本相同的跳过，避免回声）
-    LaunchedEffect(connected) {
-        if (!connected) return@LaunchedEffect
+    LaunchedEffect(connected, syncClipboard) {
+        if (!connected || !syncClipboard) return@LaunchedEffect
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             ?: return@LaunchedEffect
         val listener = object : ClipboardManager.OnPrimaryClipChangedListener {
@@ -616,6 +641,9 @@ fun HomePage() {
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(onClick = { syncClipboard = !syncClipboard }, enabled = !connecting) {
+                        Text(if (syncClipboard) "双向剪贴板 · 开" else "双向剪贴板 · 关")
+                    }
                     Button(onClick = { logout() }) {
                         Text("退出登录")
                     }
@@ -649,6 +677,7 @@ fun HomePage() {
         return
     }
 
+    val interactive = !switching && !minimized && !forceMinimized && !showPicker && !forcePicker
     Box(Modifier.fillMaxSize()) {
         Box(
             Modifier
@@ -656,7 +685,7 @@ fun HomePage() {
                 .drawBehind {
                     val bmp = screen.bitmap() ?: return@drawBehind
                     if (frameTick < 0) return@drawBehind
-                    val r = fitRect(size.width, size.height, bmp.width, bmp.height)
+                    val r = fitRect(size.width, size.height, bmp.width, bmp.height, zoomed)
                     if (r.width <= 0f || r.height <= 0f) return@drawBehind
                     drawRect(Color.Black)
                     drawImage(
@@ -665,31 +694,41 @@ fun HomePage() {
                         dstSize = IntSize(r.width.toInt(), r.height.toInt()),
                     )
                 }
-                .pointerInput(Unit) {
-                    awaitPointerEventScope {
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            val change = event.changes.firstOrNull() ?: continue
-                            val iw = screen.width
-                            val ih = screen.height
-                            if (iw <= 0 || ih <= 0) continue
-                            val r = fitRect(size.width.toFloat(), size.height.toFloat(), iw, ih)
-                            if (r.width <= 0f) continue
-                            val px = ((change.position.x - r.left) / r.width * iw).toInt().coerceIn(0, iw - 1)
-                            val py = ((change.position.y - r.top) / r.height * ih).toInt().coerceIn(0, ih - 1)
-                            val session = sessionRef[0]
-                            Log.d("lrc", "pointer " + event.type + " at " + px + "," + py)
-                            when (event.type) {
-                                PointerEventType.Press -> {
-                                    session?.sendInput(InputEvent.MouseMove(px, py))
-                                    session?.sendInput(InputEvent.MouseButton(0, true, px, py))
+                .pointerInput(zoomed, interactive) {
+                    if (!interactive) return@pointerInput
+                    val session = sessionRef[0] ?: return@pointerInput
+                    var held: InputEvent.MouseButton? = null
+                    try {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull() ?: continue
+                                val iw = screen.width
+                                val ih = screen.height
+                                if (iw <= 0 || ih <= 0) continue
+                                val r = fitRect(size.width.toFloat(), size.height.toFloat(), iw, ih, zoomed)
+                                if (r.width <= 0f) continue
+                                if (!r.contains(change.position) && held == null) continue
+                                val px = ((change.position.x - r.left) / r.width * iw).toInt().coerceIn(0, iw - 1)
+                                val py = ((change.position.y - r.top) / r.height * ih).toInt().coerceIn(0, ih - 1)
+                                when (event.type) {
+                                    PointerEventType.Press -> if (held == null) {
+                                        session.sendInput(InputEvent.MouseMove(px, py))
+                                        session.sendInput(InputEvent.MouseButton(0, true, px, py))
+                                        held = InputEvent.MouseButton(0, false, px, py)
+                                    }
+                                    PointerEventType.Move -> session.sendInput(InputEvent.MouseMove(px, py))
+                                    PointerEventType.Release -> if (held != null) {
+                                        session.sendInput(InputEvent.MouseButton(0, false, px, py))
+                                        held = null
+                                    }
+                                    else -> Unit
                                 }
-                                PointerEventType.Move -> session?.sendInput(InputEvent.MouseMove(px, py))
-                                PointerEventType.Release -> session?.sendInput(InputEvent.MouseButton(0, false, px, py))
-                                else -> Unit
+                                change.consume()
                             }
-                            change.consume()
                         }
+                    } finally {
+                        held?.let { session.sendInput(it) }
                     }
                 },
         )
@@ -702,7 +741,7 @@ fun HomePage() {
                 Text("断开")
             }
             if (windowModeAvailable == true) {
-                if (selectedWindow != null) {
+                if (selectedWindow != null || switching) {
                     Button(onClick = { switchWindow(null) }) {
                         Text("返回桌面")
                     }
@@ -728,31 +767,23 @@ fun HomePage() {
             if (windowModeAvailable == false) Text("对端不支持窗口模式")
         }
 
-        // 文本输入（语音听写）：系统 IME 把文字放进 TextField，发送时逐码点发 KeyUnicode。
-        Column(
-            modifier = Modifier.align(Alignment.BottomCenter).padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Button(onClick = { showTextInput = !showTextInput }) {
-                    Text(if (showTextInput) "收起文本" else "文本输入")
-                }
-            }
-            if (showTextInput) {
-                TextField(
-                    value = textDraft,
-                    onValueChange = { textDraft = it },
-                    modifier = Modifier.fillMaxWidth(0.8f),
+        val active = sessionRef[0]
+        if (hostCaps?.viewOnly == true) {
+            Text("仅观看 · 输入已禁用", modifier = Modifier.align(Alignment.BottomCenter))
+        } else if (active != null) {
+            androidx.compose.runtime.key(active) {
+                DictationPanel(
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(12.dp),
+                    session = active,
+                    caps = hostCaps,
+                    window = selectedWindow,
+                    windows = windows,
+                    available = interactive,
+                    zoomed = zoomed,
+                    onZoom = { zoomed = it },
+                    onSwitch = { switchWindow(it) },
+                    syncClipboard = syncClipboard,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Button(onClick = { sendDraftText() }) {
-                        Text("发送到远端")
-                    }
-                    Button(onClick = { textDraft = "" }) {
-                        Text("清空")
-                    }
-                }
-                Text("点输入框用系统键盘/语音听写；发送后由远端当前焦点窗口接收")
             }
         }
 

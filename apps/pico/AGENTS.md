@@ -59,11 +59,8 @@ PICO OS 6 / Spatial SDK 6.3.4 的可安装 APK，把 D:\lrc 的自研远控协�
 - UI：窗口选择覆盖层（分页）、`返回桌面`、`窗口已最小化` 覆盖层、状态栏
   `窗口：<标题> W×H · fps · path=direct_udp · rtt`
 - 输入：触摸/射线坐标 → viewport 局部坐标（对端负责加 origin），发送 MouseMove / MouseButton 左键
-- **文本输入（2026-12-06）**：串流页「文本输入」框承接 PICO 系统键盘/语音听写，点「发送到远端」后
-  按 Unicode 码点发 `KeyUnicode`（down+up）；Linux 被控端按 X11 keysym 用 XTEST 注入（中文/emoji 可用）
-- **剪贴板同步（2026-12-06）**：`Clipboard(0x37)` 文本双向同步；本机剪贴板变化推给对端（与刚收到的
-  远端文本相同则跳过，防回声），对端推来的写进本机。只有双方都声明 `CLIPBOARD`(bit7) 才启用
-- 会话结束/断开后回到连接页；显示端尺寸来自 ServerHello
+- **远程听写和文本输入**：[操作与验证](docs/dictation.md)。系统键盘、PPS、Android 识别服务或可选电脑转写只更新当前窗口的草稿。双方支持 TEXT_COMMIT 时整段发送并等 TextResult，旧版手动发送单行 KeyUnicode。只有窗口模式可以单独确认回车。
+- **剪贴板同步**：在连接之前选择是否声明 CLIPBOARD，默认关闭。该设置不影响整段输入，Linux X11 整段粘贴仍会使用远端剪贴板。
 
 未实现（下一步）：音频真机出声验证、HEVC 视频、视频内存复用、物理键盘按键（Key/扫描码）、滚轮/右键/中键、
 多屏切换、断线自动重连、窗口级采集（W-B）、多窗口并流。

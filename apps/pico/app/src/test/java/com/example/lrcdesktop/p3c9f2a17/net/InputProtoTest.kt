@@ -7,7 +7,7 @@ import org.junit.Test
 
 /**
  * PICO 输入事件线格式（对齐 crates/lrc-proto/src/input.rs）。
- * KeyUnicode 是语音听写/输入法把文字送到被控端的唯一通道。
+ * KeyUnicode 用于未声明 TEXT_COMMIT 的旧主机。
  */
 class InputProtoTest {
     @Test

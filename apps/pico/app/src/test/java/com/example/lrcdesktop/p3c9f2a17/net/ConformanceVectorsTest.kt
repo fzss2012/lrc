@@ -74,14 +74,14 @@ class ConformanceVectorsTest {
     @Test
     fun clientCapsVectorRoundTrips() {
         // 与本端 mobileController 能力同口径：窗口 + 多屏 + 帧率提示 + H.264（Phase 1），无音频
-        val caps = Proto.mobileControllerCaps(60)
+        val caps = Proto.mobileControllerCaps(60, clipboard = true)
         val payload = Proto.clientCaps(caps)
         assertEquals(MsgType.CLIENT_CAPS, payload[0].toInt() and 0xff)
         assertEquals(11, payload.size) // 1 字节类型 + 10 字节固定载荷
-        // 手工核对小端布局（features=0x1eb = 窗口+多屏+键盘+输入法+剪贴板+帧率提示+H.264，
+        // 手工核对小端布局（features=0x5eb = 窗口+多屏+键盘+输入法+剪贴板+帧率提示+H.264+整段输入，
         // fps=60, block=64, codec=0xf, audio=0）
         assertEquals(
-            "08eb0100003c0040000f00",
+            "08eb0500003c0040000f00",
             hexOf(payload),
         )
         // 能力位语义：声明 H.264 视频；音频暂停（MediaCodec Opus 不出 PCM）
@@ -98,6 +98,30 @@ class ConformanceVectorsTest {
         assertTrue("VIEW_ONLY 必须被识别（客户端据此隐藏键鼠）", caps.viewOnly)
         assertTrue(caps.windowMode)
         assertFalse(caps.audioOpus)
+    }
+
+    @Test
+    fun textCommitAndResultsMatchHostVectors() {
+        val cases = vectors("text.json")
+        assertTrue(cases.any { it.str("message") == "text_commit" })
+        assertTrue(cases.any { it.str("message") == "text_result" })
+        for (v in cases) {
+            val name = v.str("name")!!
+            val f = v.obj("fields")!!
+            val requestId = f.i64("request_id")
+            when (v.str("message")) {
+                "text_commit" -> {
+                    val frame = Proto.textCommit(
+                        requestId, f.i64("window_id"), (f.items["submit"] as Json.Bool).value, f.str("text")!!,
+                    )
+                    assertEquals(name, v.str("hex"), hexOf(frame))
+                }
+                "text_result" -> assertEquals(
+                    name, Incoming.TextResult(requestId, f.i64("status").toInt()), Proto.parse(hex(v.str("hex")!!)),
+                )
+                else -> error("未知向量 $name")
+            }
+        }
     }
 
     // ---- 窗口 ----

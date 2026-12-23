@@ -1,0 +1,3 @@
+faster-whisper>=1.1.1,<2
+numpy>=1.24,<3
+waitress>=3.0.2,<4
