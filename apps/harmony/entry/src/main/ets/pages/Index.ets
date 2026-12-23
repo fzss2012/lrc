@@ -4,7 +4,7 @@
  * 结构对齐 Y:\pico-desktop 的 HomePage.kt（SpatialUI 面板 → ArkUI 面板）：
  *   - 登录页：账号 + 密码，登录后 token 落 preferences
  *   - 首页：本机卡片 + 「我的其他电脑」列表（10 秒心跳刷新），状态文案与 Windows 面板一致
- *   - 串流页：Canvas 绘制远端画面（letterbox 缩放），顶部状态条，触摸回传输入
+ *   - 串流页：Canvas 绘制远端画面（letterbox 缩放），自适应方向和键盘的底部工具栏，触摸回传输入
  */
 import { common, wantAgent, WantAgent } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
@@ -18,7 +18,12 @@ import {
 } from '../net/DirectoryClient';
 import { DeviceCatalog } from '../net/DeviceCatalog';
 import { Endpoint } from '../net/PathSelector';
-import { CaptureRectInfo, InputEvent, ServerHello, WindowInfo, WindowTopic } from '../net/Proto';
+import {
+  Caps, CaptureRectInfo, DisplayInfo, FeatureBits, InputEvent, Proto, ServerHello, TextStatus, WindowInfo, WindowTopic
+} from '../net/Proto';
+import { StreamPointer, StreamViewport } from './StreamViewport';
+import { StreamDisplay } from './StreamDisplay';
+import { StreamDraft } from './StreamDraft';
 import { LrcSession, SessionListener } from '../net/LrcSession';
 import { ScreenBuffer } from '../net/ScreenBuffer';
 import { HostConfig, HostListener, LrcHost } from '../net/LrcHost';
@@ -45,49 +50,57 @@ const FRAME_RATE: number = 60;
 
 /** 会话回调到 UI 的桥接：把 LrcSession 的事件映射成页面状态。 */
 class PageSessionListener implements SessionListener {
-  private page: Index;
+  private page: Index | null;
+
+  detach(): void {
+    this.page = null;
+  }
+
+  onCapabilities(caps: Caps): void {
+    this.page?.onSessionCapabilities(caps);
+  }
 
   constructor(page: Index) {
     this.page = page;
   }
 
   onStatus(text: string): void {
-    this.page.onSessionStatus(text);
+    this.page?.onSessionStatus(text);
   }
 
   onConnected(hello: ServerHello, path: string): void {
-    this.page.onSessionConnected(hello, path);
+    this.page?.onSessionConnected(hello, path);
   }
 
-  onDisplays(list: import('../net/Proto').DisplayInfo[]): void {
+  onDisplays(list: DisplayInfo[]): void {
   }
 
-  onWindows(list: import('../net/Proto').WindowInfo[]): void {
-    this.page.onSessionWindows(list);
+  onWindows(list: WindowInfo[]): void {
+    this.page?.onSessionWindows(list);
   }
 
   onWindowModeAvailable(available: boolean): void {
-    this.page.onSessionWindowMode(available);
+    this.page?.onSessionWindowMode(available);
   }
 
-  onViewportChanged(rect: import('../net/Proto').CaptureRectInfo): void {
-    this.page.onSessionViewport(rect.width, rect.height);
+  onViewportChanged(rect: CaptureRectInfo, confirmedId: number): void {
+    this.page?.onSessionViewport(rect, confirmedId);
   }
 
   onWindowSelectTimeout(): void {
-    this.page.onSessionWindowTimeout();
+    this.page?.onSessionWindowTimeout();
   }
 
   onCursor(x: number, y: number, visible: boolean): void {
-    this.page.onSessionCursor(x, y, visible);
+    this.page?.onSessionCursor(x, y, visible);
   }
 
   onFrameReady(): void {
-    this.page.onFrameReady();
+    this.page?.onFrameReady();
   }
 
   onDisconnected(reason: string): void {
-    this.page.onSessionDisconnected(reason);
+    this.page?.onSessionDisconnected(reason);
   }
 }
 
@@ -226,8 +239,30 @@ struct Index {
   private connectDeadline: number = 0;
 
   private ctx: CanvasRenderingContext2D = new CanvasRenderingContext2D(new RenderingContextSettings(true));
-  private canvasW: number = 0;
-  private canvasH: number = 0;
+  @State viewport: StreamViewport = new StreamViewport(0, 0, 0, 0);
+  private pointer: StreamPointer = new StreamPointer();
+  private displayPolicy: StreamDisplay = new StreamDisplay();
+  @State manualOrientation: boolean = false;
+  @State landscape: boolean = false;
+  @State toolsVisible: boolean = true;
+  @State connected: boolean = false;
+  @State readOnly: boolean = false;
+  @State canType: boolean = false;
+  @State canPressKeys: boolean = false;
+  @State bulkText: boolean = false;
+  @State keyboardKnown: boolean = false;
+  @State keyboardMode: string = 'closed';
+  @State draft: StreamDraft = new StreamDraft();
+  @State composing: boolean = false;
+  @State sending: boolean = false;
+  @State inputNotice: string = '';
+  @State selecting: boolean = false;
+  @State uncertainWindow: boolean = false;
+  private drafts: Map<number, StreamDraft> = new Map<number, StreamDraft>();
+  private draftController: TextInputController = new TextInputController();
+  private focusTimer: number = -1;
+  private noticeTimer: number = -1;
+  private streamEpoch: number = 0;
   /** true = 用 XComponent 原生直写 Surface（省掉整帧 PixelMap 上传）；默认 Canvas。 */
   @State nativeRender: boolean = false;
   private nativeErrorLogged: number = 0;
@@ -341,6 +376,29 @@ struct Index {
     setTimeout(() => {
       this.connectDirect();
     }, 300);
+  }
+
+  onPageHide(): void {
+    if (this.currentScreen === 'stream') {
+      this.closeKeyboard();
+      this.releasePointer();
+    }
+  }
+
+  onBackPress(): boolean {
+    if (this.currentScreen !== 'stream') {
+      return false;
+    }
+    if (this.windowPickerOpen) {
+      this.windowPickerOpen = false;
+    } else if (this.keyboardMode !== 'closed') {
+      this.closeKeyboard();
+    } else if (!this.toolsVisible) {
+      this.toolsVisible = true;
+    } else {
+      this.backToDevices();
+    }
+    return true;
   }
 
   aboutToDisappear(): void {
@@ -508,6 +566,9 @@ struct Index {
         this.token = '';
         this.saved = null;
         this.stopHeartbeat();
+        if (this.currentScreen === 'stream') {
+          this.closeSession('账号已失效');
+        }
         this.currentScreen = 'login';
         if (this.account.length > 0 && this.password.length > 0 && !this.loginBusy) {
           // token 过期：用记住的账号密码静默重登，用户无感
@@ -529,27 +590,57 @@ struct Index {
   // 建链 / 串流
   // ------------------------------------------------------------------
 
+  private beginStream(status: string): number {
+    this.streamEpoch++;
+    this.listener = new PageSessionListener(this);
+    this.screen = new ScreenBuffer();
+    this.viewport = new StreamViewport(0, 0, 0, 0);
+    this.streamStatus = status;
+    this.streamPath = '';
+    this.remoteSize = '';
+    this.fpsText = '';
+    this.windowNotice = '';
+    this.toolsVisible = true;
+    this.manualOrientation = false;
+    this.readOnly = false;
+    this.canType = false;
+    this.canPressKeys = false;
+    this.bulkText = false;
+    this.keyboardKnown = false;
+    this.currentScreen = 'stream';
+    this.displayPolicy.enter(this.getUIContext(), getContext(this) as common.UIAbilityContext, () => {
+      this.notifyInput('自动旋转不可用，请尝试手动横屏');
+    });
+    return this.streamEpoch;
+  }
+
   private async connectTo(device: Device): Promise<void> {
-    if (this.connectBusy) {
+    if (this.connectBusy || this.currentScreen === 'stream') {
       return;
     }
     this.connectBusy = true;
     this.errorText = '';
-    this.streamStatus = '正在申请连接授权…';
-    this.streamPath = '';
-    this.remoteSize = '';
-    this.fpsText = '';
-    this.windowMode = false;
-    this.connectBusy = false;
-    this.currentScreen = 'stream';
+    const epoch = this.beginStream('正在申请连接授权…');
+    const token = this.token;
     try {
-      const grant: ConnectionGrant = await this.client.allocate(this.token, device.id);
+      const grant: ConnectionGrant = await this.client.allocate(token, device.id);
+      if (epoch !== this.streamEpoch) {
+        this.client.end(token, grant.id).catch(() => {});
+        return;
+      }
       this.sessionId = grant.id;
-      await this.screen.setViewport(device.status === '' ? 1280 : 1280, 720);
-      this.openSession(grant);
+      await this.screen.setViewport(1280, 720);
+      if (epoch === this.streamEpoch) {
+        this.openSession(grant);
+      }
     } catch (e) {
-      const err = e as DirectoryException;
-      this.streamStatus = '连接失败：' + err.message;
+      if (epoch === this.streamEpoch) {
+        this.streamStatus = '连接失败：' + (e as Error).message;
+      }
+    } finally {
+      if (epoch === this.streamEpoch) {
+        this.connectBusy = false;
+      }
     }
   }
 
@@ -575,19 +666,47 @@ struct Index {
       return;
     }
     this.errorText = '';
-    this.streamStatus = '直连中…';
-    this.streamPath = '';
-    this.remoteSize = '';
-    this.fpsText = '';
-    this.windowMode = false;
-    this.currentScreen = 'stream';
+    if (this.currentScreen === 'stream') {
+      return;
+    }
+    const epoch = this.beginStream('直连中…');
     await this.screen.setViewport(1280, 720);
+    if (epoch !== this.streamEpoch) {
+      return;
+    }
     const session = new LrcSession(new Endpoint(signal, room), this.debugPassword, this.screen, this.listener);
     this.session = session;
     session.start();
   }
 
+  private resetStreamInput(): void {
+    this.releasePointer();
+    this.closeKeyboard();
+    this.connected = false;
+    this.connectBusy = false;
+    this.sending = false;
+    this.draft = new StreamDraft();
+    this.drafts.clear();
+    this.selecting = false;
+    this.uncertainWindow = false;
+    this.cursorVisible = false;
+    this.windows = [];
+    this.windowPickerOpen = false;
+    this.currentWindowId = 0;
+    this.currentWindowTitle = '';
+    this.windowMode = false;
+    this.inputNotice = '';
+    if (this.noticeTimer >= 0) {
+      clearTimeout(this.noticeTimer);
+      this.noticeTimer = -1;
+    }
+  }
+
   private closeSession(reason: string): void {
+    this.streamEpoch++;
+    this.listener.detach();
+    this.resetStreamInput();
+    this.displayPolicy.leave(this.getUIContext());
     const session = this.session;
     this.session = null;
     if (session !== null) {
@@ -606,6 +725,10 @@ struct Index {
   private backToDevices(): void {
     this.closeSession('用户返回');
     this.drawnOnce = false;
+    if (this.token.length === 0) {
+      this.currentScreen = 'login';
+      return;
+    }
     this.currentScreen = 'devices';
     // 重启心跳定时器（而不是只 tick 一次）：会话结束到目录把目标释放为 available 有延迟，
     // 只 tick 一次会把「使用中」的旧快照留在列表上；重启后每 10s 会再刷新一次。
@@ -993,14 +1116,40 @@ struct Index {
     this.streamStatus = text;
   }
 
+  onSessionCapabilities(caps: Caps): void {
+    this.keyboardKnown = true;
+    this.updateKeyboard(caps);
+  }
+
+  private updateKeyboard(caps: Caps | null): void {
+    const desktop = this.currentWindowId === WindowTopic.DESKTOP;
+    this.readOnly = caps !== null && caps.viewOnly();
+    this.bulkText = caps !== null && caps.supports(FeatureBits.TEXT_COMMIT);
+    const writable = this.keyboardKnown && !this.readOnly;
+    this.canType = writable && (this.bulkText || (desktop && (caps === null || caps.supports(FeatureBits.IME))));
+    this.canPressKeys = writable && (desktop ? (caps === null || caps.supports(FeatureBits.KEYBOARD)) :
+      (caps !== null && caps.windowKey()));
+    if ((!this.canType && this.keyboardMode === 'text') || (!this.canPressKeys && this.keyboardMode === 'keys')) {
+      this.closeKeyboard();
+    }
+  }
+
   onSessionConnected(hello: ServerHello, path: string): void {
+    this.connected = true;
     this.streamPath = path;
+    // 旧主机不发能力声明。探测期结束前不展示可用的输入入口。
+    const current = this.session;
+    setTimeout(() => {
+      if (current !== null && current === this.session && current.capabilityInfo() === null) {
+        this.keyboardKnown = true;
+        this.updateKeyboard(null);
+      }
+    }, LrcSession.WINDOW_LIST_WAIT_MS);
     this.remoteSize = hello.width + '×' + hello.height;
     this.streamStatus = '已连接';
     this.screen.setViewport(hello.width, hello.height).then(() => {
-      const session = this.session;
-      if (session !== null) {
-        session.requestFull();
+      if (current !== null && this.session === current) {
+        current.requestFull();
       }
     }).catch((e: Error) => {
       this.streamStatus = '建立视口失败：' + e.message;
@@ -1012,8 +1161,8 @@ struct Index {
   onSessionWindows(list: WindowInfo[]): void {
     this.windowMode = true;
     this.windows = list;
-    this.windowPage = 0;
-    if (this.windowNotice.length > 0) {
+    this.windowPage = Math.min(this.windowPage, this.windowPageCount() - 1);
+    if (this.windowNotice === '正在刷新窗口列表…') {
       this.windowNotice = '';
     }
   }
@@ -1023,18 +1172,43 @@ struct Index {
     if (!available) {
       this.windowPickerOpen = false;
       this.windows = [];
-      this.currentWindowId = 0;
-      this.currentWindowTitle = '';
     }
   }
 
-  onSessionViewport(width: number, height: number): void {
-    this.remoteSize = width + '×' + height;
+  private confirmTarget(id: number): void {
+    if (id !== this.currentWindowId) {
+      this.releasePointer();
+      this.closeKeyboard();
+      this.drafts.set(this.currentWindowId, this.draft);
+      this.draft = this.drafts.get(id) ?? new StreamDraft();
+      this.drafts.delete(id);
+      this.currentWindowId = id;
+      const selected = this.windows.find((item: WindowInfo) => item.id === id);
+      this.currentWindowTitle = id === WindowTopic.DESKTOP ? '' : (selected?.title || '窗口 ' + id);
+      this.cursorVisible = false;
+      this.updateKeyboard(this.session?.capabilityInfo() ?? null);
+    }
+    this.selecting = false;
+    this.uncertainWindow = false;
     this.windowNotice = '';
   }
 
+  onSessionViewport(rect: CaptureRectInfo, confirmedId: number): void {
+    this.remoteSize = rect.width + '×' + rect.height;
+    if (confirmedId >= 0) {
+      this.confirmTarget(confirmedId);
+    }
+    // 同一窗口只移动了原点时继续拖动。尺寸变化由 resizeView 统一释放。
+    this.resizeView(this.viewport.width, this.viewport.height);
+  }
+
   onSessionWindowTimeout(): void {
-    this.windowNotice = '对端未响应：3 秒内没有切换画面';
+    this.releasePointer();
+    this.closeKeyboard();
+    this.selecting = false;
+    this.uncertainWindow = true;
+    this.toolsVisible = true;
+    this.windowNotice = '切换未确认，请在「窗口」中返回桌面或断开重连';
   }
 
   onSessionCursor(x: number, y: number, visible: boolean): void {
@@ -1046,20 +1220,20 @@ struct Index {
   onSessionDisconnected(reason: string): void {
     this.streamStatus = '已断开：' + reason;
     this.session = null;
-    this.windows = [];
-    this.windowPickerOpen = false;
-    this.currentWindowId = 0;
-    this.currentWindowTitle = '';
-    this.windowMode = false;
+    this.resetStreamInput();
+    this.toolsVisible = true;
+    const epoch = this.streamEpoch;
     setTimeout(() => {
-      if (this.currentScreen === 'stream') {
+      if (this.currentScreen === 'stream' && epoch === this.streamEpoch) {
         this.backToDevices();
       }
     }, 800);
   }
 
   onFrameReady(): void {
-    if (this.nativeRender) {
+    if (this.screen.width !== this.viewport.sourceWidth || this.screen.height !== this.viewport.sourceHeight) {
+      this.resizeView(this.viewport.width, this.viewport.height);
+    } else if (this.nativeRender) {
       this.presentNative();
     } else {
       this.paint();
@@ -1112,23 +1286,28 @@ struct Index {
 
   private paintInner(): void {
     const pm = this.screen.getPixelMap();
-    if (pm === null || this.canvasW <= 0 || this.canvasH <= 0) {
+    const view = this.viewport;
+    if (pm === null || view.scale <= 0) {
       return;
     }
-    const srcW = this.screen.width;
-    const srcH = this.screen.height;
-    if (srcW <= 0 || srcH <= 0) {
-      return;
-    }
-    const scale = Math.min(this.canvasW / srcW, this.canvasH / srcH);
-    const dw = srcW * scale;
-    const dh = srcH * scale;
-    const dx = (this.canvasW - dw) / 2;
-    const dy = (this.canvasH - dh) / 2;
     this.ctx.fillStyle = '#000000';
-    this.ctx.fillRect(0, 0, this.canvasW, this.canvasH);
-    this.ctx.drawImage(pm, dx, dy, dw, dh);
+    this.ctx.fillRect(0, 0, view.width, view.height);
+    this.ctx.drawImage(pm, view.left, view.top, view.sourceWidth * view.scale, view.sourceHeight * view.scale);
     this.drawnOnce = true;
+  }
+
+  private resizeView(width: number, height: number): void {
+    if (width !== this.viewport.width || height !== this.viewport.height ||
+      this.viewport.sourceWidth !== this.screen.width || this.viewport.sourceHeight !== this.screen.height) {
+      this.releasePointer();
+      this.viewport = new StreamViewport(width, height, this.screen.width, this.screen.height);
+    }
+    // 静止画面可能没有下一帧，旋转和输入法避让后也要立即重绘。
+    if (this.nativeRender) {
+      this.presentNative();
+    } else {
+      this.paint();
+    }
   }
 
   // ------------------------------------------------------------------
@@ -1150,20 +1329,27 @@ struct Index {
   }
 
   /** 选择采集窗口；id=0 表示整桌面。 */
-  private selectWindow(id: number, title: string): void {
+  private selectWindow(id: number): void {
     const session = this.session;
-    if (session === null) {
+    if (session === null || this.sending || this.selecting) {
       return;
     }
-    this.currentWindowId = id;
-    this.currentWindowTitle = title;
     this.windowPickerOpen = false;
-    this.windowNotice = '';
-    session.selectWindow(id);
+    if (!this.uncertainWindow && id === this.currentWindowId) {
+      return;
+    }
+    this.releasePointer();
+    this.closeKeyboard();
+    if ((this.uncertainWindow && id !== WindowTopic.DESKTOP) || !session.selectWindow(id)) {
+      this.notifyInput('未能切换，请返回桌面或断开重连');
+      return;
+    }
+    this.selecting = true;
+    this.windowNotice = '正在切换画面…';
   }
 
   private backToDesktop(): void {
-    this.selectWindow(WindowTopic.DESKTOP, '');
+    this.selectWindow(WindowTopic.DESKTOP);
   }
 
   private refreshWindows(): void {
@@ -1172,7 +1358,9 @@ struct Index {
       return;
     }
     session.refreshWindows();
-    this.windowNotice = '正在刷新窗口列表…';
+    if (!this.uncertainWindow) {
+      this.windowNotice = '正在刷新窗口列表…';
+    }
   }
 
   /** XComponent 原生渲染：把当前 RGBA 帧直接画进 Surface（不经过 PixelMap）。 */
@@ -1195,65 +1383,183 @@ struct Index {
     }
   }
 
-  /** 远端视口坐标 → 画布坐标（letterbox 反向映射），用于画远端光标。 */
-  private remoteToLocal(rx: number, ry: number): number[] {
-    const srcW = this.screen.width;
-    const srcH = this.screen.height;
-    if (srcW <= 0 || srcH <= 0 || this.canvasW <= 0 || this.canvasH <= 0) {
-      return [-1, -1];
+  private sendPointer(events: InputEvent[]): void {
+    const session = this.session;
+    if (session !== null) {
+      for (const input of events) {
+        session.sendInput(input);
+      }
     }
-    const scale = Math.min(this.canvasW / srcW, this.canvasH / srcH);
-    const dw = srcW * scale;
-    const dh = srcH * scale;
-    const dx = (this.canvasW - dw) / 2;
-    const dy = (this.canvasH - dh) / 2;
-    return [rx * scale + dx, ry * scale + dy];
   }
 
-  /** 触摸坐标 → 远端视口像素坐标（对端负责加 origin 偏移）。 */
-  private toRemote(localX: number, localY: number): number[] {
-    const srcW = this.screen.width;
-    const srcH = this.screen.height;
-    if (srcW <= 0 || srcH <= 0 || this.canvasW <= 0 || this.canvasH <= 0) {
-      return [0, 0];
-    }
-    const scale = Math.min(this.canvasW / srcW, this.canvasH / srcH);
-    const dw = srcW * scale;
-    const dh = srcH * scale;
-    const dx = (this.canvasW - dw) / 2;
-    const dy = (this.canvasH - dh) / 2;
-    let x = Math.floor((localX - dx) / scale);
-    let y = Math.floor((localY - dy) / scale);
-    if (x < 0) {
-      x = 0;
-    }
-    if (y < 0) {
-      y = 0;
-    }
-    if (x > srcW - 1) {
-      x = srcW - 1;
-    }
-    if (y > srcH - 1) {
-      y = srcH - 1;
-    }
-    return [x, y];
+  private releasePointer(): void {
+    this.sendPointer(this.pointer.release());
   }
 
   private sendTouch(event: TouchEvent): void {
-    const session = this.session;
-    if (session === null) {
+    if (event.type === TouchType.Cancel || !this.connected || this.readOnly || this.windowPickerOpen ||
+      this.selecting || this.uncertainWindow || this.sending) {
+      this.releasePointer();
       return;
     }
-    const touch = event.touches.length > 0 ? event.touches[0] : null;
-    if (touch === null) {
-      return;
-    }
-    const p = this.toRemote(touch.x, touch.y);
-    session.sendInput(InputEvent.mouseMove(p[0], p[1]));
+    const changed = event.changedTouches;
     if (event.type === TouchType.Down) {
-      session.sendInput(InputEvent.mouseButton(0, true, p[0], p[1]));
-    } else if (event.type === TouchType.Up) {
-      session.sendInput(InputEvent.mouseButton(0, false, p[0], p[1]));
+      const touch = changed.length > 0 ? changed[0] : event.touches[0];
+      if (touch !== undefined) {
+        this.sendPointer(this.pointer.down(this.viewport, touch.id, touch.x, touch.y));
+      }
+      return;
+    }
+    const id = this.pointer.activeId();
+    if (id < 0) {
+      return;
+    }
+    const up = event.type === TouchType.Up;
+    const points = changed.length > 0 || up ? changed : event.touches;
+    const point = points.find((item: TouchObject) => item.id === id);
+    if (point !== undefined) {
+      this.sendPointer(this.pointer.move(this.viewport, id, point.x, point.y));
+    }
+    if (up && (point !== undefined || changed.length === 0 || event.touches.length === 0)) {
+      this.releasePointer();
+    }
+  }
+
+  private rotateStream(auto: boolean): void {
+    this.releasePointer();
+    this.manualOrientation = !auto;
+    const mode = auto ? window.Orientation.AUTO_ROTATION_UNSPECIFIED :
+      (this.landscape ? window.Orientation.PORTRAIT : window.Orientation.AUTO_ROTATION_LANDSCAPE);
+    this.displayPolicy.rotate(getContext(this) as common.UIAbilityContext, mode, () => {
+      this.manualOrientation = false;
+      this.notifyInput('当前窗口不支持切换方向，请在全屏下重试');
+    });
+  }
+
+  private notifyInput(text: string): void {
+    if (this.noticeTimer >= 0) {
+      clearTimeout(this.noticeTimer);
+    }
+    this.inputNotice = text;
+    this.noticeTimer = setTimeout(() => {
+      this.inputNotice = '';
+      this.noticeTimer = -1;
+    }, 3200);
+  }
+
+  private closeKeyboard(): void {
+    if (this.focusTimer >= 0) {
+      clearTimeout(this.focusTimer);
+      this.focusTimer = -1;
+    }
+    if (this.keyboardMode === 'text') {
+      this.draftController.stopEditing();
+      this.getUIContext().getFocusController().clearFocus();
+    }
+    this.keyboardMode = 'closed';
+    this.composing = false;
+  }
+
+  private showKeyboard(mode: string): void {
+    if (!this.connected || this.readOnly || this.selecting || this.uncertainWindow || this.sending) {
+      return;
+    }
+    if ((mode === 'text' && !this.canType) || (mode === 'keys' && !this.canPressKeys)) {
+      const feature = !this.canType && !this.canPressKeys ? '键盘输入' : (mode === 'text' ? '文字输入' : '按键');
+      this.notifyInput(this.currentWindowId === WindowTopic.DESKTOP ? '主机不支持' + feature :
+        '当前主机不支持单窗口' + feature + '，请返回桌面或升级主机');
+      return;
+    }
+    this.releasePointer();
+    this.closeKeyboard();
+    this.keyboardMode = mode;
+    if (this.currentWindowId !== WindowTopic.DESKTOP) {
+      this.session?.refreshWindows();
+    }
+  }
+
+  private focusDraft(): void {
+    // TextInput 是按需挂载的。等本轮挂载结束再请求焦点，首次点击即可唤起输入法。
+    if (this.focusTimer >= 0) {
+      clearTimeout(this.focusTimer);
+    }
+    this.focusTimer = setTimeout(() => {
+      this.focusTimer = -1;
+      if (this.keyboardMode === 'text' && this.canType && this.currentScreen === 'stream') {
+        try {
+          this.getUIContext().getFocusController().requestFocus('remoteDraft');
+        } catch (e) {
+          this.notifyInput('请点输入栏唤起键盘');
+        }
+      }
+    }, 0);
+  }
+
+  private async sendDraft(): Promise<void> {
+    const session = this.session;
+    if (session === null || !this.canType || this.keyboardMode !== 'text' || this.sending ||
+      this.composing || this.selecting || this.uncertainWindow) {
+      return;
+    }
+    const draft = this.draft;
+    if (draft.recovery.length > 0) {
+      this.notifyInput('请先恢复或放弃上一次填写的文字');
+      return;
+    }
+    const value = draft.take();
+    if (value.length === 0) {
+      return;
+    }
+    const id = this.currentWindowId;
+    this.releasePointer();
+    this.sending = true;
+    let result = TextStatus.UNCERTAIN;
+    try {
+      result = await session.sendText(id, value);
+    } catch (e) {
+      // 发送可能部分完成，保留草稿，不能自动重发。
+    }
+    if (session !== this.session) {
+      return;
+    }
+    this.sending = false;
+    if (result === TextStatus.OK || result === TextStatus.LEGACY_SENT) {
+      if (result === TextStatus.LEGACY_SENT) {
+        this.notifyInput('已逐字发送，请在电脑上核对');
+      }
+      return;
+    }
+    draft.failed(value, this.currentWindowId === id && this.composing);
+    if (result === TextStatus.INVALID) {
+      this.notifyInput(this.bulkText ? '文字过长或包含非法控制字符' :
+        '旧主机每次限 ' + Proto.LEGACY_TEXT_LIMIT + ' 个单行字符');
+    } else if (result === TextStatus.UNAVAILABLE || result === TextStatus.FOCUS_CHANGED) {
+      this.notifyInput('未填写，请重新点击远端输入框并检查控制权限');
+    } else {
+      this.notifyInput('填写结果未确认，请先核对电脑画面，避免重复');
+    }
+  }
+
+  private async pressRemoteKey(scan: number, extended: boolean, ctrl: boolean): Promise<void> {
+    const session = this.session;
+    if (session === null || !this.canPressKeys || this.sending || this.keyboardMode !== 'keys') {
+      return;
+    }
+    let result = TextStatus.UNCERTAIN;
+    try {
+      result = await session.sendKey(scan, extended, ctrl);
+    } catch (e) {
+      // 结果未知，不能自动重复按键。
+    }
+    if (session !== this.session || result === TextStatus.OK || result === TextStatus.LEGACY_SENT) {
+      return;
+    }
+    if (result === TextStatus.FOCUS_CHANGED) {
+      this.notifyInput('按键未发送，请重新点击目标窗口');
+    } else if (result === TextStatus.UNAVAILABLE) {
+      this.notifyInput('按键未发送，请稍后再试或检查控制权限');
+    } else {
+      this.notifyInput('按键结果未确认，请先核对电脑画面');
     }
   }
 
@@ -1592,195 +1898,290 @@ struct Index {
 
   @Builder
   windowPickerOverlay() {
-    Column({ space: 10 }) {
+    Column({ space: 8 }) {
       Row() {
-        Text('选择采集窗口').fontSize(16).fontColor('#E6EDF3').fontWeight(FontWeight.Medium)
+        Text(this.uncertainWindow ? '请先返回桌面或重连' : '选择远程窗口')
+          .fontSize(16).fontColor('#E6EDF3').fontWeight(FontWeight.Medium)
         Blank()
-        Text('关闭').fontSize(13).fontColor('#8B949E')
-          .onClick(() => {
-            this.windowPickerOpen = false;
-          })
+        Button('关闭').height(36).fontSize(14).backgroundColor('#30363D')
+          .onClick(() => { this.windowPickerOpen = false; })
       }
       .width('100%')
 
-      if (this.windows.length === 0) {
-        Text('暂无可选窗口（对端可能不支持窗口模式）').fontSize(13).fontColor('#8B949E')
-          .width('100%').padding({ top: 20, bottom: 20 })
-      } else {
-        ForEach(this.windowPageItems(), (w: WindowInfo) => {
-          Row({ space: 8 }) {
-            Column({ space: 2 }) {
-              Text(w.title.length > 0 ? w.title : ('窗口 ' + w.id))
-                .fontSize(14).fontColor(w.selectable() ? '#E6EDF3' : '#6E7681')
-                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-              Text(w.width + '×' + w.height +
-                (w.isMinimized() ? ' · 已最小化' : '') +
-                (w.isCrossDisplay() ? ' · 跨显示器（不可选）' : ''))
-                .fontSize(11).fontColor('#8B949E')
-            }
-            .alignItems(HorizontalAlign.Start)
-            .layoutWeight(1)
-            if (w.selectable()) {
-              Text('选择').fontSize(13).fontColor('#58A6FF')
-                .onClick(() => {
-                  this.selectWindow(w.id, w.title);
-                })
-            }
+      List({ space: 6 }) {
+        if (this.windows.length === 0) {
+          ListItem() {
+            Text('暂无可选窗口').fontSize(14).fontColor('#8B949E')
           }
-          .width('100%')
-          .padding(10)
-          .backgroundColor(this.currentWindowId === w.id ? '#1F6FEB33' : '#21262D')
-          .borderRadius(8)
-        }, (w: WindowInfo) => w.id.toString())
+        }
+        ForEach(this.windowPageItems(), (w: WindowInfo) => {
+          ListItem() {
+            Row({ space: 8 }) {
+              Column({ space: 2 }) {
+                Text(w.title.length > 0 ? w.title : ('窗口 ' + w.id))
+                  .fontSize(14).fontColor(w.selectable() && !w.isMinimized() && !this.uncertainWindow ?
+                    '#E6EDF3' : '#8B949E')
+                  .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                Text(w.width + '×' + w.height + (w.isFocused() ? ' · 前台' : '') +
+                  (w.isMinimized() ? ' · 已最小化' : '') + (w.isCrossDisplay() ? ' · 跨显示器' : ''))
+                  .fontSize(11).fontColor('#8B949E')
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+              if (w.selectable() && !w.isMinimized() && !this.uncertainWindow) {
+                Text('选择').fontSize(14).fontColor('#79B8FF')
+              }
+            }
+            .width('100%').padding(10).borderRadius(8)
+            .backgroundColor(this.currentWindowId === w.id ? '#1F6FEB33' : '#21262D')
+            .enabled(w.selectable() && !w.isMinimized() && !this.uncertainWindow)
+            .onClick(() => { this.selectWindow(w.id); })
+          }
+        }, (w: WindowInfo) => w.id + ':' + w.title + ':' + w.flags + ':' + w.width + ':' + w.height)
+      }
+      .width('100%').layoutWeight(1)
 
+      if (this.windowPageCount() > 1) {
         Row({ space: 16 }) {
-          Text('上一页').fontSize(13).fontColor(this.windowPage > 0 ? '#58A6FF' : '#484F58')
+          Button('上一页').height(34).fontSize(13).enabled(this.windowPage > 0)
+            .onClick(() => { this.windowPage--; })
+          Text((this.windowPage + 1) + ' / ' + this.windowPageCount()).fontSize(12).fontColor('#CDD9E5')
+          Button('下一页').height(34).fontSize(13).enabled(this.windowPage < this.windowPageCount() - 1)
+            .onClick(() => { this.windowPage++; })
+        }
+      }
+      Row({ space: 8 }) {
+        Button('返回桌面').fontSize(14).height(38).layoutWeight(1).backgroundColor('#1F6FEB')
+          .onClick(() => { this.backToDesktop(); })
+        Button('刷新列表').fontSize(14).height(38).layoutWeight(1).backgroundColor('#30363D')
+          .onClick(() => { this.refreshWindows(); })
+      }
+      .width('100%')
+    }
+    .width('92%').height('92%').constraintSize({ maxWidth: 520, maxHeight: 500 })
+    .padding(12).backgroundColor('#161B22').borderRadius(16)
+  }
+
+  @Styles
+  toolStyle() {
+    .backgroundColor('#26313E').borderRadius(9).height(40).padding(0).layoutWeight(1)
+  }
+
+  @Builder
+  streamToolbar() {
+    Column({ space: 4 }) {
+      if (!this.landscape && this.connected) {
+        Row({ space: 8 }) {
+          Text(this.currentWindowId === 0 ? '桌面' : this.currentWindowTitle)
+            .fontSize(12).fontColor('#CDD9E5').layoutWeight(1).maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(this.remoteSize + '  ' + this.fpsText).fontSize(12).fontColor('#9BAAB9')
+          Text(DeviceCatalog.pathName(this.streamPath)).fontSize(12).fontColor('#56D797')
+        }.width('100%').padding({ left: 6, right: 6 })
+      }
+      Row({ space: 5 }) {
+        Button('返回', { type: ButtonType.Normal })
+          .toolStyle().fontSize(14).fontColor('#E6EDF3')
+          .onClick(() => { this.backToDevices(); })
+        if (this.windowMode) {
+          Button('窗口', { type: ButtonType.Normal })
+            .toolStyle().fontSize(14).fontColor('#E6EDF3')
+            .enabled(!this.sending && !this.selecting)
             .onClick(() => {
-              if (this.windowPage > 0) {
-                this.windowPage -= 1;
-              }
-            })
-          Text((this.windowPage + 1) + ' / ' + this.windowPageCount()).fontSize(12).fontColor('#8B949E')
-          Text('下一页').fontSize(13)
-            .fontColor(this.windowPage < this.windowPageCount() - 1 ? '#58A6FF' : '#484F58')
-            .onClick(() => {
-              if (this.windowPage < this.windowPageCount() - 1) {
-                this.windowPage += 1;
-              }
+              this.releasePointer();
+              this.windowPickerOpen = true;
+              this.windowPage = 0;
+              this.refreshWindows();
             })
         }
-        .width('100%')
-        .justifyContent(FlexAlign.Center)
-      }
-
-      Row({ space: 12 }) {
-        Text('整桌面').fontSize(13).fontColor('#58A6FF')
+        Button(this.landscape ? '竖屏' : '横屏', { type: ButtonType.Normal })
+          .toolStyle().fontSize(14).fontColor('#E6EDF3')
+          .onClick(() => { this.rotateStream(false); })
+        if (this.manualOrientation) {
+          Button('自动', { type: ButtonType.Normal })
+            .toolStyle().fontSize(14).fontColor('#E6EDF3')
+            .onClick(() => { this.rotateStream(true); })
+        }
+        Button(this.readOnly ? '仅观看' : '键盘', { type: ButtonType.Normal })
+          .height(40).layoutWeight(1).fontSize(14).borderRadius(9).padding(0)
+          .backgroundColor('#1F6FEB')
+          .enabled(this.connected && this.keyboardKnown && !this.readOnly &&
+            !this.selecting && !this.uncertainWindow && !this.sending)
+          .onClick(() => { this.showKeyboard(this.canType ? 'text' : 'keys'); })
+        Button('收起', { type: ButtonType.Normal })
+          .toolStyle().fontSize(14).fontColor('#E6EDF3').enabled(this.connected)
           .onClick(() => {
-            this.backToDesktop();
-          })
-        Text('刷新列表').fontSize(13).fontColor('#58A6FF')
-          .onClick(() => {
-            this.refreshWindows();
+            this.releasePointer();
+            this.toolsVisible = false;
           })
       }
       .width('100%')
     }
-    .width('88%')
-    .padding(16)
-    .backgroundColor('#161B22')
-    .borderRadius(12)
+    .width('100%').padding(6).backgroundColor('#111923')
+  }
+
+  @Builder
+  shortcut(label: string, scan: number, extended: boolean, ctrl: boolean) {
+    Button(label, { type: ButtonType.Normal })
+      .height(38).constraintSize({ minWidth: 44 }).fontSize(14)
+      .backgroundColor('#293747').borderRadius(8).padding({ left: 10, right: 10 })
+      .onClick(() => { this.pressRemoteKey(scan, extended, ctrl); })
+  }
+
+  @Builder
+  keyboardBar() {
+    Row({ space: 5 }) {
+      Button('收起').height(38).width(48).fontSize(14).padding(0).backgroundColor('#26313E')
+        .onClick(() => { this.closeKeyboard(); })
+      if (this.keyboardMode === 'text') {
+        TextInput({
+          text: this.draft.text,
+          placeholder: this.bulkText ? '输入到远端' : '逐字输入 · 最多 ' + Proto.LEGACY_TEXT_LIMIT + ' 字',
+          controller: this.draftController
+        })
+          .id('remoteDraft').layoutWeight(1).height(40).fontSize(15)
+          .fontColor('#F0F6FC').placeholderColor('#9BAAB9').backgroundColor('#24303D')
+          .padding({ left: 12, right: 12 }).borderRadius(10)
+          .type(InputType.Normal).enterKeyType(EnterKeyType.Send)
+          .enableKeyboardOnFocus(true).enableAutoFill(false)
+          .onAppear(() => { this.focusDraft(); })
+          .onChange((value: string, preview?: PreviewText) => {
+            if (this.keyboardMode === 'text') {
+              this.composing = preview !== undefined && preview.value.length > 0;
+              this.draft.text = value;
+            }
+          })
+          .onSubmit((key: EnterKeyType, event: SubmitEvent) => {
+            event.keepEditableState();
+            this.sendDraft();
+          })
+        if (this.draft.recovery.length > 0) {
+          Button('恢复').height(38).width(52).padding(0).fontSize(14).focusOnTouch(false)
+            .enabled(!this.composing).backgroundColor('#1F6FEB')
+            .onClick(() => { this.draft.restore(); })
+          Button('放弃').height(38).width(48).padding(0).fontSize(14).focusOnTouch(false)
+            .backgroundColor('#26313E')
+            .onClick(() => { this.draft.recovery = ''; })
+        } else {
+          Button(this.sending ? '等待' : '填写').height(38).width(52).padding(0)
+            .fontSize(14).backgroundColor('#1F6FEB').focusOnTouch(false)
+            .enabled(!this.sending && !this.composing && this.draft.text.length > 0)
+            .onClick(() => { this.sendDraft(); })
+          if (this.canPressKeys || this.currentWindowId !== WindowTopic.DESKTOP) {
+            Button('按键').height(38).width(48).padding(0).fontSize(14).backgroundColor('#26313E')
+              .enabled(!this.sending)
+              .onClick(() => { this.showKeyboard('keys'); })
+          }
+        }
+      } else {
+        Scroll() {
+          Row({ space: 5 }) {
+            this.shortcut('回车', 0x1C, false, false)
+            this.shortcut('退格', 0x0E, false, false)
+            this.shortcut('Esc', 0x01, false, false)
+            this.shortcut('Tab', 0x0F, false, false)
+            this.shortcut('←', 0x4B, true, false)
+            this.shortcut('↑', 0x48, true, false)
+            this.shortcut('↓', 0x50, true, false)
+            this.shortcut('→', 0x4D, true, false)
+            this.shortcut('Delete', 0x53, true, false)
+            this.shortcut('Ctrl+A', 0x1E, false, true)
+            this.shortcut('Ctrl+C', 0x2E, false, true)
+            this.shortcut('Ctrl+V', 0x2F, false, true)
+            this.shortcut('Ctrl+Z', 0x2C, false, true)
+          }
+        }
+        .scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).layoutWeight(1).height(40)
+        if (this.canType || this.currentWindowId !== WindowTopic.DESKTOP) {
+          Button('文字').height(38).width(50).padding(0).fontSize(14).backgroundColor('#1F6FEB')
+            .onClick(() => { this.showKeyboard('text'); })
+        }
+      }
+    }
+    .width('100%').height(52).padding({ left: 6, right: 6 }).backgroundColor('#111923')
+  }
+
+  @Builder
+  streamCanvas() {
+    Stack({ alignContent: Alignment.TopStart }) {
+      if (this.nativeRender) {
+        XComponent({ id: 'lrcSurface', type: XComponentType.SURFACE, libraryname: 'entry' })
+          .width('100%').height('100%')
+          .onLoad(() => { this.presentNative(); })
+          .onAreaChange((oldArea: Area, area: Area) => {
+            this.resizeView(Number(area.width), Number(area.height));
+          })
+          .onTouch((event: TouchEvent) => { this.sendTouch(event); })
+      } else {
+        Canvas(this.ctx)
+          .width('100%').height('100%').backgroundColor('#000000')
+          .onReady(() => {
+            this.ctx.imageSmoothingEnabled = true;
+            this.paint();
+          })
+          .onAreaChange((oldArea: Area, area: Area) => {
+            this.resizeView(Number(area.width), Number(area.height));
+          })
+          .onTouch((event: TouchEvent) => { this.sendTouch(event); })
+      }
+
+      if (this.cursorVisible && this.viewport.scale > 0 && this.cursorX >= 0 && this.cursorY >= 0 &&
+        this.cursorX < this.viewport.sourceWidth && this.cursorY < this.viewport.sourceHeight) {
+        Circle()
+          .width(12).height(12).fill('#FFFFFF').stroke('#000000').strokeWidth(1.5)
+          .position({
+            x: this.viewport.localX(this.cursorX) - 6,
+            y: this.viewport.localY(this.cursorY) - 6
+          })
+          .hitTestBehavior(HitTestMode.None)
+      }
+      if (!this.connected || this.windowNotice.length > 0 || this.inputNotice.length > 0) {
+        Text(this.inputNotice.length > 0 ? this.inputNotice :
+          (this.connected ? this.windowNotice : this.streamStatus))
+          .fontSize(13).fontColor('#F0F6FC').maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+          .padding(10).margin(8).borderRadius(10).backgroundColor('#E6222C38')
+          .hitTestBehavior(HitTestMode.None)
+      }
+      if (!this.toolsVisible) {
+        Column() {
+          Button('工具').height(40).fontSize(14).backgroundColor('#DA1C354F')
+            .onClick(() => {
+              this.releasePointer();
+              this.toolsVisible = true;
+            })
+        }
+        .width('100%').height('100%').padding(8)
+        .alignItems(HorizontalAlign.End).justifyContent(FlexAlign.End)
+        .hitTestBehavior(HitTestMode.None)
+      }
+    }
+    .width('100%').layoutWeight(1).clip(true).backgroundColor('#000000')
   }
 
   @Builder
   streamView() {
-    Stack({ alignContent: Alignment.TopStart }) {
-      if (this.nativeRender) {
-        XComponent({ id: 'lrcSurface', type: XComponentType.SURFACE, libraryname: 'entry' })
-          .width('100%')
-          .height('100%')
-          .onAreaChange((oldArea: Area, newArea: Area) => {
-            this.canvasW = Number(newArea.width);
-            this.canvasH = Number(newArea.height);
-          })
-          .onTouch((event: TouchEvent) => {
-            this.sendTouch(event);
-          })
-      } else {
-        Canvas(this.ctx)
-          .width('100%')
-          .height('100%')
-          .backgroundColor('#000000')
-          .onReady(() => {
-            this.ctx.imageSmoothingEnabled = true;
-          })
-          .onAreaChange((oldArea: Area, newArea: Area) => {
-            this.canvasW = Number(newArea.width);
-            this.canvasH = Number(newArea.height);
-            this.paint();
-          })
-          .onTouch((event: TouchEvent) => {
-            this.sendTouch(event);
-          })
-      }
-
-      Column({ space: 4 }) {
-        Row({ space: 10 }) {
-          Text('◀ 返回').fontSize(14).fontColor('#58A6FF')
-            .onClick(() => {
-              this.backToDevices();
-            })
-          Blank()
-          Text(this.fpsText).fontSize(12).fontColor('#8B949E')
-        }
-        .width('100%')
-        Row({ space: 10 }) {
-          Text(this.streamStatus).fontSize(12).fontColor('#E6EDF3').maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
-          Text(this.remoteSize).fontSize(12).fontColor('#8B949E')
-          Text(this.streamPath.length > 0 ? DeviceCatalog.pathName(this.streamPath) : '')
-            .fontSize(12).fontColor('#3FB950')
-        }
-        .width('100%')
-        Row({ space: 12 }) {
-          if (this.currentWindowId !== 0 && this.currentWindowTitle.length > 0) {
-            Text('窗口：' + this.currentWindowTitle).fontSize(12).fontColor('#D29922').maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
-          } else {
-            Text('桌面').fontSize(12).fontColor('#8B949E').layoutWeight(1)
-          }
-          if (this.windowMode) {
-            Text('窗口列表').fontSize(13).fontColor('#58A6FF')
-              .padding({ left: 10, right: 10, top: 8, bottom: 8 })
-              .onClick(() => {
-                this.windowPickerOpen = true;
-                this.windowPage = 0;
-                this.refreshWindows();
-              })
-            if (this.currentWindowId !== 0) {
-              Text('返回桌面').fontSize(13).fontColor('#58A6FF')
-                .padding({ left: 10, right: 10, top: 8, bottom: 8 })
-                .onClick(() => {
-                  this.backToDesktop();
-                })
-            }
-          }
-        }
-        .width('100%')
-        if (this.windowNotice.length > 0) {
-          Text(this.windowNotice).fontSize(11).fontColor('#D29922').width('100%')
+    Stack() {
+      Column() {
+        this.streamCanvas()
+        if (this.keyboardMode !== 'closed') {
+          this.keyboardBar()
+        } else if (this.toolsVisible) {
+          this.streamToolbar()
         }
       }
-      .width('100%')
-      .padding({ left: 14, right: 14, top: 10, bottom: 10 })
-      .backgroundColor('#CC161B22')
-
-      if (this.cursorVisible && this.cursorX >= 0 && this.cursorY >= 0) {
-        // 远端光标：小箭头（用圆点 + 描边，避免引入图片资源）
-        Circle()
-          .width(12)
-          .height(12)
-          .fill('#FFFFFF')
-          .stroke('#000000')
-          .strokeWidth(1.5)
-          .position({
-            x: this.remoteToLocal(this.cursorX, this.cursorY)[0] - 6,
-            y: this.remoteToLocal(this.cursorX, this.cursorY)[1] - 6
-          })
-          .hitTestBehavior(HitTestMode.None)
-      }
-
+      .width('100%').height('100%')
+      .onAreaChange((oldArea: Area, area: Area) => {
+        this.landscape = Number(area.width) > Number(area.height);
+      })
       if (this.windowPickerOpen) {
         Column() {
           this.windowPickerOverlay()
         }
-        .width('100%')
-        .height('100%')
-        .justifyContent(FlexAlign.Center)
-        .backgroundColor('#99000000')
+        .width('100%').height('100%').justifyContent(FlexAlign.Center)
+        .backgroundColor('#99000000').hitTestBehavior(HitTestMode.Default)
       }
     }
-    .width('100%')
-    .height('100%')
+    .width('100%').height('100%')
   }
 
   build() {

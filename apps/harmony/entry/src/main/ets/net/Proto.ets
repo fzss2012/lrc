@@ -26,6 +26,9 @@ export class MsgType {
   static readonly VIDEO_AU: number = 0x14;
   static readonly AUDIO_FRAME: number = 0x15;
   static readonly INPUT_EVENT: number = 0x20;
+  static readonly TEXT_COMMIT: number = 0x21;
+  static readonly TEXT_RESULT: number = 0x22;
+  static readonly WINDOW_KEY: number = 0x23;
   static readonly REQUEST_FULL: number = 0x30;
   static readonly SELECT_DISPLAY: number = 0x31;
   static readonly DISPLAY_LIST: number = 0x32;
@@ -63,6 +66,18 @@ export class FeatureBits {
   static readonly FRAME_RATE_HINT: number = 1 << 8;
   /** 被控端只投屏/协助（只有 HostCaps 有意义）。 */
   static readonly VIEW_ONLY: number = 1 << 9;
+  static readonly TEXT_COMMIT: number = 1 << 10;
+  static readonly WINDOW_KEY: number = 1 << 11;
+}
+
+export class TextStatus {
+  static readonly OK: number = 0;
+  static readonly FOCUS_CHANGED: number = 1;
+  static readonly UNAVAILABLE: number = 2;
+  static readonly INVALID: number = 3;
+  static readonly UNCERTAIN: number = 4;
+  /** 仅供本地 UI 区分旧主机无回执的逐字输入，不在线上传输。 */
+  static readonly LEGACY_SENT: number = 5;
 }
 
 /** CAPS.codec_mask 的位定义（不是 CodecTag 的编号，是能力位）。 */
@@ -104,6 +119,11 @@ export class Caps {
     return this.supports(FeatureBits.WINDOW_MODE);
   }
 
+  windowKey(): boolean {
+    return this.windowMode() && this.supports(FeatureBits.KEYBOARD) &&
+      this.supports(FeatureBits.TEXT_COMMIT) && this.supports(FeatureBits.WINDOW_KEY);
+  }
+
   viewOnly(): boolean {
     return this.supports(FeatureBits.VIEW_ONLY);
   }
@@ -124,12 +144,6 @@ export class Caps {
   }
 
   /**
-   * HarmonyOS 主控端能力：窗口 + 多屏 + 帧率提示；块模式兜底。
-   *
-   * 不声明视频/音频（Harmony 视频/音频通道未实现）——被控端据此不启动编码器，
-   * 这就是"移动端不再需要给被控端加 --video off"的来源（CAPABILITIES.md §6）。
-   */
-  /**
    * HarmonyOS 被控端能力（投屏/协助）：块编码，不声明视频/音频。
    *
    * - allowInput=false：声明 VIEW_ONLY，客户端隐藏/禁用键鼠入口；
@@ -147,9 +161,11 @@ export class Caps {
     return Caps.mobileHost(false, maxFps, maxBlockSize);
   }
 
+  /** 主控端支持窗口、键盘、输入法和整段输入。画面沿用块模式，无音视频通道。 */
   static mobileController(maxFps: number = 60, maxBlockSize: number = 64): Caps {
     return new Caps(
-      FeatureBits.WINDOW_MODE | FeatureBits.MULTI_DISPLAY | FeatureBits.FRAME_RATE_HINT,
+      FeatureBits.WINDOW_MODE | FeatureBits.MULTI_DISPLAY | FeatureBits.FRAME_RATE_HINT |
+        FeatureBits.KEYBOARD | FeatureBits.IME | FeatureBits.TEXT_COMMIT | FeatureBits.WINDOW_KEY,
       maxFps,
       maxBlockSize,
       CodecBits.BLOCKS,
@@ -406,6 +422,7 @@ export class IncomingKind {
   static readonly AUTH: string = 'auth';
   /** 被控端能力回应（HOST_CAPS）：只有发过 ClientCaps 才会收到。 */
   static readonly HOST_CAPS: string = 'host_caps';
+  static readonly TEXT_RESULT: string = 'text_result';
   static readonly DISPLAYS: string = 'displays';
   static readonly WINDOWS: string = 'windows';
   static readonly CAPTURE_RECT: string = 'capture_rect';
@@ -428,6 +445,8 @@ export class Incoming {
   authOk: boolean = false;
   authReason: number = 0;
   caps: Caps | null = null;
+  requestId: number = 0;
+  textStatus: number = TextStatus.UNCERTAIN;
   displays: DisplayInfo[] = [];
   windows: WindowInfo[] = [];
   captureRect: CaptureRectInfo | null = null;
@@ -511,6 +530,9 @@ export class InputEvent {
 }
 
 export class Proto {
+  static readonly MAX_TEXT_BYTES: number = 16384;
+  static readonly LEGACY_TEXT_LIMIT: number = 64;
+
   /** 解码一条 payload（首字节是消息类型）。 */
   static parse(payload: Uint8Array): Incoming {
     const r = new ByteReader(payload);
@@ -534,6 +556,15 @@ export class Proto {
     if (type === MsgType.HOST_CAPS) {
       const msg = new Incoming(IncomingKind.HOST_CAPS, type);
       msg.caps = new Caps(r.u32(), r.u16(), r.u16(), r.u8(), r.u8());
+      return msg;
+    }
+    if (type === MsgType.TEXT_RESULT) {
+      const msg = new Incoming(IncomingKind.TEXT_RESULT, type);
+      msg.requestId = r.u32();
+      msg.textStatus = r.u8();
+      if (r.remaining() !== 0 || msg.textStatus > TextStatus.UNCERTAIN) {
+        throw new ProtocolException('非法文本回执');
+      }
       return msg;
     }
     if (type === MsgType.DISPLAY_LIST) {
@@ -730,6 +761,83 @@ export class Proto {
     const w = new ByteWriter(32);
     w.u8(MsgType.INPUT_EVENT);
     event.encode(w);
+    return w.toUint8Array();
+  }
+
+  static key(scancode: number, down: boolean, extended: boolean): Uint8Array {
+    const w = new ByteWriter(6);
+    w.u8(MsgType.INPUT_EVENT);
+    w.u8(3);
+    w.u16(scancode);
+    w.bool(down);
+    w.bool(extended);
+    return w.toUint8Array();
+  }
+
+  static keyUnicode(codepoint: number, down: boolean): Uint8Array {
+    const w = new ByteWriter(7);
+    w.u8(MsgType.INPUT_EVENT);
+    w.u8(4);
+    w.u32(codepoint);
+    w.bool(down);
+    return w.toUint8Array();
+  }
+
+  static windowKey(requestId: number, windowId: number, scancode: number, extended: boolean, ctrl: boolean): Uint8Array {
+    if (!Number.isInteger(requestId) || requestId < 1 || requestId > 0xffffffff ||
+      !Number.isInteger(windowId) || windowId <= WindowTopic.DESKTOP || windowId >= WindowTopic.REFRESH ||
+      !Number.isInteger(scancode) || scancode < 1 || scancode > 0x7f) {
+      throw new ProtocolException('非法窗口按键');
+    }
+    const w = new ByteWriter(12);
+    w.u8(MsgType.WINDOW_KEY);
+    w.u32(requestId);
+    w.u32(windowId);
+    w.u16(scancode);
+    w.u8((extended ? 1 : 0) | (ctrl ? 2 : 0));
+    return w.toUint8Array();
+  }
+
+  static normalizeText(text: string): string {
+    return text.replace(/\r\n/g, '\n');
+  }
+
+  static validText(windowId: number, raw: string, submit: boolean = false): boolean {
+    return Proto.validNormalizedText(windowId, Proto.normalizeText(raw), submit);
+  }
+
+  private static validNormalizedText(windowId: number, text: string, submit: boolean): boolean {
+    if (!Number.isInteger(windowId) || windowId < 0 || windowId >= WindowTopic.REFRESH ||
+      (submit && windowId === WindowTopic.DESKTOP) || text.length === 0 || text.length > Proto.MAX_TEXT_BYTES) {
+      return false;
+    }
+    for (let i = 0; i < text.length; i++) {
+      const cp = text.codePointAt(i);
+      if (cp === undefined || (cp >= 0xd800 && cp <= 0xdfff) || cp === 127 ||
+        (cp < 32 && (submit || (cp !== 10 && cp !== 9)))) {
+        return false;
+      }
+      if (cp > 0xffff) {
+        i++;
+      }
+    }
+    return Utf8.encode(text).length <= Proto.MAX_TEXT_BYTES;
+  }
+
+  static textCommit(requestId: number, windowId: number, raw: string, submit: boolean = false): Uint8Array {
+    const text = Proto.normalizeText(raw);
+    if (!Number.isInteger(requestId) || requestId < 1 || requestId > 0xffffffff ||
+      !Proto.validNormalizedText(windowId, text, submit)) {
+      throw new ProtocolException('非法文本请求');
+    }
+    const bytes = Utf8.encode(text);
+    const w = new ByteWriter(14 + bytes.length);
+    w.u8(MsgType.TEXT_COMMIT);
+    w.u32(requestId);
+    w.u32(windowId);
+    w.bool(submit);
+    w.u32(bytes.length);
+    w.bytes(bytes);
     return w.toUint8Array();
   }
 

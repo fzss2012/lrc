@@ -10,6 +10,8 @@
 
 ## 文档
 
+**手机控制电脑**　连接后点底部「横屏」或「键盘」。收起工具栏后点右下角「工具」恢复。单窗口按键需要同步升级 Windows 或 Linux X11 主机，旧主机可返回整桌面使用键盘。[屏幕方向、软键盘和真机验证](docs/05-手机横屏与键盘.md)
+
 | 文档 | 内容 |
 |---|---|
 | [01-两个项目的分析](docs/01-两个项目的分析.md) | 两个参考项目做了什么、线格式/握手/可靠 UDP/信令/目录的完整拆解 |
@@ -48,6 +50,8 @@ artifacts/                  实测截图与被控帧
 ```
 
 ## 构建 & 装到模拟器
+
+在 DevEco Studio 中打开本目录，使用 HarmonyOS 6.0.2（API 22）。若还没有本机 `build-profile.json5`，请复制 `build-profile.template.json5` 为同名配置文件。真机安装须在 Signing Configs 里配置与当前包名匹配的签名。保留已有签名，勿提交证书和口令。
 
 ```powershell
 $env:DEVECO_SDK_HOME = 'C:\Program Files\Huawei\DevEco Studio\sdk'

@@ -9,7 +9,8 @@
  */
 import { describe, it, expect } from '@ohos/hypium';
 import { ByteReader, ByteWriter, ProtocolException } from '../main/ets/net/Wire';
-import { Caps, CodecBits, FeatureBits, InputEvent, Proto } from '../main/ets/net/Proto';
+import { Caps, CodecBits, FeatureBits, InputEvent, Proto, TextStatus } from '../main/ets/net/Proto';
+import { RemoteKeyboard } from '../main/ets/net/RemoteKeyboard';
 import { mapInputToScreen } from '../main/ets/net/InputMapping';
 import { UdpConst, UdpWire } from '../main/ets/net/UdpWire';
 import { RelayEnvelope } from '../main/ets/net/RelayEnvelope';
@@ -254,6 +255,7 @@ export default function protocolTest() {
       const caps = Caps.mobileController(60);
       expect(caps.viewOnly()).assertFalse();
       expect(caps.windowMode()).assertTrue();
+      expect(caps.windowKey()).assertTrue();
       expect(caps.supports(FeatureBits.FRAME_RATE_HINT)).assertTrue();
     });
 
@@ -265,6 +267,194 @@ export default function protocolTest() {
       const viewOnly = Caps.mobileHost(false, 30, 1280);
       expect(viewOnly.viewOnly()).assertTrue();
       expect(viewOnly.features).assertEqual(FeatureBits.VIEW_ONLY);
+    });
+  });
+
+  describe('远程键盘', () => {
+    it('commit_waits_for_matching_reply_and_never_appends_enter', 0, async () => {
+      const packets: Uint8Array[] = [];
+      const keyboard = new RemoteKeyboard((payload: Uint8Array, id: number): boolean => {
+        packets.push(payload);
+        return true;
+      });
+      const caps = Caps.mobileController();
+      const task = keyboard.sendText(caps, 8, '中文🙂');
+      keyboard.result(42, TextStatus.OK);
+      expect(await keyboard.sendText(caps, 8, '重复')).assertEqual(TextStatus.UNAVAILABLE);
+      expect(await keyboard.sendKey(caps, 8, 0x1c, false, false)).assertEqual(TextStatus.UNAVAILABLE);
+      expect(packets.length).assertEqual(1);
+      expect(packets[0][0]).assertEqual(0x21);
+      expect(packets[0][9]).assertEqual(0);
+      keyboard.result(1, TextStatus.FOCUS_CHANGED);
+      expect(await task).assertEqual(TextStatus.FOCUS_CHANGED);
+      const next = keyboard.sendText(caps, 8, '再试');
+      keyboard.result(1, TextStatus.OK);
+      keyboard.close();
+      expect(await next).assertEqual(TextStatus.UNCERTAIN);
+      expect(packets.length).assertEqual(2);
+    });
+
+    it('legacy_unicode_sends_scalar_pairs_and_rejects_unsafe_text_before_writing', 0, async () => {
+      const packets: Uint8Array[] = [];
+      const keyboard = new RemoteKeyboard((payload: Uint8Array, id: number): boolean => {
+        packets.push(payload);
+        return true;
+      });
+      expect(await keyboard.sendText(null, 0, '两行\n文字')).assertEqual(TextStatus.INVALID);
+      expect(await keyboard.sendText(null, 0, '字'.repeat(65))).assertEqual(TextStatus.INVALID);
+      expect(await keyboard.sendText(Caps.mobileHostViewOnly(), 0, '只读')).assertEqual(TextStatus.UNAVAILABLE);
+      expect(await keyboard.sendText(Caps.mobileHost(true), 0, '无 IME')).assertEqual(TextStatus.UNAVAILABLE);
+      expect(packets.length).assertEqual(0);
+      expect(await keyboard.sendText(null, 0, '中🙂')).assertEqual(TextStatus.LEGACY_SENT);
+      expect(packets.length).assertEqual(4);
+      for (let i = 0; i < 4; i++) {
+        const wire = new ByteReader(packets[i]);
+        expect(wire.u8()).assertEqual(0x20);
+        expect(wire.u8()).assertEqual(4);
+        expect(wire.u32()).assertEqual(i < 2 ? 0x4e2d : 0x1f642);
+        expect(wire.bool()).assertEqual(i % 2 === 0);
+      }
+    });
+
+    it('legacy_stops_between_batches_on_disconnect', 0, async () => {
+      let count = 0;
+      const keyboard = new RemoteKeyboard((payload: Uint8Array, id: number): boolean => {
+        count++;
+        return true;
+      });
+      const task = keyboard.sendText(null, 0, '🙂'.repeat(64));
+      expect(count).assertEqual(16);
+      keyboard.close();
+      expect(await task).assertEqual(TextStatus.UNCERTAIN);
+      expect(count).assertEqual(16);
+    });
+
+    it('window_keys_share_request_ids_and_match_out_of_order_results', 0, async () => {
+      const packets: Uint8Array[] = [];
+      const keyboard = new RemoteKeyboard((payload: Uint8Array, id: number): boolean => {
+        expect(id).assertEqual(8);
+        packets.push(payload);
+        return true;
+      });
+      const caps = Caps.mobileController();
+      const first = keyboard.sendKey(caps, 8, 0x4b, true, true);
+      const second = keyboard.sendKey(caps, 8, 0x1c, false, false);
+      expect(packets.length).assertEqual(2);
+      const wire = new ByteReader(packets[0]);
+      expect(wire.u8()).assertEqual(0x23);
+      expect(wire.u32()).assertEqual(1);
+      expect(wire.u32()).assertEqual(8);
+      expect(wire.u16()).assertEqual(0x4b);
+      expect(wire.u8()).assertEqual(3);
+      keyboard.result(2, TextStatus.FOCUS_CHANGED);
+      expect(await second).assertEqual(TextStatus.FOCUS_CHANGED);
+      keyboard.result(1, TextStatus.OK);
+      expect(await first).assertEqual(TextStatus.OK);
+      const text = keyboard.sendText(caps, 8, '你好');
+      expect(packets[2][1]).assertEqual(3);
+      keyboard.result(2, TextStatus.OK);
+      keyboard.result(3, TextStatus.FOCUS_CHANGED);
+      expect(await text).assertEqual(TextStatus.FOCUS_CHANGED);
+      const last = keyboard.sendKey(caps, 8, 0x0e, false, false);
+      expect(packets[3][1]).assertEqual(4);
+      keyboard.close();
+      expect(await last).assertEqual(TextStatus.UNCERTAIN);
+    });
+
+    it('limits_pending_keys_and_completes_all_waiters_on_close', 0, async () => {
+      const caps = Caps.mobileController();
+      let count = 0;
+      const keyboard = new RemoteKeyboard((payload: Uint8Array, id: number): boolean => {
+        count++;
+        return true;
+      });
+      const pending: Promise<number>[] = [];
+      for (let i = 0; i < 16; i++) {
+        pending.push(keyboard.sendKey(caps, 4, 0x0e, false, false));
+      }
+      expect(await keyboard.sendKey(caps, 4, 0x0e, false, false)).assertEqual(TextStatus.UNAVAILABLE);
+      expect(count).assertEqual(16);
+      keyboard.close();
+      for (const result of pending) {
+        expect(await result).assertEqual(TextStatus.UNCERTAIN);
+      }
+    });
+
+    it('never_falls_back_to_untargeted_events_for_a_window', 0, async () => {
+      let count = 0;
+      const keyboard = new RemoteKeyboard((payload: Uint8Array, id: number): boolean => {
+        count++;
+        return true;
+      });
+      const older = Caps.mobileController();
+      older.features &= ~FeatureBits.WINDOW_MODE;
+      expect(older.windowKey()).assertFalse();
+      expect(await keyboard.sendKey(older, 9, 0x1c, false, false)).assertEqual(TextStatus.UNAVAILABLE);
+      older.features |= FeatureBits.WINDOW_MODE;
+      older.features &= ~FeatureBits.WINDOW_KEY;
+      expect(await keyboard.sendKey(older, 9, 0x1c, false, false)).assertEqual(TextStatus.UNAVAILABLE);
+      older.features &= ~FeatureBits.TEXT_COMMIT;
+      expect(await keyboard.sendText(older, 9, 'a')).assertEqual(TextStatus.UNAVAILABLE);
+      expect(await keyboard.sendText(null, 9, 'a')).assertEqual(TextStatus.UNAVAILABLE);
+      expect(await keyboard.sendKey(null, 9, 0x1c, false, false)).assertEqual(TextStatus.UNAVAILABLE);
+      expect(count).assertEqual(0);
+    });
+
+    it('normalizes_crlf_once_before_utf8_length_and_keeps_legacy_single_line', 0, async () => {
+      const caps = Caps.mobileController();
+      const packets: Uint8Array[] = [];
+      const keyboard = new RemoteKeyboard((payload: Uint8Array, id: number): boolean => {
+        packets.push(payload);
+        return true;
+      });
+      expect(await keyboard.sendText(null, 0, 'a\r\nb')).assertEqual(TextStatus.INVALID);
+      expect(await keyboard.sendText(caps, 8, 'a\rb')).assertEqual(TextStatus.INVALID);
+      expect(await keyboard.sendText(caps, 8, 'a\r\r\nb')).assertEqual(TextStatus.INVALID);
+      expect(Proto.validText(8, 'a\r\nb', true)).assertFalse();
+      expect(Proto.validText(8, 'a'.repeat(16383) + '\r\n')).assertTrue();
+      const text = keyboard.sendText(caps, 8, 'a\r\nb');
+      expect(packets.length).assertEqual(1);
+      expect(packets[0].length).assertEqual(17);
+      expect(packets[0][10]).assertEqual(3);
+      expect(packets[0][15]).assertEqual(10);
+      keyboard.result(1, TextStatus.OK);
+      expect(await text).assertEqual(TextStatus.OK);
+    });
+
+    it('ctrl_and_extended_scancode_are_released_in_reverse_order', 0, async () => {
+      const packets: Uint8Array[] = [];
+      const keyboard = new RemoteKeyboard((payload: Uint8Array, id: number): boolean => {
+        packets.push(payload);
+        return true;
+      });
+      expect(await keyboard.sendKey(Caps.mobileHostViewOnly(), 0, 0x1c, false, false)).assertEqual(TextStatus.UNAVAILABLE);
+      expect(await keyboard.sendKey(null, 0, 0x4b, true, true)).assertEqual(TextStatus.LEGACY_SENT);
+      expect(packets.length).assertEqual(4);
+      for (let i = 0; i < 4; i++) {
+        const wire = new ByteReader(packets[i]);
+        expect(wire.u8()).assertEqual(0x20);
+        expect(wire.u8()).assertEqual(3);
+        expect(wire.u16()).assertEqual(i === 0 || i === 3 ? 0x1d : 0x4b);
+        expect(wire.bool()).assertEqual(i < 2);
+        expect(wire.bool()).assertEqual(i === 1 || i === 2);
+      }
+    });
+
+    it('text_is_bounded_by_utf8_bytes_and_results_are_strict', 0, () => {
+      expect(Proto.validText(0, '🙂'.repeat(4096))).assertTrue();
+      expect(Proto.validText(0, '🙂'.repeat(4097))).assertFalse();
+      expect(Proto.validText(0, 'a\r')).assertFalse();
+      expect(Proto.validText(0, 'a\u0000')).assertFalse();
+      expect(Proto.validText(0, String.fromCharCode(0xd800))).assertFalse();
+      expect(Proto.validText(0, 'a', true)).assertFalse();
+      expect(Proto.validText(4, 'a\nb', true)).assertFalse();
+      let invalid = false;
+      try {
+        Proto.parse(new Uint8Array([0x22, 1, 0, 0, 0, TextStatus.LEGACY_SENT]));
+      } catch (e) {
+        invalid = true;
+      }
+      expect(invalid).assertTrue();
     });
   });
 

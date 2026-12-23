@@ -7,11 +7,13 @@
  */
 import { describe, it, expect } from '@ohos/hypium';
 import {
-  IncomingKind, MsgType, Proto, ServerHello, SessionRoute
+  Caps, FeatureBits, IncomingKind, MsgType, Proto, ServerHello, SessionRoute
 } from '../main/ets/net/Proto';
 import { Utf8 } from '../main/ets/net/Utf8';
+import { ByteReader } from '../main/ets/net/Wire';
 import {
-  CAPS_VECTORS, CAPTURE_RECT_VECTORS, HMAC_VECTORS, INVALID_VECTORS, WINDOW_LIST_VECTORS
+  CAPS_VECTORS, CAPTURE_RECT_VECTORS, HMAC_VECTORS, INVALID_VECTORS,
+  TEXT_COMMIT_VECTORS, TEXT_RESULT_VECTORS, WINDOW_KEY_VECTORS, WINDOW_LIST_VECTORS
 } from './ConformanceVectors';
 
 function hexToBytes(text: string): Uint8Array {
@@ -83,15 +85,67 @@ export default function conformanceTest() {
     });
 
     it('client_caps_encoding_matches_mobile_profile', 0, () => {
-      // 本端移动主控端：窗口 + 多屏 + 帧率提示，无视频/音频（被控端不会启动编码器）
+      // 本端移动主控端：窗口 + 多屏 + 帧率提示 + 键盘/IME/整段输入，无视频/音频（被控端不会启动编码器）
       const caps = Proto.mobileControllerCaps(60);
       const payload = Proto.clientCaps(caps);
       expect(payload[0]).assertEqual(MsgType.CLIENT_CAPS);
       expect(payload.length).assertEqual(11);
-      expect(bytesToHex(payload)).assertEqual('08030100003c0040000700');
+      expect(bytesToHex(payload)).assertEqual('08630d00003c0040000700');
       expect(caps.windowMode()).assertTrue();
       expect(caps.audioOpus()).assertFalse();
       expect(caps.preferredVideoCodec()).assertEqual(0);
+    });
+  });
+
+  describe('conformance: 可选整段输入兼容性', () => {
+    it('window_keys_match_host_vectors', 0, () => {
+      expect(Proto.mobileControllerCaps().supports(FeatureBits.WINDOW_KEY)).assertTrue();
+      expect(Caps.mobileHost(true).supports(FeatureBits.WINDOW_KEY)).assertFalse();
+      expect(WINDOW_KEY_VECTORS.length).assertEqual(4);
+      for (const hex of WINDOW_KEY_VECTORS) {
+        const r = new ByteReader(hexToBytes(hex));
+        expect(r.u8()).assertEqual(MsgType.WINDOW_KEY);
+        const requestId = r.u32();
+        const windowId = r.u32();
+        const scan = r.u16();
+        const flags = r.u8();
+        expect(bytesToHex(Proto.windowKey(requestId, windowId, scan, (flags & 1) !== 0, (flags & 2) !== 0)))
+          .assertEqual(hex);
+      }
+    });
+
+    it('text_commit_is_controller_only', 0, () => {
+      const caps = Proto.mobileControllerCaps();
+      expect(caps.supports(FeatureBits.TEXT_COMMIT)).assertTrue();
+      expect(caps.supports(FeatureBits.KEYBOARD)).assertTrue();
+      expect(caps.supports(FeatureBits.IME)).assertTrue();
+      expect(Caps.mobileHost(true).supports(FeatureBits.TEXT_COMMIT)).assertFalse();
+      expect(Caps.mobileHostViewOnly().supports(FeatureBits.TEXT_COMMIT)).assertFalse();
+      expect(TEXT_COMMIT_VECTORS.length > 0).assertTrue();
+      for (const hex of TEXT_COMMIT_VECTORS) {
+        const payload = hexToBytes(hex);
+        const wire = new ByteReader(payload);
+        expect(wire.u8()).assertEqual(MsgType.TEXT_COMMIT);
+        const requestId = wire.u32();
+        const windowId = wire.u32();
+        const submit = wire.bool();
+        const text = Utf8.decode(wire.bytes(wire.u32()));
+        expect(bytesToHex(Proto.textCommit(requestId, windowId, text, submit))).assertEqual(hex);
+        expect(Proto.parseInput(payload) === null).assertTrue();
+      }
+    });
+
+    it('text_result_decodes_request_and_status', 0, () => {
+      expect(TEXT_RESULT_VECTORS.length > 0).assertTrue();
+      for (const hex of TEXT_RESULT_VECTORS) {
+        const bytes = hexToBytes(hex);
+        const wire = new ByteReader(bytes);
+        const msg = Proto.parse(bytes);
+        expect(wire.u8()).assertEqual(MsgType.TEXT_RESULT);
+        expect(msg.kind).assertEqual(IncomingKind.TEXT_RESULT);
+        expect(msg.requestId).assertEqual(wire.u32());
+        expect(msg.textStatus).assertEqual(wire.u8());
+      }
     });
   });
 

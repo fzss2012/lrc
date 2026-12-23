@@ -10,8 +10,60 @@ import {
   CaptureRectInfo, IncomingKind, MsgType, Proto, WindowFlags, WindowInfo, WindowTopic
 } from '../main/ets/net/Proto';
 import { Utf8 } from '../main/ets/net/Utf8';
+import { WindowSelection } from '../main/ets/net/WindowSelection';
 
 export default function windowModeTest() {
+  describe('视口目标确认', () => {
+    it('does_not_wait_for_a_noop_selection_on_earlier_hosts', 0, () => {
+      const selection = new WindowSelection();
+      let sent = 0;
+      const send = (): boolean => { sent++; return true; };
+      expect(selection.request(0, 0, send)).assertTrue();
+      expect(selection.expire(5000)).assertFalse();
+      expect(selection.confirmed()).assertEqual(0);
+      expect(sent).assertEqual(0);
+      expect(selection.request(7, 5000, send)).assertTrue();
+      expect(selection.accept(CaptureRectInfo.REASON_SWITCH)).assertEqual(7);
+      expect(selection.request(7, 6000, send)).assertTrue();
+      expect(selection.expire(10000)).assertFalse();
+      expect(sent).assertEqual(1);
+    });
+
+    it('waits_for_switch_even_if_previous_window_closes_first', 0, () => {
+      const selection = new WindowSelection();
+      const send = (): boolean => true;
+      expect(selection.request(4, 0, send)).assertTrue();
+      expect(selection.accept(CaptureRectInfo.REASON_SWITCH)).assertEqual(4);
+      expect(selection.request(5, 80, send)).assertTrue();
+      expect(selection.accept(CaptureRectInfo.REASON_DESKTOP)).assertEqual(-1);
+      expect(selection.accept(CaptureRectInfo.REASON_MOVE)).assertEqual(-1);
+      expect(selection.accept(CaptureRectInfo.REASON_OTHER)).assertEqual(-1);
+      expect(selection.request(6, 200, send)).assertFalse();
+      expect(selection.accept(CaptureRectInfo.REASON_SWITCH)).assertEqual(5);
+      expect(selection.accept(CaptureRectInfo.REASON_MOVE)).assertEqual(5);
+      expect(selection.accept(CaptureRectInfo.REASON_RESIZE)).assertEqual(5);
+      expect(selection.accept(CaptureRectInfo.REASON_DESKTOP)).assertEqual(0);
+    });
+
+    it('after_timeout_requires_explicit_desktop_before_another_window', 0, () => {
+      const selection = new WindowSelection();
+      const send = (): boolean => true;
+      expect(selection.request(7, 10, send)).assertTrue();
+      expect(selection.expire(3009)).assertFalse();
+      expect(selection.expire(3010)).assertTrue();
+      expect(selection.accept(CaptureRectInfo.REASON_DESKTOP)).assertEqual(-1);
+      expect(selection.request(8, 3100, send)).assertFalse();
+      expect(selection.accept(CaptureRectInfo.REASON_SWITCH)).assertEqual(-1);
+      expect(selection.request(0, 3200, send)).assertTrue();
+      expect(selection.accept(CaptureRectInfo.REASON_SWITCH)).assertEqual(-1);
+      expect(selection.accept(CaptureRectInfo.REASON_DESKTOP)).assertEqual(0);
+      expect(selection.request(8, 3300, send)).assertTrue();
+      expect(selection.accept(CaptureRectInfo.REASON_SWITCH)).assertEqual(8);
+      expect(selection.request(0, 3400, (): boolean => false)).assertFalse();
+      expect(selection.confirmed()).assertEqual(8);
+    });
+  });
+
   describe('Utf8 纯编解码', () => {
     it('ascii_roundtrip', 0, () => {
       const s = 'hello lrc';

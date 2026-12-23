@@ -8,14 +8,16 @@
  * 窗口模式（窗口模式规范 §7.2）：
  *   - 收到 WINDOW_LIST 即认定对端支持窗口模式；1 秒内没收到则回调 onWindowModeAvailable(false)
  *   - 收到 CAPTURE_RECT → 重建视口 → 清脏区 → 发 REQUEST_FULL → 回调
- *   - selectWindow 后 3 秒没有 CAPTURE_RECT 回调 onWindowSelectTimeout
+ *   - selectWindow 后 3 秒没有收到对应切换原因的 CAPTURE_RECT 回调 onWindowSelectTimeout
  */
 import { PathSelector, Endpoint } from './PathSelector';
 import { LinkDeadException, LinkStats, Path, UdpLink } from './UdpLink';
 import {
   AuthReason, Caps, CaptureRectInfo, DisplayInfo, Incoming, IncomingKind, InputEvent, Proto, ServerHello,
-  SessionRoute, WindowInfo, WindowTopic
+  SessionRoute, TextStatus, WindowInfo, WindowTopic
 } from './Proto';
+import { RemoteKeyboard } from './RemoteKeyboard';
+import { WindowSelection } from './WindowSelection';
 import { SessionAuth } from './SessionAuth';
 import { ScreenBuffer } from './ScreenBuffer';
 import { LrcLog } from './LrcLog';
@@ -24,10 +26,11 @@ import { LrcLog } from './LrcLog';
 export interface SessionListener {
   onStatus(text: string): void;
   onConnected(hello: ServerHello, path: string): void;
+  onCapabilities(caps: Caps): void;
   onDisplays(list: DisplayInfo[]): void;
   onWindows(list: WindowInfo[]): void;
   onWindowModeAvailable(available: boolean): void;
-  onViewportChanged(rect: CaptureRectInfo): void;
+  onViewportChanged(rect: CaptureRectInfo, confirmedId: number): void;
   onWindowSelectTimeout(): void;
   /** 远端光标位置（视口坐标）；visible=false 表示隐藏。 */
   onCursor(x: number, y: number, visible: boolean): void;
@@ -92,13 +95,16 @@ class MsgQueue {
       clearTimeout(this.wakeId);
       this.wakeId = -1;
     }
+    const reader = this.waiter;
     this.waiter = null;
+    if (reader !== null) {
+      reader(null);
+    }
   }
 }
 
 export class LrcSession {
   static readonly WINDOW_LIST_WAIT_MS: number = 1000;
-  static readonly WINDOW_SELECT_TIMEOUT_MS: number = 3000;
   static readonly HANDSHAKE_TIMEOUT_MS: number = 8000;
   static readonly READ_TICK_MS: number = 250;
   static readonly DEFAULT_FRAME_RATE: number = 60;
@@ -123,8 +129,11 @@ export class LrcSession {
   private hostCaps: Caps | null = null;
   /** 被控端声明 VIEW_ONLY：只观看/协助，本端不发任何输入。 */
   private hostViewOnly: boolean = false;
-  private pendingWindowSelect: number = -1;
-  private pendingWindowSince: number = 0;
+  private connectedAt: number = 0;
+  private selection: WindowSelection = new WindowSelection();
+  private applyingTarget: boolean = false;
+  private windows: WindowInfo[] = [];
+  private keyboard: RemoteKeyboard;
   private lastFlushAt: number = 0;
   private framesApplied: number = 0;
   private framesDropped: number = 0;
@@ -141,6 +150,10 @@ export class LrcSession {
     this.secret = secret;
     this.clientIdHex = clientIdHex;
     this.initialFrameRate = initialFrameRate;
+    this.keyboard = new RemoteKeyboard((payload: Uint8Array, id: number): boolean => {
+      // 旧端分批发送时重新核验会话和焦点，切窗后不再把余下文字打入新窗口。
+      return this.keyboardStatus(id) === TextStatus.OK && this.send(payload);
+    });
   }
 
   start(): void {
@@ -159,10 +172,47 @@ export class LrcSession {
 
   sendInput(event: InputEvent): void {
     // VIEW_ONLY（被控端只投屏/协助）：本地丢弃，不上传输入
-    if (this.hostViewOnly) {
+    const release = event.kind === InputEvent.KIND_MOUSE_BUTTON && !event.down;
+    if (this.hostViewOnly || (!release && (this.applyingTarget || this.selection.confirmed() < 0))) {
       return;
     }
     this.send(Proto.input(event));
+  }
+
+  private keyboardStatus(windowId: number): number {
+    if (!this.running || this.link === null || this.link.isDead() || this.connectedAt === 0 ||
+      this.hostViewOnly) {
+      return TextStatus.UNAVAILABLE;
+    }
+    // 旧主机不发 HOST_CAPS；在探测期内不能抢先回退，特别是仅观看会话。
+    if (this.hostCaps === null && Date.now() - this.connectedAt < LrcSession.WINDOW_LIST_WAIT_MS) {
+      return TextStatus.UNAVAILABLE;
+    }
+    if (this.applyingTarget || windowId < 0 || windowId !== this.selection.confirmed()) {
+      return TextStatus.FOCUS_CHANGED;
+    }
+    if (windowId === WindowTopic.DESKTOP) {
+      return TextStatus.OK;
+    }
+    const win = this.windows.find((w: WindowInfo) => w.id === windowId);
+    return win !== undefined && win.isFocused() && !win.isMinimized() ? TextStatus.OK : TextStatus.FOCUS_CHANGED;
+  }
+
+  async sendText(windowId: number, text: string): Promise<number> {
+    const status = this.keyboardStatus(windowId);
+    if (status !== TextStatus.OK) {
+      return status;
+    }
+    return this.keyboard.sendText(this.hostCaps, windowId, text);
+  }
+
+  async sendKey(scancode: number, extended: boolean = false, ctrl: boolean = false): Promise<number> {
+    const windowId = this.selection.confirmed();
+    const status = this.keyboardStatus(windowId);
+    if (status !== TextStatus.OK) {
+      return status;
+    }
+    return this.keyboard.sendKey(this.hostCaps, windowId, scancode, extended, ctrl);
   }
 
   /** 能力协商结果（诊断用；null = 老被控端/还没收到）。 */
@@ -174,6 +224,7 @@ export class LrcSession {
   private onHostCaps(caps: Caps): void {
     this.hostCaps = caps;
     this.hostViewOnly = caps.viewOnly();
+    this.listener.onCapabilities(caps);
     LrcLog.i('能力协商：host features=0x' + caps.features.toString(16) +
       ' window=' + caps.windowMode() + ' viewOnly=' + caps.viewOnly());
     if (!caps.windowMode()) {
@@ -188,13 +239,15 @@ export class LrcSession {
   }
 
   /** 切换采集窗口；0 = 整桌面，0xFFFFFFFF = 刷新列表。 */
-  selectWindow(id: number): void {
-    if (this.link === null) {
-      return;
+  selectWindow(id: number): boolean {
+    if (!this.running || this.link === null || this.link.isDead() || this.applyingTarget) {
+      return false;
     }
-    this.pendingWindowSelect = id;
-    this.pendingWindowSince = Date.now();
-    this.send(Proto.selectWindow(id));
+    if (id === WindowTopic.REFRESH) {
+      this.refreshWindows();
+      return true;
+    }
+    return this.selection.request(id, Date.now(), () => this.send(Proto.selectWindow(id)));
   }
 
   /**
@@ -263,6 +316,10 @@ export class LrcSession {
       const link = await selector.connect((text: string) => {
         this.status(text);
       });
+      if (!this.running) {
+        link.close();
+        return;
+      }
       this.link = link;
       this.currentPath = link.path;
       link.onMessage = (payload: Uint8Array) => {
@@ -272,6 +329,10 @@ export class LrcSession {
 
       this.status('握手…');
       const hello = await this.handshake(link);
+      if (!this.running) {
+        return;
+      }
+      this.connectedAt = Date.now();
       this.status('已连接 ' + hello.width + 'x' + hello.height + ' · ' + link.path);
       LrcLog.i('session 连接成功 ' + hello.width + 'x' + hello.height + ' path=' + link.path);
       this.listener.onConnected(hello, link.path);
@@ -385,11 +446,14 @@ export class LrcSession {
     let lastSeq = 0;
     while (this.running) {
       const payload = await this.queue.read(LrcSession.READ_TICK_MS);
+      if (!this.running) {
+        break;
+      }
+      this.checkWindowSelectTimeout();
       if (payload === null) {
         if (link.isDead()) {
           throw new LinkDeadException('对端 6 秒无响应（NAT 映射可能已过期）');
         }
-        this.checkWindowSelectTimeout();
         this.maybeFlush();
         continue;
       }
@@ -421,7 +485,10 @@ export class LrcSession {
         this.send(Proto.videoAck(lastSeq, this.receivedBytes));
       } else if (msg.kind === IncomingKind.HOST_CAPS && msg.caps !== null) {
         this.onHostCaps(msg.caps);
+      } else if (msg.kind === IncomingKind.TEXT_RESULT) {
+        this.keyboard.result(msg.requestId, msg.textStatus);
       } else if (msg.kind === IncomingKind.WINDOWS) {
+        this.windows = msg.windows;
         const first = !this.windowModeSeen;
         this.windowModeSeen = true;
         if (first) {
@@ -452,24 +519,27 @@ export class LrcSession {
       // 规范 §9：非法 viewport（0 或 > 16384）忽略消息，保持当前视口并记录日志
       return;
     }
+    this.applyingTarget = rect.reason !== CaptureRectInfo.REASON_MOVE && rect.reason !== CaptureRectInfo.REASON_RESIZE;
     const changed = await this.screen.setViewport(rect.width, rect.height);
+    if (!this.running) {
+      return;
+    }
     LrcLog.i('session: 视口已切换 changed=' + changed + ' 当前=' + this.screen.width + 'x' + this.screen.height);
-    this.pendingWindowSelect = -1;
-    // 规范 §5.4：应用视口后应当再发一次 REQUEST_FULL（幂等，兜底）
+    const confirmedId = this.selection.accept(rect.reason);
+    this.applyingTarget = false;
+    // 规范 §5.3：应用视口后应当再发一次 REQUEST_FULL（幂等，兜底）
     link.sendMessage(Proto.requestFull());
-    this.listener.onViewportChanged(rect);
+    this.listener.onViewportChanged(rect, confirmedId);
+    if (confirmedId < 0 && !this.selection.waiting()) {
+      this.listener.onWindowSelectTimeout();
+    }
   }
 
   private checkWindowSelectTimeout(): void {
-    if (this.pendingWindowSelect < 0) {
-      return;
+    if (this.selection.expire(Date.now())) {
+      LrcLog.w('session: 等待 CAPTURE_RECT 超时，需要重新确认桌面');
+      this.listener.onWindowSelectTimeout();
     }
-    if (Date.now() - this.pendingWindowSince < LrcSession.WINDOW_SELECT_TIMEOUT_MS) {
-      return;
-    }
-    LrcLog.w('session: 等待 CAPTURE_RECT 超时 id=' + this.pendingWindowSelect);
-    this.pendingWindowSelect = -1;
-    this.listener.onWindowSelectTimeout();
   }
 
   private async flushFrame(): Promise<void> {
@@ -491,15 +561,16 @@ export class LrcSession {
     });
   }
 
-  private send(payload: Uint8Array): void {
+  private send(payload: Uint8Array): boolean {
     const link = this.link;
     if (link === null) {
-      return;
+      return false;
     }
     try {
       link.sendMessage(payload);
+      return true;
     } catch (e) {
-      // 发送失败交给重传/断链判定
+      return false;
     }
   }
 
@@ -508,6 +579,8 @@ export class LrcSession {
   }
 
   private closeQuietly(): void {
+    this.keyboard.close();
+    this.connectedAt = 0;
     const link = this.link;
     this.link = null;
     if (link !== null) {
