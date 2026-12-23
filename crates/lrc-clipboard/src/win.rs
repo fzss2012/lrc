@@ -5,7 +5,7 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -29,8 +29,11 @@ const WM_APP_SET: u32 = WM_APP + 1;
 const WM_APP_STOP: u32 = WM_APP + 2;
 const CLASS_NAME: PCWSTR = w!("lrc-clipboard-window");
 
+// 网络读线程与消息窗口线程只共享这一格。连续更新只需保留最新的剪贴板。
+type Pending = Arc<Mutex<Option<String>>>;
+
 struct State {
-    pending: Option<String>,
+    pending: Pending,
     /// 本端最近一次见到的文本（自己写进去的、或从对端推来的）
     last: Option<String>,
     sink: Box<dyn Fn(String)>,
@@ -40,19 +43,16 @@ thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
 }
 
-/// 会话级句柄：只存窗口句柄，真正干活在 watcher 线程。
+/// 会话级句柄：跨线程投递文本，实际写入和回声抑制都在 watcher 线程执行。
 pub struct Watcher {
     hwnd: Arc<AtomicIsize>,
+    pending: Pending,
 }
 
 impl Watcher {
     /// 把文本写进本机剪贴板（投递给 watcher 线程执行）。
     pub fn set_text(&self, text: &str) {
-        STATE.with(|s| {
-            if let Some(st) = s.borrow_mut().as_mut() {
-                st.pending = Some(text.to_string());
-            }
-        });
+        *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.to_owned());
         post(self.hwnd.load(Ordering::Relaxed), WM_APP_SET);
     }
 
@@ -108,10 +108,14 @@ unsafe fn read_locked() -> Option<String> {
 
 /// 写剪贴板文本（失败返回 false）。
 pub fn write_text(text: &str) -> bool {
+    write_with_owner(None, text)
+}
+
+fn write_with_owner(owner: Option<HWND>, text: &str) -> bool {
     let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let bytes = units.len() * 2;
     unsafe {
-        if OpenClipboard(None).is_err() {
+        if OpenClipboard(owner).is_err() {
             return false;
         }
         let ok = (|| -> bool {
@@ -138,17 +142,19 @@ pub fn write_text(text: &str) -> bool {
 pub fn spawn(sink: impl Fn(String) + Send + 'static) -> Option<Watcher> {
     let hwnd_slot = Arc::new(AtomicIsize::new(0));
     let slot = Arc::clone(&hwnd_slot);
-   let (tx, rx) = std::sync::mpsc::channel::<bool>();
-   thread::Builder::new()
-       .name("lrc-clipboard-win".to_string())
-       .spawn(move || {
-            let _ = message_loop(&slot, sink, tx);
-       })
-       .ok()?;
-   match rx.recv_timeout(Duration::from_millis(500)) {
-       Ok(true) => Some(Watcher { hwnd: hwnd_slot }),
-       _ => None,
-   }
+    let pending = Arc::new(Mutex::new(None));
+    let inbox = Arc::clone(&pending);
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
+    thread::Builder::new()
+        .name("lrc-clipboard-win".to_string())
+        .spawn(move || {
+            let _ = message_loop(&slot, inbox, sink, tx);
+        })
+        .ok()?;
+    match rx.recv_timeout(Duration::from_millis(500)) {
+        Ok(true) => Some(Watcher { hwnd: hwnd_slot, pending }),
+        _ => None,
+    }
 }
 
 fn class_registered() -> bool {
@@ -171,6 +177,7 @@ fn class_registered() -> bool {
 
 fn message_loop(
     hwnd_slot: &AtomicIsize,
+    pending: Pending,
     sink: impl Fn(String) + 'static,
     ready: std::sync::mpsc::Sender<bool>,
 ) -> bool {
@@ -179,7 +186,7 @@ fn message_loop(
         return false;
     }
     STATE.with(|s| {
-        *s.borrow_mut() = Some(State { pending: None, last: None, sink: Box::new(sink) });
+        *s.borrow_mut() = Some(State { pending, last: None, sink: Box::new(sink) });
     });
     let hwnd = unsafe {
         CreateWindowExW(
@@ -253,9 +260,13 @@ unsafe extern "system" fn wndproc(
             return LRESULT(0);
         }
         WM_APP_SET => {
-            let text = STATE.with(|s| s.borrow_mut().as_mut().and_then(|st| st.pending.take()));
+            let text = STATE.with(|s| {
+                s.borrow().as_ref().and_then(|st| {
+                    st.pending.lock().unwrap_or_else(|e| e.into_inner()).take()
+                })
+            });
             if let Some(text) = text {
-                let ok = write_text(&text);
+                let ok = write_with_owner(Some(hwnd), &text);
                 STATE.with(|s| {
                     if let Some(st) = s.borrow_mut().as_mut() {
                         if ok {
@@ -278,10 +289,14 @@ unsafe extern "system" fn wndproc(
 mod tests {
     use super::*;
 
+    // 单个桌面只有一个剪贴板，测试不可并发覆盖彼此的内容。
+    static CLIPBOARD: Mutex<()> = Mutex::new(());
+
     /// 写进去再读回来：验证 CF_UNICODETEXT 的分配/锁定/编码全链路。
     /// 会短暂占用本机剪贴板，结束后还原。
     #[test]
     fn write_then_read_roundtrip() {
+        let _guard = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
         let before = read_text();
         let sample = "lrc 剪贴板 roundtrip 🚀";
         assert!(write_text(sample), "写剪贴板失败");
@@ -297,15 +312,27 @@ mod tests {
         }
     }
 
-    /// watcher：写进去要能收到回调（同一个线程写，watcher 在另一个线程收）。
+    /// 从网络线程投递的文本要写入本地且不回传，随后本地复制仍能正常回调。
     #[test]
-    fn watcher_reports_local_change() {
+    fn watcher_accepts_cross_thread_writes_and_only_reports_local_change() {
+        let _guard = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
         let (tx, rx) = std::sync::mpsc::channel::<String>();
         let watcher = spawn(move |text| {
             let _ = tx.send(text);
         })
         .expect("watcher 启动失败");
         let before = read_text();
+        let remote = "PICO 远端剪贴板 🚀";
+        watcher.set_text(remote);
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        let received = loop {
+            thread::sleep(Duration::from_millis(20));
+            let value = read_text();
+            if value.as_deref() == Some(remote) || std::time::Instant::now() >= until {
+                break value;
+            }
+        };
+        let echo = rx.recv_timeout(Duration::from_millis(150)).ok();
         assert!(write_text("lrc watcher 测试"));
         let got = rx.recv_timeout(Duration::from_secs(3)).ok();
         watcher.stop();
@@ -317,6 +344,8 @@ mod tests {
                 let _ = write_text("");
             }
         }
+        assert_eq!(received.as_deref(), Some(remote));
+        assert_eq!(echo, None);
         assert_eq!(got.as_deref(), Some("lrc watcher 测试"));
     }
 }

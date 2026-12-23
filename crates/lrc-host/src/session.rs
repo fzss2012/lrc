@@ -15,7 +15,7 @@ use lrc_proto::{
     audio_bits, auth_reason, clipboard_kind, codec_bits, feature_bits, frame_flags,
     legacy_peer_caps, negotiate_version, AuthResult, BlockEntry, Caps, ClientHello, Clipboard,
     CursorPos, CursorShape, DisplayInfo, Grid, Message, NegotiatedCaps, Pong, Rect, ServerHello,
-    VideoFrame, PROTO_VERSION,
+    text_status, InputEvent, TextResult, VideoFrame, PROTO_VERSION,
 };
 use lrc_proto::media::{
     clock_sync_kind, frame_id_cmp, keyframe_reason, media_id_from_nonce, ClockSync, ContentHint,
@@ -33,6 +33,7 @@ use crate::input;
 use crate::media::patch::{DirtyTracker, PatchBuilder, PatchError, ANCHOR_AGE_MS};
 use crate::media::sender::{FrameSender, OutgoingFrame};
 use crate::stats::{self, Stats};
+use crate::text::{TextSession, TextTarget};
 use crate::video::{Mode, ModeEvent, ModeSwitch, VideoCounters, VideoPipeline, VideoStartup};
 use crate::window::{crop_bgra, map_dirty_rects, RectI, WindowHost, WindowTick, Win32Source};
 
@@ -94,6 +95,21 @@ const V2_MAX_QP: u8 = 40;
 const V2_PATCH_PACE_BPS: u64 = 8_000_000;
 const V2_PATCH_PACE_THRESHOLD: usize = 64 * 1024;
 
+/// 停播和切换期间拒绝输入，窗口 ID 只能配合采集线程实际选中的句柄使用。
+fn text_target(host: &WindowHost<Win32Source>) -> Option<TextTarget> {
+    use lrc_window::ViewportTarget;
+    if !host.input_ready() {
+        return None;
+    }
+    match (host.viewport().target(), host.selected_handle()) {
+        (ViewportTarget::Desktop, None) => Some(TextTarget::Desktop),
+        (ViewportTarget::Window(id), Some(handle)) => {
+            Some(TextTarget::Window { id, handle })
+        }
+        _ => None,
+    }
+}
+
 /// 会话期的共享状态：写端 + 客户端反馈 + 停止标志。
 ///
 /// pub(crate) 是因为视频编码线程（crate::video）也要通过它写 socket。
@@ -140,8 +156,10 @@ pub(crate) struct Shared {
     window_refresh: AtomicBool,
     /// 客户端 FRAME_RATE(0x36) 提示（0 = 未收到；会话内取最后一次）
     frame_rate_hint: AtomicU32,
-    /// 本次协商是否开了窗口模式（决定 reader 线程是否接受 SelectWindow）
-    window_mode: AtomicBool,
+    /// 接收线程只使用握手时协商的权限，重复 ClientCaps 不改变控制权限。
+    caps: OnceLock<NegotiatedCaps>,
+    /// 仅在双方协商整段输入且允许控制时启用。
+    text: OnceLock<Mutex<TextSession>>,
     /// 剪贴板 watcher（会话级；对端推来的文本写它）。
     clipboard: Mutex<Option<lrc_clipboard::Watcher>>,
     /// 最近一次收到对端任何消息的时刻（会话内毫秒）。
@@ -194,7 +212,8 @@ impl Shared {
             select_window: AtomicI64::new(-1),
             window_refresh: AtomicBool::new(false),
             frame_rate_hint: AtomicU32::new(0),
-            window_mode: AtomicBool::new(false),
+            caps: OnceLock::new(),
+            text: OnceLock::new(),
             clipboard: Mutex::new(None),
             last_peer_ms: AtomicU64::new(0),
             peer_seen: AtomicBool::new(false),
@@ -248,6 +267,9 @@ impl Shared {
     }
 
     fn shutdown(&self) {
+        if let Some(watcher) = lock_mutex(&self.clipboard).take() {
+            watcher.stop();
+        }
         self.writer_guard().shutdown();
     }
 
@@ -414,6 +436,7 @@ impl Shared {
     fn request_display(&self, index: u8) {
         self.select_display
             .store(i32::from(index), Ordering::Relaxed);
+        self.set_text_target(None);
     }
 
     /// 采集线程取走切换请求（-1 = 无）。
@@ -429,6 +452,7 @@ impl Shared {
     /// 接收线程登记「客户端要选/切窗口」。
     fn request_window(&self, id: u32) {
         self.select_window.store(i64::from(id), Ordering::Relaxed);
+        self.set_text_target(None);
     }
 
     /// 采集线程取走窗口选择请求（None = 无）。
@@ -461,12 +485,43 @@ impl Shared {
         self.frame_rate_hint.load(Ordering::Relaxed)
     }
 
-    fn set_window_mode(&self, on: bool) {
-        self.window_mode.store(on, Ordering::Relaxed);
+    fn window_mode(&self) -> bool {
+        self.caps.get().is_some_and(NegotiatedCaps::window_mode)
     }
 
-    fn window_mode(&self) -> bool {
-        self.window_mode.load(Ordering::Relaxed)
+    fn control_allowed(&self) -> bool {
+        !self.stop() && self.caps.get().is_some_and(|caps| !caps.view_only())
+    }
+
+    fn clipboard_allowed(&self) -> bool {
+        self.control_allowed()
+            && self.caps.get().is_some_and(|caps| caps.supports(feature_bits::CLIPBOARD))
+    }
+
+    /// 切换请求与采集线程异步。请求待处理或正在重建采集器时不能沿用旧目标。
+    fn set_text_target(&self, target: Option<TextTarget>) {
+        if let Some(text) = self.text.get() {
+            let mut state = lock_mutex(text);
+            state.target = if self.select_display.load(Ordering::Relaxed) >= 0
+                || self.select_window.load(Ordering::Relaxed) >= 0
+            {
+                None
+            } else {
+                target
+            };
+        }
+    }
+
+    fn handle_targeted_input(&self, request_id: u32, run: impl FnOnce(&mut TextSession) -> u8) {
+        // 目标检查和注入在同一把锁内完成。回包前释放锁，避免阻塞采集线程。
+        let status = match self.text.get() {
+            Some(text) if self.control_allowed() => run(&mut lock_mutex(text)),
+            _ => text_status::UNAVAILABLE,
+        };
+        let result = TextResult { request_id, status };
+        if let Err(e) = self.send(&Message::TextResult(result).encode()) {
+            log::warn!("回 TextResult 失败：{e}");
+        }
     }
 
     // ------------------------------------------------------------ v2 媒体
@@ -1184,7 +1239,10 @@ pub fn run(
             "未收到 ClientCaps（legacy 客户端）：块模式 + 多屏，窗口/视频/音频关闭（CAPABILITIES.md §4）"
         );
     }
-    shared.set_window_mode(caps.window_mode());
+    let _ = shared.caps.set(caps);
+    if let Some(text) = TextSession::negotiate(caps) {
+        shared.text.get_or_init(|| Mutex::new(text));
+    }
     // v2 本轮不支持窗口视口（CaptureRect 是 v1 块模式语义）：协商到窗口模式就直接降级。
     if is_v2 && caps.window_mode() {
         log::warn!("v2 会话本轮不支持窗口模式（CaptureRect 视口），关闭会话（客户端会回退 v1）");
@@ -1304,9 +1362,15 @@ pub fn run(
     };
 
     // 剪贴板同步放在接收线程之前启动：对端鉴权后可能立刻推剪贴板。
-    if caps.supports(feature_bits::CLIPBOARD) {
-        let sink_shared = Arc::clone(&shared);
+    if shared.clipboard_allowed() {
+        let session = Arc::downgrade(&shared);
         match lrc_clipboard::spawn(move |text: String| {
+            let Some(sink_shared) = session.upgrade() else {
+                return;
+            };
+            if !sink_shared.clipboard_allowed() {
+                return;
+            }
             let msg = Message::Clipboard(Clipboard {
                 kind: clipboard_kind::SET,
                 text: &text,
@@ -1692,6 +1756,9 @@ fn local_caps(args: &Args, v2: bool) -> Caps {
         | feature_bits::IME
         | feature_bits::CLIPBOARD
         | feature_bits::FRAME_RATE_HINT;
+    if !v2 {
+        features |= feature_bits::TEXT_COMMIT | feature_bits::WINDOW_KEY;
+    }
     let mut codec_mask = codec_bits::BLOCKS;
     match args.video {
         crate::cli::VideoChoice::Off => {}
@@ -2051,6 +2118,15 @@ fn handle_incoming(payload: &[u8], shared: &Shared) {
     };
     match msg {
         Message::Input(ev) => {
+            if !shared.control_allowed() {
+                return;
+            }
+            // 仅旧键盘事件需要核对目标，锁持有到注入结束。鼠标仍可点击窗口获取焦点。
+            let key = matches!(ev, InputEvent::Key { .. } | InputEvent::KeyUnicode { .. });
+            let guard = shared.text.get().filter(|_| key).map(lock_mutex);
+            if guard.as_ref().is_some_and(|s| !s.bare_key_allowed()) {
+                return;
+            }
             let origin = shared.origin();
             if let Err(e) = input::apply(ev, origin) {
                 // UIPI：目标窗口完整性高于本进程时 SendInput 会被拒。
@@ -2063,8 +2139,18 @@ fn handle_incoming(payload: &[u8], shared: &Shared) {
                 log::warn!("输入注入失败 {ev:?}：{e}");
             }
         }
+        Message::TextCommit(req) => {
+            shared.handle_targeted_input(req.request_id, |s| {
+                s.commit(&req, |target| input::commit_text(&req, target))
+            });
+        }
+        Message::WindowKey(req) => {
+            shared.handle_targeted_input(req.request_id, |s| {
+                s.key(&req, |target| input::window_key(&req, target))
+            });
+        }
         Message::Clipboard(c) => {
-            if c.kind == clipboard_kind::SET && !c.text.is_empty() {
+            if shared.clipboard_allowed() && c.kind == clipboard_kind::SET && !c.text.is_empty() {
                 log::info!("收到剪贴板 {} 字，写入本机", c.text.chars().count());
                 shared.apply_remote_clipboard(c.text);
             }
@@ -3006,6 +3092,7 @@ fn capture_loop(
         }
         // 上一轮采集失败：在这里重建采集器（此时没有任何帧借用存活）
         if let Some(err) = pending_reopen.take() {
+            shared.set_text_target(None);
             // 锁屏 / UAC 安全桌面 / 切换用户时 DXGI 必然 ACCESS_LOST，重建也一定失败。
             // 环境暂时不可采不是故障：不能靠连败 N 次结束会话，否则锁屏一分钟就把
             // 用户的远程会话踢掉（B3）。改成进入挂起态，每 SUSPEND_POLL 重试一次，
@@ -3219,6 +3306,7 @@ fn capture_loop(
                     rect.reason
                 );
             }
+            shared.set_text_target(text_target(host));
             window_active = host.is_window() && !tick.paused;
             if !host.is_window() {
                 window_viewport = None;
@@ -3229,6 +3317,8 @@ fn capture_loop(
                 next_grab_at = Instant::now();
                 continue;
             }
+        } else {
+            shared.set_text_target(Some(TextTarget::Desktop));
         }
         if window_active && mode_switch.mode() == Mode::Video {
             // 窗口模式 v1 不支持视频通道（VideoAu 是整帧语义，没有 viewport）
@@ -5315,6 +5405,48 @@ mod tests {
     }
 
     // ---------------------------------------------------- v2 协议/媒体协商
+    #[test]
+    fn text_and_window_keys_are_negotiated_for_v1_only() {
+        let args = test_args();
+        let peer = Some(local_caps(&args, false));
+        assert!(negotiate(&args, peer, false).supports(feature_bits::WINDOW_KEY));
+        assert!(!negotiate(&args, None, false).supports(feature_bits::WINDOW_KEY));
+        assert!(!negotiate(&args, peer, true).supports(feature_bits::WINDOW_KEY));
+        assert!(TextSession::negotiate(negotiate(&args, peer, false)).is_some());
+        assert!(TextSession::negotiate(negotiate(&args, None, false)).is_none());
+        assert!(TextSession::negotiate(negotiate(&args, peer, true)).is_none());
+    }
+
+    #[test]
+    fn view_only_blocks_legacy_input_and_both_clipboard_directions() {
+        use std::net::{TcpListener, TcpStream};
+
+        let args = test_args();
+        let mut read_only = local_caps(&args, false);
+        read_only.features |= feature_bits::VIEW_ONLY;
+        for (peer, control, clipboard) in [
+            (None, true, false),
+            (Some(local_caps(&args, false)), true, true),
+            (Some(read_only), false, false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (stream, _) = listener.accept().unwrap();
+            let conn = lrc_transport::Conn::from_tcp(stream).unwrap();
+            let (writer, _reader) = lrc_transport::link::from_tcp(conn).unwrap();
+            let shared = Shared::new(writer, (0, 0), crate::integrity::Integrity::Medium);
+            assert!(!shared.control_allowed());
+            let caps = negotiate(&args, peer, false);
+            shared.caps.set(caps).unwrap();
+            assert_eq!(shared.control_allowed(), control);
+            assert_eq!(shared.clipboard_allowed(), clipboard);
+            assert_eq!(shared.window_mode(), caps.window_mode());
+            shared.stop.store(true, Ordering::Relaxed);
+            assert!(!shared.control_allowed());
+            assert!(!shared.clipboard_allowed());
+        }
+    }
+
     #[test]
     fn version_negotiation_accepts_v1_and_v2() {
         assert_eq!(lrc_proto::negotiate_version(1), Some(1));

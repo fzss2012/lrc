@@ -133,6 +133,144 @@ fn key_name(scancode: u16, extended: bool) -> Option<[u8; 4]> {
     })
 }
 
+/// XKB 未提供对应的物理键名时，沿用 keysym 映射。
+pub fn scancode_to_keysym(scancode: u16, extended: bool) -> Option<u32> {
+    const XK_BACKSPACE: u32 = 0xff08;
+    const XK_TAB: u32 = 0xff09;
+    const XK_RETURN: u32 = 0xff0d;
+    const XK_ESCAPE: u32 = 0xff1b;
+    const XK_HOME: u32 = 0xff50;
+    const XK_LEFT: u32 = 0xff51;
+    const XK_UP: u32 = 0xff52;
+    const XK_RIGHT: u32 = 0xff53;
+    const XK_DOWN: u32 = 0xff54;
+    const XK_PAGE_UP: u32 = 0xff55;
+    const XK_PAGE_DOWN: u32 = 0xff56;
+    const XK_END: u32 = 0xff57;
+    const XK_INSERT: u32 = 0xff63;
+    const XK_DELETE: u32 = 0xffff;
+    const XK_SHIFT_L: u32 = 0xffe1;
+    const XK_SHIFT_R: u32 = 0xffe2;
+    const XK_CONTROL_L: u32 = 0xffe3;
+    const XK_CONTROL_R: u32 = 0xffe4;
+    const XK_CAPS_LOCK: u32 = 0xffe5;
+    const XK_META_L: u32 = 0xffe7;
+    const XK_ALT_L: u32 = 0xffe9;
+    const XK_ALT_R: u32 = 0xffea;
+    const XK_SUPER_L: u32 = 0xffeb;
+    const XK_SUPER_R: u32 = 0xffec;
+    const XK_MENU: u32 = 0xff67;
+    const XK_PRINT: u32 = 0xff61;
+    const XK_NUM_LOCK: u32 = 0xff7f;
+    const XK_SCROLL_LOCK: u32 = 0xff14;
+    const XK_KP_ENTER: u32 = 0xff8d;
+    const XK_KP_MULTIPLY: u32 = 0xffaa;
+    const XK_KP_ADD: u32 = 0xffab;
+    const XK_KP_SUBTRACT: u32 = 0xffad;
+    const XK_KP_DIVIDE: u32 = 0xffaf;
+    const XK_KP_DECIMAL: u32 = 0xffae;
+    const XK_KP_0: u32 = 0xffb0;
+    /// 反引号/波浪号键（0x60）
+    const ASCII_GRAVE: u32 = 0x60;
+
+    if extended {
+        return Some(match scancode {
+            0x1c => XK_KP_ENTER,
+            0x1d => XK_CONTROL_R,
+            0x35 => XK_KP_DIVIDE,
+            0x37 => XK_PRINT,
+            0x38 => XK_ALT_R,
+            0x45 => XK_NUM_LOCK,
+            0x47 => XK_HOME,
+            0x48 => XK_UP,
+            0x49 => XK_PAGE_UP,
+            0x4b => XK_LEFT,
+            0x4d => XK_RIGHT,
+            0x4f => XK_END,
+            0x50 => XK_DOWN,
+            0x51 => XK_PAGE_DOWN,
+            0x52 => XK_INSERT,
+            0x53 => XK_DELETE,
+            0x5b => XK_SUPER_L,
+            0x5c => XK_SUPER_R,
+            0x5d => XK_MENU,
+            _ => return None,
+        });
+    }
+
+    Some(match scancode {
+        0x01 => XK_ESCAPE,
+        0x0e => XK_BACKSPACE,
+        0x0f => XK_TAB,
+        0x1c => XK_RETURN,
+        0x1d => XK_CONTROL_L,
+        0x2a => XK_SHIFT_L,
+        0x36 => XK_SHIFT_R,
+        0x37 => XK_KP_MULTIPLY,
+        0x38 => XK_ALT_L,
+        0x39 => 0x20,
+        0x3a => XK_CAPS_LOCK,
+        0x3b..=0x44 => 0xffbe + u32::from(scancode - 0x3b),
+        0x45 => XK_NUM_LOCK,
+        0x46 => XK_SCROLL_LOCK,
+        0x47 => XK_KP_0 + 7,
+        0x48 => XK_KP_0 + 8,
+        0x49 => XK_KP_0 + 9,
+        0x4a => XK_KP_SUBTRACT,
+        0x4b => XK_KP_0 + 4,
+        0x4c => XK_KP_0 + 5,
+        0x4d => XK_KP_0 + 6,
+        0x4e => XK_KP_ADD,
+        0x4f => XK_KP_0 + 1,
+        0x50 => XK_KP_0 + 2,
+        0x51 => XK_KP_0 + 3,
+        0x52 => XK_KP_0,
+        0x53 => XK_KP_DECIMAL,
+        0x57 => 0xffc8,
+        0x58 => 0xffc9,
+        0x5b => XK_META_L,
+        0x02..=0x0b => u32::from(b"1234567890"[usize::from(scancode - 0x02)]),
+        0x0c => u32::from(b'-'),
+        0x0d => u32::from(b'='),
+        0x10 => u32::from(b'q'),
+        0x11 => u32::from(b'w'),
+        0x12 => u32::from(b'e'),
+        0x13 => u32::from(b'r'),
+        0x14 => u32::from(b't'),
+        0x15 => u32::from(b'y'),
+        0x16 => u32::from(b'u'),
+        0x17 => u32::from(b'i'),
+        0x18 => u32::from(b'o'),
+        0x19 => u32::from(b'p'),
+        0x1a => u32::from(b'['),
+        0x1b => u32::from(b']'),
+        0x1e => u32::from(b'a'),
+        0x1f => u32::from(b's'),
+        0x20 => u32::from(b'd'),
+        0x21 => u32::from(b'f'),
+        0x22 => u32::from(b'g'),
+        0x23 => u32::from(b'h'),
+        0x24 => u32::from(b'j'),
+        0x25 => u32::from(b'k'),
+        0x26 => u32::from(b'l'),
+        0x27 => u32::from(b';'),
+        0x28 => u32::from(b'\''),
+        0x29 => ASCII_GRAVE,
+        0x2b => u32::from(b'\\'),
+        0x2c => u32::from(b'z'),
+        0x2d => u32::from(b'x'),
+        0x2e => u32::from(b'c'),
+        0x2f => u32::from(b'v'),
+        0x30 => u32::from(b'b'),
+        0x31 => u32::from(b'n'),
+        0x32 => u32::from(b'm'),
+        0x33 => u32::from(b','),
+        0x34 => u32::from(b'.'),
+        0x35 => u32::from(b'/'),
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

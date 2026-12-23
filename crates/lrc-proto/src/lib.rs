@@ -19,6 +19,10 @@ pub use media::{
 };
 pub use message::SessionRoute;
 pub use message::{
+    text_status, TextCommit, TextResult, WindowKey, MAX_TEXT_COMMIT, MSG_TEXT_COMMIT, MSG_TEXT_RESULT,
+    MSG_WINDOW_KEY,
+};
+pub use message::{
     clipboard_kind, AudioFrame, AuthRequest, AuthResult, BlockEntry, Caps, CaptureRect,
     ClientHello, Clipboard, CursorPos, CursorShape, DisplayInfo, FrameAck, FrameRate, Message,
     Ping, Pong, SelectDisplay, SelectWindow, ServerHello, VideoAu, VideoFrame, WindowInfo,
@@ -111,6 +115,10 @@ pub mod feature_bits {
     pub const FRAME_RATE_HINT: u32 = 1 << 8;
     /// 被控端只投屏/协助，不接收远程控制（HOST_CAPS 用）。
     pub const VIEW_ONLY: u32 = 1 << 9;
+    /// 整段文本输入及处理回执。与双向剪贴板同步互相独立。
+    pub const TEXT_COMMIT: u32 = 1 << 10;
+    /// v1 窗口按键需要主机检查前台焦点，使用与整段输入相同的回执和编号空间。
+    pub const WINDOW_KEY: u32 = 1 << 11;
 }
 
 /// WINDOW_LIST 条目的 flags。

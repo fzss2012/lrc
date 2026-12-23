@@ -334,10 +334,7 @@ impl Viewport {
     /// 选择窗口 / 回桌面。调用方负责确认 id 存在。
     pub fn select(&mut self, id: u32, window_rect: RectI, is_minimized: bool) -> SelectOutcome {
         if id == lrc_proto::WINDOW_DESKTOP {
-            if self.target != ViewportTarget::Desktop || self.rect != self.desktop {
-                self.pending = Some((self.desktop, capture_reason::DESKTOP));
-            }
-            self.target = ViewportTarget::Desktop;
+            self.to_desktop();
             return SelectOutcome::Queued;
         }
         if id == lrc_proto::WINDOW_REFRESH {
@@ -346,28 +343,8 @@ impl Viewport {
         let Some(rect) = window_rect.intersect(self.desktop) else {
             return SelectOutcome::Unknown;
         };
-        let reason = match self.target {
-            ViewportTarget::Window(prev) if prev == id => {
-                // 同一个窗口再选一次：尺寸变了算缩放，否则不动
-                if rect.w == self.rect.w
-                    && rect.h == self.rect.h
-                    && rect.x == self.rect.x
-                    && rect.y == self.rect.y
-                {
-                    return SelectOutcome::Queued;
-                }
-                if rect.w == self.rect.w && rect.h == self.rect.h {
-                    capture_reason::MOVE
-                } else {
-                    capture_reason::RESIZE
-                }
-            }
-            _ => capture_reason::SWITCH,
-        };
-        // 最小化时视口保持当前矩形（窗口恢复前不裁 -32000 的假坐标）
-        if !is_minimized && rect != self.rect {
-            self.pending = Some((rect, reason));
-        }
+        // 显式选择也充当切换确认。两个最大化窗口可能具有完全相同的矩形。
+        self.pending = (!is_minimized).then_some((rect, capture_reason::SWITCH));
         self.target = ViewportTarget::Window(id);
         SelectOutcome::Queued
     }
@@ -487,6 +464,7 @@ impl<S: WindowSource> WindowHost<S> {
         let outcome = match id {
             lrc_proto::WINDOW_DESKTOP => {
                 self.selected_handle = None;
+                self.paused = false;
                 let r = self.viewport.select(id, self.display, false);
                 if matches!(r, SelectOutcome::Queued) {
                     log::info!("窗口模式：切回整桌面");
@@ -507,10 +485,10 @@ impl<S: WindowSource> WindowHost<S> {
                 let row = self.row_of(handle);
                 match row {
                     Some(row) => {
-                        self.selected_handle = Some(handle);
                         let r = self.viewport.select(id, row.rect, row.minimized);
-                        self.paused = row.minimized;
                         if matches!(r, SelectOutcome::Queued) {
+                            self.selected_handle = Some(handle);
+                            self.paused = row.minimized;
                             log::info!(
                                 "窗口模式：选择窗口 id={} 标题={:?} 矩形={}x{}+{}+{}（最小化={}）",
                                 id,
@@ -607,7 +585,9 @@ impl<S: WindowSource> WindowHost<S> {
                             log::info!("窗口模式：选中窗口已恢复，继续推流");
                             self.paused = false;
                             self.refresh = true;
-                            self.viewport.follow(rect, false);
+                            if let ViewportTarget::Window(id) = self.viewport.target() {
+                                self.viewport.select(id, rect, false);
+                            }
                         }
                     }
                 }
@@ -633,7 +613,21 @@ impl<S: WindowSource> WindowHost<S> {
         self.refresh = true;
     }
 
-    #[allow(dead_code)]
+    /// 节流中的切换还未通知主控端，不能把新的窗口当作当前输入目标。
+    pub fn input_ready(&self) -> bool {
+        !self.paused && self.viewport.pending.is_none()
+    }
+
+    /// 当前选中窗口的原生句柄，供主机在注入文本前核对前台窗口。
+    pub fn selected_handle(&self) -> Option<u64> {
+        match self.viewport.target() {
+            ViewportTarget::Window(id) => self
+                .selected_handle
+                .filter(|&handle| self.registry.handle_of(id) == Some(handle)),
+            ViewportTarget::Desktop => None,
+        }
+    }
+
     pub fn viewport(&self) -> &Viewport {
         &self.viewport
     }
@@ -837,6 +831,20 @@ mod tests {
     }
 
     #[test]
+    fn explicit_selections_are_acknowledged_even_with_identical_rects() {
+        let mut vp = Viewport::new(display());
+        let mut now = Instant::now();
+        for id in [7, 8, 8, 0, 0] {
+            assert_eq!(vp.select(id, display(), false), SelectOutcome::Queued);
+            let rect = vp.poll(now).expect("同尺寸也要确认目标");
+            let expected = if id == 0 { capture_reason::DESKTOP } else { capture_reason::SWITCH };
+            assert_eq!(rect.reason, expected);
+            assert!(vp.poll(now).is_none());
+            now += RECT_THROTTLE;
+        }
+    }
+
+    #[test]
     fn viewport_merges_and_throttles_moves() {
         let mut vp = Viewport::new(display());
         let t0 = Instant::now();
@@ -891,6 +899,40 @@ mod tests {
         assert_eq!(vp.rect(), before);
         // 选中窗口被拖出采集屏 → follow 返回 false，调用方回桌面
         assert!(!vp.follow(RectI::new(-1920, 0, 800, 600), false));
+    }
+
+    #[test]
+    fn desktop_request_resumes_a_paused_host() {
+        struct Minimized;
+        impl WindowSource for Minimized {
+            fn enumerate(&mut self, _: RectI) -> Vec<WindowRow> {
+                vec![self.window_row(1, display()).unwrap()]
+            }
+            fn alive(&mut self, _: u64) -> bool {
+                true
+            }
+            fn minimized(&mut self, _: u64) -> bool {
+                true
+            }
+            fn window_rect(&mut self, _: u64) -> Option<RectI> {
+                Some(display())
+            }
+            fn window_row(&mut self, handle: u64, _: RectI) -> Option<WindowRow> {
+                let mut item = row(handle, 0, 0, 640, 480, "minimized");
+                item.minimized = true;
+                Some(item)
+            }
+        }
+        let mut host = WindowHost::new(display(), Minimized);
+        let now = Instant::now();
+        let id = host.tick(now).list.unwrap()[0].id;
+        assert_eq!(host.request(id), SelectOutcome::Queued);
+        assert!(host.tick(now + RECT_THROTTLE).paused);
+        assert_eq!(host.request(lrc_proto::WINDOW_DESKTOP), SelectOutcome::Queued);
+        let tick = host.tick(now + RECT_THROTTLE * 2);
+        assert_eq!(tick.rect.unwrap().reason, capture_reason::DESKTOP);
+        assert!(!tick.paused);
+        assert!(host.input_ready());
     }
 
     #[test]

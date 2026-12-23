@@ -17,6 +17,10 @@ use x11rb::protocol::xproto::{ConnectionExt as _, KeyButMask, Keysym};
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
+pub(crate) mod guarded;
+pub use crate::physical_keys::scancode_to_keysym;
+pub use guarded::send_window_key;
+
 // X11 核心协议的事件号（固定值，不依赖 x11rb 的常量命名）
 const EV_KEY_PRESS: u8 = 2;
 const EV_KEY_RELEASE: u8 = 3;
@@ -286,8 +290,9 @@ impl Input {
     }
 }
 
+static INPUT: OnceLock<Mutex<Option<Input>>> = OnceLock::new();
+
 fn global() -> MutexGuard<'static, Option<Input>> {
-    static INPUT: OnceLock<Mutex<Option<Input>>> = OnceLock::new();
     let mutex = INPUT.get_or_init(|| {
         let state = match Input::connect() {
             Ok(i) => Some(i),
@@ -445,7 +450,8 @@ pub fn send_key(keysym: u32, down: bool) {
 
 /// 本服务一次只接待一个查看端。断开时释放它按住的键并归还临时键位。
 pub fn release_session_keys() {
-    let mut g = global();
+    let Some(mutex) = INPUT.get() else { return };
+    let mut g = mutex.lock().unwrap_or_else(|e| e.into_inner());
     let Some(inp) = g.as_mut() else { return };
     for kc in std::mem::take(&mut inp.held).into_iter().rev() {
         if let Err(e) = inp.fake(EV_KEY_RELEASE, kc, 0, 0) {

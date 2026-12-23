@@ -18,6 +18,7 @@ const outFile = join(root, 'apps', 'harmony', 'entry', 'src', 'test', 'Conforman
 
 const read = (name) => JSON.parse(readFileSync(join(vectorsDir, name), 'utf8'));
 const caps = read('caps.json');
+const text = read('text.json');
 const windowVectors = read('window.json');
 const hmac = read('hmac.json');
 const invalid = read('invalid.json');
@@ -93,6 +94,17 @@ for (const v of caps) {
 }
 lines.push('];');
 lines.push('');
+
+// 窗口按键、整段文字和共用回执。
+for (const [message, direction] of [['text_commit', 'C2H'], ['text_result', 'H2C'], ['window_key', 'C2H']]) {
+  lines.push('export const ' + message.toUpperCase() + '_VECTORS: string[] = [');
+  const vectors = message === 'window_key' ? read('window-key.json') : text;
+  for (const v of vectors.filter((x) => x.message === message && x.direction === direction)) {
+    lines.push('  ' + q(v.hex) + ',');
+  }
+  lines.push('];');
+  lines.push('');
+}
 
 lines.push('export const WINDOW_LIST_VECTORS: WindowListVector[] = [');
 for (const v of windowVectors.filter((x) => x.message === 'window_list')) {

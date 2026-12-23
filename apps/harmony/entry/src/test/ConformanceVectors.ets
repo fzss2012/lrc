@@ -64,6 +64,24 @@ export const CAPS_VECTORS: CapsVector[] = [
   new CapsVector("client_caps-unknown-bits", "client_caps", "C2H", "08010000803c0040001f01", 2147483649, 60, 64, 31, 1),
 ];
 
+export const TEXT_COMMIT_VECTORS: string[] = [
+  "2101000000020000800107000000e4b8adf09f9982",
+  "21ffffffff000000000014000000e7acace4b880e8a18c0a09e7acace4ba8ce8a18c",
+];
+
+export const TEXT_RESULT_VECTORS: string[] = [
+  "220100000000",
+  "220200000001",
+  "22ffffffff04",
+];
+
+export const WINDOW_KEY_VECTORS: string[] = [
+  "2302000000020000801c0000",
+  "2303000000020000801e0002",
+  "2304000000020000804b0001",
+  "23ffffffff020000804b0003",
+];
+
 export const WINDOW_LIST_VECTORS: WindowListVector[] = [
   new WindowListVector("window_list-empty", "3300", 0, []),
   new WindowListVector("window_list-one", "33010500000080f8ffff000000002003000058020000011700e8aeb0e4ba8be69cac20e2809420e697a0e6a087e9a298", 1, [new WindowEntry(5, -1920, 0, 800, 600, 1, "记事本 — 无标题")]),

@@ -33,6 +33,8 @@ pub use lrc_media as media;
 mod session;
 #[cfg(windows)]
 mod stats;
+#[cfg(any(windows, test))]
+mod text;
 #[cfg(windows)]
 mod video;
 #[cfg(windows)]

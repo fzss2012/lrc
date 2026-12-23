@@ -23,6 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, Mac};
 use lrc_codec::frame::{pixel_offset, BlockEncoder, BlockFrame, EncodedBlock};
+use lrc_linux::input::scancode_to_keysym;
 use lrc_media::patch::{DirtyTracker, PATCH_RESEND_MS};
 use lrc_media::sender::FrameSender;
 use lrc_proto::media::{
@@ -32,17 +33,17 @@ use lrc_proto::media::{
 };
 use lrc_proto::{
     auth_reason, clipboard_kind, codec_bits, feature_bits, frame_flags, legacy_peer_caps,
-    negotiate_version, AuthResult, BlockEntry, Caps, ClientHello, Clipboard,
+    negotiate_version, text_status, AuthResult, BlockEntry, Caps, ClientHello, Clipboard,
     DisplayInfo as ProtoDisplay, Grid, InputEvent, Message, NegotiatedCaps, Pong, ServerHello,
-    SessionRoute, VideoFrame, PROTO_VERSION_V2,
+    SessionRoute, TextCommit, TextResult, VideoFrame, WindowKey, PROTO_VERSION_V2,
 };
 use lrc_transport::account::{self, Role};
 use lrc_transport::link::{self, LinkPacket, LinkReader, LinkWriter};
 use lrc_transport::managed::{self, Managed};
 use lrc_udp::media::{Cc, CcConfig, CcDecision, FeedbackInbox, Pacer};
-use lrc_window::{RectI, WindowHost};
 use lrc_udp::UdpConn;
 use lrc_video::{FfmpegEncoder, VideoEncoder};
+use lrc_window::{RectI, ViewportTarget, WindowHost};
 use sha2::{Digest, Sha256};
 
 // ─────────────────────────── 常量 ───────────────────────────
@@ -788,8 +789,12 @@ struct Shared {
     select_window: Mutex<Option<u32>>,
     /// 客户端请求刷新窗口列表
     window_refresh: AtomicBool,
-    /// 剪贴板句柄（会话级；对端推来的文本写它）
-    clipboard: Mutex<Option<lrc_linux::clipboard::Handle>>,
+    /// 当前生效的 (协议窗口 id, X11 窗口号)，(0, 0) 为桌面，切换中/最小化为 None。
+    input_target: Mutex<Option<(u32, u32)>>,
+    /// 只接受首次协商的交集，不能用重复 ClientCaps 在会话中途打开剪贴板。
+    input_caps: OnceLock<NegotiatedCaps>,
+    last_input_request: AtomicU32,
+    clipboard: OnceLock<lrc_linux::clipboard::Handle>,
     /// 会话起点（v2 媒体 capture/send 时间戳、ClockSync t1/t2 共用同一单调时钟域）。
     session_start: Instant,
     /// 协商后的协议版本（stats 用；v1 会话为 1）。
@@ -821,7 +826,10 @@ impl Shared {
             window_mode: AtomicBool::new(false),
             select_window: Mutex::new(None),
             window_refresh: AtomicBool::new(false),
-            clipboard: Mutex::new(None),
+            input_target: Mutex::new(Some((0, 0))),
+            input_caps: OnceLock::new(),
+            last_input_request: AtomicU32::new(0),
+            clipboard: OnceLock::new(),
             session_start: Instant::now(),
             proto_version: AtomicU16::new(1),
             v2: OnceLock::new(),
@@ -835,21 +843,147 @@ impl Shared {
         self.stop.load(Ordering::Relaxed)
     }
 
-    fn set_clipboard(&self, handle: lrc_linux::clipboard::Handle) {
-        match self.clipboard.lock() {
-            Ok(mut g) => *g = Some(handle),
-            Err(p) => *p.into_inner() = Some(handle),
+    fn input_enabled(&self, feature: u32) -> bool {
+        self.input_caps
+            .get()
+            .is_some_and(|caps| !caps.view_only() && caps.supports(feature))
+    }
+
+    fn start_clipboard(self: &Arc<Self>) {
+        let sync = self.input_enabled(feature_bits::CLIPBOARD);
+        if !sync && !self.input_enabled(feature_bits::TEXT_COMMIT) {
+            return;
+        }
+        // 剪贴板线程不能反过来持有会话；最后一个会话句柄释放后必须停止监听。
+        let session = Arc::downgrade(self);
+        let handle = lrc_linux::clipboard::spawn_with_sync(sync, move |text| {
+            let Some(shared) = session.upgrade() else {
+                return;
+            };
+            if shared.stop() || !shared.input_enabled(feature_bits::CLIPBOARD) {
+                return;
+            }
+            let msg = Message::Clipboard(Clipboard {
+                kind: clipboard_kind::SET,
+                text: &text,
+            })
+            .encode();
+            if let Err(e) = shared.send(&msg) {
+                log::debug!("发送剪贴板失败：{e}");
+            }
+        });
+        if let Some(handle) = handle {
+            let _ = self.clipboard.set(handle);
+            log::info!(
+                "剪贴板同步={sync}，整段输入={}",
+                self.input_enabled(feature_bits::TEXT_COMMIT)
+            );
+        } else {
+            log::warn!("剪贴板不可用：连不上 X11 显示");
         }
     }
 
-    fn apply_remote_clipboard(&self, text: &str) {
-        let g = match self.clipboard.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        if let Some(h) = g.as_ref() {
-            h.set_text(text);
+    fn window_key_enabled(&self) -> bool {
+        const REQUIRED: u32 = feature_bits::WINDOW_KEY
+            | feature_bits::WINDOW_MODE
+            | feature_bits::KEYBOARD
+            | feature_bits::TEXT_COMMIT;
+        self.input_caps
+            .get()
+            .is_some_and(|caps| !caps.view_only() && caps.features & REQUIRED == REQUIRED)
+    }
+
+    fn input_target(&self) -> Option<(u32, u32)> {
+        *self.input_target.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn allow_input_event(&self, ev: &InputEvent) -> bool {
+        if self.stop() || self.input_caps.get().is_some_and(NegotiatedCaps::view_only) {
+            return false;
         }
+        // 单窗按键必须带目标。切换中尚无有效目标，不允许裸按键绕过焦点校验。
+        !matches!(ev, InputEvent::Key { .. } | InputEvent::KeyUnicode { .. })
+            || !self.window_key_enabled()
+            || self.input_target() == Some((0, 0))
+    }
+
+    /// 两种带回执的输入共用序号。先占用序号，失败或丢回执也不能重放。
+    fn begin_input(&self, request_id: u32, window_id: u32) -> Result<u32, u8> {
+        if self.stop() || !self.input_enabled(feature_bits::TEXT_COMMIT) {
+            return Err(text_status::UNAVAILABLE);
+        }
+        if request_id
+            <= self
+                .last_input_request
+                .fetch_max(request_id, Ordering::Relaxed)
+        {
+            return Err(text_status::UNCERTAIN);
+        }
+        let (id, xid) = self.input_target().ok_or(text_status::FOCUS_CHANGED)?;
+        if id != window_id || (id != 0 && (!self.window_mode() || xid == 0)) {
+            return Err(text_status::FOCUS_CHANGED);
+        }
+        Ok(xid)
+    }
+
+    fn window_key(&self, req: WindowKey) -> u8 {
+        if !self.window_key_enabled() || self.stop() {
+            return text_status::UNAVAILABLE;
+        }
+        if !req.is_valid() {
+            return text_status::INVALID;
+        }
+        let xid = match self.begin_input(req.request_id, req.window_id) {
+            Ok(xid) => xid,
+            Err(status) => return status,
+        };
+        lrc_linux::input::send_window_key(xid, req, || {
+            !self.stop() && self.input_target() == Some((req.window_id, xid))
+        })
+    }
+
+    fn text_commit(self: &Arc<Self>, req: TextCommit<'_>) -> u8 {
+        if !req.is_valid() {
+            return text_status::INVALID;
+        }
+        let id = req.window_id;
+        let xid = match self.begin_input(req.request_id, id) {
+            Ok(xid) => xid,
+            Err(status) => return status,
+        };
+        let Some(clipboard) = self.clipboard.get() else {
+            return text_status::UNAVAILABLE;
+        };
+        // 排队期间采集线程可能发现窗口关闭或最小化，回车前也要重查。
+        let session = Arc::downgrade(self);
+        clipboard.paste(req.text, (id != 0).then_some(xid), req.submit, move || {
+            session
+                .upgrade()
+                .is_some_and(|s| !s.stop() && s.input_target() == Some((id, xid)))
+        })
+    }
+
+    fn send_input_result(&self, request_id: u32, status: u8) {
+        let result = Message::TextResult(TextResult { request_id, status });
+        if let Err(e) = self.send(&result.encode()) {
+            log::warn!("发送输入结果失败：{e}");
+        }
+    }
+
+    fn set_input_target(&self, target: Option<(u32, u32)>) {
+        let mut active = self.input_target.lock().unwrap_or_else(|e| e.into_inner());
+        // 抓屏线程发布确认结果时，下一次切换可能已抵达读线程。
+        *active = if self.select_display.load(Ordering::Relaxed) >= 0
+            || self
+                .select_window
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+        {
+            None
+        } else {
+            target
+        };
     }
 
     fn stop_now(&self) {
@@ -903,10 +1037,19 @@ impl Shared {
             .saturating_sub(self.ack_bytes.load(Ordering::Relaxed))
     }
 
+    // 切窗切屏时将拒绝裸键，先释放桌面上本会话按住的键。
+    fn release_desktop_keys(&self) {
+        if self.window_key_enabled() && self.input_target() == Some((0, 0)) {
+            lrc_linux::input::release_session_keys();
+        }
+    }
+
     /// 接收线程登记"客户端要切显示输出"。
     fn request_display(&self, index: u8) {
+        self.release_desktop_keys();
         self.select_display
             .store(i32::from(index), Ordering::Relaxed);
+        self.set_input_target(None);
     }
 
     /// 采集线程取走切换请求（-1 = 无）。
@@ -928,11 +1071,14 @@ impl Shared {
     }
 
     fn request_window(&self, id: u32) {
+        self.release_desktop_keys();
         let mut slot = self
             .select_window
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         *slot = Some(id);
+        drop(slot);
+        self.set_input_target(None);
     }
 
     /// 采集线程取走窗口选择请求。
@@ -1550,7 +1696,7 @@ impl V2Media {
 /// 本端（Linux 被控端）能力声明。
 ///
 /// v1：窗口模式已实现（WindowList/CaptureRect），视频按 `--video` 与客户端交集，音频没接；
-/// 上报字段必须与 yanfa2-base 完全一致（v1 线上字节不变）。
+/// 剪贴板与整段输入各自协商，老端不会启用新增能力。
 /// v2：v2 媒体不支持窗口模式，本轮只声明 H.264；max_fps 至少报 60（spec §5.1）。
 fn local_caps(args: &Args, v2: bool) -> Caps {
     if v2 {
@@ -1575,6 +1721,9 @@ fn local_caps(args: &Args, v2: bool) -> Caps {
         | feature_bits::MULTI_DISPLAY
         | feature_bits::KEYBOARD
         | feature_bits::IME
+        | feature_bits::CLIPBOARD
+        | feature_bits::TEXT_COMMIT
+        | feature_bits::WINDOW_KEY
         | feature_bits::FRAME_RATE_HINT;
     let mut codec_mask = codec_bits::BLOCKS;
     match args.video {
@@ -1681,6 +1830,7 @@ fn take_v2_handshake_message(msg: Message<'_>, shared: &Shared, state: &mut V2Ha
             );
             if !state.host_caps_sent {
                 if let Some(host) = shared.host_caps().copied() {
+                    let _ = shared.input_caps.set(NegotiatedCaps::intersect(host, caps));
                     match shared.send(&Message::HostCaps(host).encode()) {
                         Ok(()) => state.host_caps_sent = true,
                         Err(e) => log::warn!("回 HostCaps 失败：{e}"),
@@ -2396,6 +2546,7 @@ fn stream_authenticated(
         pending = v1_pending;
         let caps =
             NegotiatedCaps::intersect(outbound, client_caps.unwrap_or_else(legacy_peer_caps));
+        let _ = shared.input_caps.set(caps);
         if client_caps.is_some() {
             if shared.stop() {
                 return Ok(());
@@ -2461,27 +2612,7 @@ fn stream_authenticated(
         log::warn!("发送显示输出列表失败：{e}");
     }
 
-    // 剪贴板同步：本机剪贴板变化 → CLIPBOARD 消息；对端推来的文本写回本机。
-    // 老客户端不认识这条消息会忽略（协议里是能力位 CLIPBOARD 门控的追加消息）。
-    {
-        let sink_shared = Arc::clone(&shared);
-        match lrc_linux::clipboard::spawn(move |text: String| {
-            let msg = Message::Clipboard(Clipboard {
-                kind: clipboard_kind::SET,
-                text: &text,
-            })
-            .encode();
-            if let Err(e) = sink_shared.send(&msg) {
-                log::debug!("发送剪贴板失败：{e}");
-            }
-        }) {
-            Some(handle) => {
-                shared.set_clipboard(handle);
-                log::info!("剪贴板同步：已启用");
-            }
-            None => log::warn!("剪贴板不可用：连不上 X11 显示"),
-        }
-    }
+    shared.start_clipboard();
     let reader_shared = Arc::clone(&shared);
     let reader_handle = match std::thread::Builder::new()
         .name("lrc-host-linux-reader".to_string())
@@ -2671,7 +2802,7 @@ fn reader_loop(mut reader: LinkReader, shared: Arc<Shared>, pending: Vec<Vec<u8>
     shared.shutdown();
 }
 
-fn handle_incoming(payload: &[u8], shared: &Shared) {
+fn handle_incoming(payload: &[u8], shared: &Arc<Shared>) {
     let msg = match Message::decode(payload) {
         Ok(m) => m,
         Err(e) => {
@@ -2680,11 +2811,25 @@ fn handle_incoming(payload: &[u8], shared: &Shared) {
         }
     };
     match msg {
-        Message::Input(ev) => apply_input(ev),
+        Message::Input(ev) => {
+            if shared.allow_input_event(&ev) {
+                apply_input(ev);
+            }
+        }
+        Message::TextCommit(req) => {
+            shared.send_input_result(req.request_id, shared.text_commit(req));
+        }
+        Message::WindowKey(req) => {
+            shared.send_input_result(req.request_id, shared.window_key(req));
+        }
         Message::Clipboard(c) => {
-            if c.kind == clipboard_kind::SET && !c.text.is_empty() {
-                log::info!("收到剪贴板 {} 字，写入本机", c.text.chars().count());
-                shared.apply_remote_clipboard(c.text);
+            if shared.input_enabled(feature_bits::CLIPBOARD)
+                && c.kind == clipboard_kind::SET
+                && !c.text.is_empty()
+            {
+                if let Some(handle) = shared.clipboard.get() {
+                    handle.set_text(c.text);
+                }
             }
         }
         Message::VideoAck(ack) => {
@@ -2728,6 +2873,13 @@ fn handle_incoming(payload: &[u8], shared: &Shared) {
             // v2 会话必须回 HostCaps；v1 会话保持原行为（忽略，不发任何字节）。
             if shared.v2_media().is_some() {
                 if let Some(host) = shared.host_caps().copied() {
+                    if shared
+                        .input_caps
+                        .set(NegotiatedCaps::intersect(host, caps))
+                        .is_ok()
+                    {
+                        shared.start_clipboard();
+                    }
                     match shared.send(&Message::HostCaps(host).encode()) {
                         Ok(()) => log::debug!(
                             "v2 迟到/重复 ClientCaps features=0x{:08x} → 重发 HostCaps",
@@ -2852,144 +3004,6 @@ fn unicode_keysym(codepoint: u32) -> u32 {
     } else {
         0x0100_0000 | (codepoint & 0x001f_ffff)
     }
-}
-
-/// XKB 未提供对应的物理键名时，沿用 keysym 映射。
-fn scancode_to_keysym(scancode: u16, extended: bool) -> Option<u32> {
-    const XK_BACKSPACE: u32 = 0xff08;
-    const XK_TAB: u32 = 0xff09;
-    const XK_RETURN: u32 = 0xff0d;
-    const XK_ESCAPE: u32 = 0xff1b;
-    const XK_HOME: u32 = 0xff50;
-    const XK_LEFT: u32 = 0xff51;
-    const XK_UP: u32 = 0xff52;
-    const XK_RIGHT: u32 = 0xff53;
-    const XK_DOWN: u32 = 0xff54;
-    const XK_PAGE_UP: u32 = 0xff55;
-    const XK_PAGE_DOWN: u32 = 0xff56;
-    const XK_END: u32 = 0xff57;
-    const XK_INSERT: u32 = 0xff63;
-    const XK_DELETE: u32 = 0xffff;
-    const XK_SHIFT_L: u32 = 0xffe1;
-    const XK_SHIFT_R: u32 = 0xffe2;
-    const XK_CONTROL_L: u32 = 0xffe3;
-    const XK_CONTROL_R: u32 = 0xffe4;
-    const XK_CAPS_LOCK: u32 = 0xffe5;
-    const XK_META_L: u32 = 0xffe7;
-    const XK_ALT_L: u32 = 0xffe9;
-    const XK_ALT_R: u32 = 0xffea;
-    const XK_SUPER_L: u32 = 0xffeb;
-    const XK_SUPER_R: u32 = 0xffec;
-    const XK_MENU: u32 = 0xff67;
-    const XK_PRINT: u32 = 0xff61;
-    const XK_NUM_LOCK: u32 = 0xff7f;
-    const XK_SCROLL_LOCK: u32 = 0xff14;
-    const XK_KP_ENTER: u32 = 0xff8d;
-    const XK_KP_MULTIPLY: u32 = 0xffaa;
-    const XK_KP_ADD: u32 = 0xffab;
-    const XK_KP_SUBTRACT: u32 = 0xffad;
-    const XK_KP_DIVIDE: u32 = 0xffaf;
-    const XK_KP_DECIMAL: u32 = 0xffae;
-    const XK_KP_0: u32 = 0xffb0;
-    /// 反引号/波浪号键（0x60）
-    const ASCII_GRAVE: u32 = 0x60;
-
-    if extended {
-        return Some(match scancode {
-            0x1c => XK_KP_ENTER,
-            0x1d => XK_CONTROL_R,
-            0x35 => XK_KP_DIVIDE,
-            0x37 => XK_PRINT,
-            0x38 => XK_ALT_R,
-            0x45 => XK_NUM_LOCK,
-            0x47 => XK_HOME,
-            0x48 => XK_UP,
-            0x49 => XK_PAGE_UP,
-            0x4b => XK_LEFT,
-            0x4d => XK_RIGHT,
-            0x4f => XK_END,
-            0x50 => XK_DOWN,
-            0x51 => XK_PAGE_DOWN,
-            0x52 => XK_INSERT,
-            0x53 => XK_DELETE,
-            0x5b => XK_SUPER_L,
-            0x5c => XK_SUPER_R,
-            0x5d => XK_MENU,
-            _ => return None,
-        });
-    }
-
-    Some(match scancode {
-        0x01 => XK_ESCAPE,
-        0x0e => XK_BACKSPACE,
-        0x0f => XK_TAB,
-        0x1c => XK_RETURN,
-        0x1d => XK_CONTROL_L,
-        0x2a => XK_SHIFT_L,
-        0x36 => XK_SHIFT_R,
-        0x37 => XK_KP_MULTIPLY,
-        0x38 => XK_ALT_L,
-        0x39 => 0x20,
-        0x3a => XK_CAPS_LOCK,
-        0x3b..=0x44 => 0xffbe + u32::from(scancode - 0x3b),
-        0x45 => XK_NUM_LOCK,
-        0x46 => XK_SCROLL_LOCK,
-        0x47 => XK_KP_0 + 7,
-        0x48 => XK_KP_0 + 8,
-        0x49 => XK_KP_0 + 9,
-        0x4a => XK_KP_SUBTRACT,
-        0x4b => XK_KP_0 + 4,
-        0x4c => XK_KP_0 + 5,
-        0x4d => XK_KP_0 + 6,
-        0x4e => XK_KP_ADD,
-        0x4f => XK_KP_0 + 1,
-        0x50 => XK_KP_0 + 2,
-        0x51 => XK_KP_0 + 3,
-        0x52 => XK_KP_0,
-        0x53 => XK_KP_DECIMAL,
-        0x57 => 0xffc8,
-        0x58 => 0xffc9,
-        0x5b => XK_META_L,
-        0x02..=0x0b => u32::from(b"1234567890"[usize::from(scancode - 0x02)]),
-        0x0c => u32::from(b'-'),
-        0x0d => u32::from(b'='),
-        0x10 => u32::from(b'q'),
-        0x11 => u32::from(b'w'),
-        0x12 => u32::from(b'e'),
-        0x13 => u32::from(b'r'),
-        0x14 => u32::from(b't'),
-        0x15 => u32::from(b'y'),
-        0x16 => u32::from(b'u'),
-        0x17 => u32::from(b'i'),
-        0x18 => u32::from(b'o'),
-        0x19 => u32::from(b'p'),
-        0x1a => u32::from(b'['),
-        0x1b => u32::from(b']'),
-        0x1e => u32::from(b'a'),
-        0x1f => u32::from(b's'),
-        0x20 => u32::from(b'd'),
-        0x21 => u32::from(b'f'),
-        0x22 => u32::from(b'g'),
-        0x23 => u32::from(b'h'),
-        0x24 => u32::from(b'j'),
-        0x25 => u32::from(b'k'),
-        0x26 => u32::from(b'l'),
-        0x27 => u32::from(b';'),
-        0x28 => u32::from(b'\''),
-        0x29 => ASCII_GRAVE,
-        0x2b => u32::from(b'\\'),
-        0x2c => u32::from(b'z'),
-        0x2d => u32::from(b'x'),
-        0x2e => u32::from(b'c'),
-        0x2f => u32::from(b'v'),
-        0x30 => u32::from(b'b'),
-        0x31 => u32::from(b'n'),
-        0x32 => u32::from(b'm'),
-        0x33 => u32::from(b','),
-        0x34 => u32::from(b'.'),
-        0x35 => u32::from(b'/'),
-        _ => return None,
-    })
 }
 
 // ─────────────────────────── 光标位置 ───────────────────────────
@@ -3745,6 +3759,7 @@ fn capture_loop(
     caps: NegotiatedCaps,
     mut window: Option<WindowHost<lrc_linux::X11Source>>,
 ) -> Result<(), String> {
+    let mut viewport_ready = true;
     let mut capturer = lrc_linux::X11Capturer::new_with_region(info, region)
         .map_err(|e| format!("创建 X11 采集器失败：{e}"))?;
     // 鼠标注入要加采集区域原点，否则单屏模式下点击整体偏移
@@ -3987,11 +4002,13 @@ fn capture_loop(
                     break;
                 }
                 let vp = host.capture_rect();
+                viewport_ready = false;
                 match lrc_linux::Region::new(vp.x, vp.y, vp.w, vp.h) {
                     Some(region) => {
                         match lrc_linux::X11Capturer::new_with_region(info, Some(region)) {
                             Ok(fresh) => {
                                 capturer = fresh;
+                                viewport_ready = true;
                                 let (ox, oy) = capturer.origin();
                                 origin_x = ox;
                                 origin_y = oy;
@@ -4019,6 +4036,17 @@ fn capture_loop(
                 }
                 next_grab_at = Instant::now();
             }
+            if shared.input_enabled(feature_bits::TEXT_COMMIT) {
+                let target = match (host.viewport().target(), host.selected_handle()) {
+                    _ if !viewport_ready || !host.input_ready() => None,
+                    (ViewportTarget::Desktop, None) => Some((0, 0)),
+                    (ViewportTarget::Window(id), Some(handle)) => {
+                        u32::try_from(handle).ok().map(|xid| (id, xid))
+                    }
+                    _ => None,
+                };
+                shared.set_input_target(target);
+            }
             if tick.paused {
                 // C5：选中窗口最小化 → 暂停发帧，恢复后自动续播。
                 std::thread::sleep(Duration::from_millis(100));
@@ -4026,6 +4054,8 @@ fn capture_loop(
                 continue;
             }
             window_active = host.is_window();
+        } else if shared.input_enabled(feature_bits::TEXT_COMMIT) {
+            shared.set_input_target(Some((0, 0)));
         }
         if window_active && mode_switch.mode() == VidMode::Video {
             mode_switch.force_blocks();
@@ -4842,22 +4872,236 @@ mod tests {
         let legacy = NegotiatedCaps::intersect(local_caps(&auto, false), legacy_peer_caps());
         assert_eq!(legacy.preferred_video_codec(), 0);
     }
-    /// v1 上报必须与 yanfa2-base 逐字段一致；v2 才切换到 v2 媒体声明（不声明窗口模式/HEVC）。
+
+    /// v1 单独协商整段输入；v2 保留原能力声明。
     #[test]
-    fn local_caps_keeps_v1_wire_values_and_splits_v2() {
+    fn local_caps_negotiates_v1_text_and_keeps_v2_compatible() {
         let args = parse_args(argv(&["--password", "1"])).expect("parse");
-        // v1：窗口模式 + HEVC + --fps 原值（30），与 yanfa2-base 的 local_caps 完全相同。
+        // v1：窗口模式 + HEVC + --fps 原值（30）。
         let v1 = local_caps(&args, false);
         assert!(v1.supports(feature_bits::WINDOW_MODE));
+        assert!(v1.supports(feature_bits::CLIPBOARD));
+        assert!(v1.supports(feature_bits::TEXT_COMMIT));
+        assert!(v1.supports(feature_bits::WINDOW_KEY));
         assert!(v1.supports(feature_bits::VIDEO_HEVC));
         assert_eq!(v1.max_fps, 30);
         // v2：H.264 + 补丁层/剪贴板，不声明窗口模式与 HEVC，max_fps≥60（spec §5.1）。
         let v2 = local_caps(&args, true);
         assert!(!v2.supports(feature_bits::WINDOW_MODE));
+        assert!(!v2.supports(feature_bits::TEXT_COMMIT));
+        assert!(!v2.supports(feature_bits::WINDOW_KEY));
         assert!(!v2.supports(feature_bits::VIDEO_HEVC));
         assert!(v2.supports(feature_bits::VIDEO_H264));
         assert!(v2.supports(feature_bits::CLIPBOARD));
         assert_eq!(v2.max_fps, 60);
+    }
+
+    fn text_test_session() -> (Arc<Shared>, LinkReader) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let (writer, _reader) =
+            link::from_tcp(lrc_transport::Conn::from_tcp(stream).unwrap()).unwrap();
+        let (_client, reader) =
+            link::from_tcp(lrc_transport::Conn::from_tcp(client).unwrap()).unwrap();
+        (Arc::new(Shared::new(writer)), reader)
+    }
+
+    fn check_input_result(
+        shared: &Arc<Shared>,
+        reader: &mut LinkReader,
+        msg: Message<'_>,
+        request_id: u32,
+        status: u8,
+    ) {
+        handle_incoming(&msg.encode(), shared);
+        let mut buf = Vec::new();
+        let len = reader
+            .recv_timeout(&mut buf, Duration::from_secs(1))
+            .unwrap()
+            .unwrap();
+        let Message::TextResult(result) = Message::decode(&buf[..len]).unwrap() else {
+            panic!("expected TEXT_RESULT")
+        };
+        assert_eq!(result, TextResult { request_id, status });
+    }
+
+    const WINDOW_ENTER: WindowKey = WindowKey {
+        request_id: 1,
+        window_id: 42,
+        scancode: 0x1c,
+        extended: false,
+        ctrl: false,
+    };
+    const BARE_ENTER: InputEvent = InputEvent::Key {
+        scancode: 0x1c,
+        extended: false,
+        down: true,
+    };
+    const UNICODE: InputEvent = InputEvent::KeyUnicode {
+        codepoint: 0x41,
+        down: true,
+    };
+    const MOUSE: InputEvent = InputEvent::MouseMove { x: 1, y: 1 };
+
+    #[test]
+    fn window_key_requires_all_caps_and_preserves_legacy_keyboard() {
+        let caps = local_caps(&parse_args(argv(&["--password", "1"])).unwrap(), false);
+        for missing in [
+            feature_bits::WINDOW_KEY,
+            feature_bits::TEXT_COMMIT,
+            feature_bits::WINDOW_MODE,
+            feature_bits::KEYBOARD,
+        ] {
+            let (shared, _) = text_test_session();
+            let peer = Caps {
+                features: caps.features & !missing,
+                ..caps
+            };
+            shared
+                .input_caps
+                .set(NegotiatedCaps::intersect(caps, peer))
+                .unwrap();
+            shared.set_window_mode(true);
+            shared.set_input_target(Some((42, 123)));
+            assert_eq!(shared.window_key(WINDOW_ENTER), text_status::UNAVAILABLE);
+            if missing == feature_bits::WINDOW_KEY {
+                assert!(shared.allow_input_event(&BARE_ENTER));
+                assert!(shared.allow_input_event(&UNICODE));
+            }
+        }
+    }
+
+    #[test]
+    fn window_key_shares_request_ids_and_blocks_bare_keys_outside_desktop() {
+        let (shared, mut reader) = text_test_session();
+        let mut key = |request_id, window_id, status| {
+            let req = WindowKey {
+                request_id,
+                window_id,
+                ..WINDOW_ENTER
+            };
+            check_input_result(
+                &shared,
+                &mut reader,
+                Message::WindowKey(req),
+                request_id,
+                status,
+            );
+        };
+        key(1, 42, text_status::UNAVAILABLE);
+        let caps = local_caps(&parse_args(argv(&["--password", "1"])).unwrap(), false);
+        shared
+            .input_caps
+            .set(NegotiatedCaps::intersect(caps, caps))
+            .unwrap();
+        shared.set_window_mode(true);
+        assert!(shared.allow_input_event(&BARE_ENTER));
+        assert!(shared.allow_input_event(&UNICODE));
+        key(1, 0, text_status::INVALID);
+        key(2, 42, text_status::FOCUS_CHANGED);
+        shared.request_window(42);
+        assert!(!shared.allow_input_event(&BARE_ENTER));
+        assert!(!shared.allow_input_event(&UNICODE));
+        assert!(shared.allow_input_event(&MOUSE));
+        key(3, 42, text_status::FOCUS_CHANGED);
+        assert_eq!(shared.take_window_request(), Some(42));
+        shared.set_input_target(Some((42, 123)));
+        assert!(!shared.allow_input_event(&BARE_ENTER));
+        assert!(!shared.allow_input_event(&UNICODE));
+        assert!(shared.allow_input_event(&MOUSE));
+        key(4, 123, text_status::FOCUS_CHANGED);
+        let text = TextCommit {
+            request_id: 4,
+            window_id: 42,
+            submit: false,
+            text: "中文",
+        };
+        assert_eq!(shared.text_commit(text), text_status::UNCERTAIN);
+        assert_eq!(
+            shared.text_commit(TextCommit {
+                request_id: 5,
+                ..text
+            }),
+            text_status::UNAVAILABLE
+        );
+        key(5, 42, text_status::UNCERTAIN);
+        key(4, 42, text_status::UNCERTAIN);
+        shared.set_input_target(Some((0, 0)));
+        assert!(shared.allow_input_event(&BARE_ENTER));
+        shared.stop_now();
+        assert!(!shared.allow_input_event(&BARE_ENTER));
+        key(6, 42, text_status::UNAVAILABLE);
+    }
+
+    #[test]
+    fn text_commit_requires_negotiation_current_window_and_fresh_id() {
+        let (shared, mut reader) = text_test_session();
+        let mut check = |request_id, window_id, submit, expected| {
+            let req = TextCommit {
+                request_id,
+                window_id,
+                submit,
+                text: "中文",
+            };
+            check_input_result(
+                &shared,
+                &mut reader,
+                Message::TextCommit(req),
+                request_id,
+                expected,
+            );
+        };
+        check(1, 0, false, text_status::UNAVAILABLE);
+        let args = parse_args(argv(&["--password", "1"])).unwrap();
+        let caps = local_caps(&args, false);
+        let peer = Caps {
+            features: feature_bits::TEXT_COMMIT | feature_bits::WINDOW_MODE,
+            ..caps
+        };
+        shared
+            .input_caps
+            .set(NegotiatedCaps::intersect(caps, peer))
+            .unwrap();
+        assert!(!shared.input_enabled(feature_bits::CLIPBOARD));
+        shared.set_window_mode(true);
+        check(2, 0, true, text_status::INVALID);
+        check(3, 42, false, text_status::FOCUS_CHANGED);
+        shared.request_window(42);
+        shared.set_input_target(Some((42, 123)));
+        check(4, 42, true, text_status::FOCUS_CHANGED);
+        assert_eq!(shared.take_window_request(), Some(42));
+        shared.set_input_target(Some((42, 123)));
+        check(5, 0, false, text_status::FOCUS_CHANGED);
+        check(6, 123, false, text_status::FOCUS_CHANGED); // XID 不是协议 id。
+        check(7, 42, true, text_status::UNAVAILABLE); // 无 X11 句柄。
+        check(7, 42, true, text_status::UNCERTAIN);
+        check(6, 42, true, text_status::UNCERTAIN);
+        shared.request_display(1);
+        check(8, 42, false, text_status::FOCUS_CHANGED);
+    }
+
+    #[test]
+    fn view_only_disables_text_and_clipboard() {
+        let (shared, _reader) = text_test_session();
+        let args = parse_args(argv(&["--password", "1"])).unwrap();
+        let caps = local_caps(&args, false);
+        let peer = Caps {
+            features: caps.features | feature_bits::VIEW_ONLY,
+            ..caps
+        };
+        shared
+            .input_caps
+            .set(NegotiatedCaps::intersect(caps, peer))
+            .unwrap();
+        assert!(!shared.input_enabled(feature_bits::TEXT_COMMIT));
+        assert!(!shared.input_enabled(feature_bits::CLIPBOARD));
+        assert_eq!(shared.window_key(WINDOW_ENTER), text_status::UNAVAILABLE);
+        assert!(!shared.allow_input_event(&BARE_ENTER));
+        assert!(!shared.allow_input_event(&UNICODE));
+        assert!(!shared.allow_input_event(&MOUSE));
+        shared.start_clipboard();
+        assert!(shared.clipboard.get().is_none());
     }
 
     #[test]
@@ -4866,6 +5110,9 @@ mod tests {
         let n = NegotiatedCaps::intersect(local_caps(&args, false), legacy_peer_caps());
         assert!(n.block_mode());
         assert!(n.supports(feature_bits::KEYBOARD));
+        assert!(!n.supports(feature_bits::TEXT_COMMIT));
+        assert!(!n.supports(feature_bits::WINDOW_KEY));
+        assert!(!n.supports(feature_bits::CLIPBOARD));
         assert!(!n.window_mode());
     }
 

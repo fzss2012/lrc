@@ -73,7 +73,12 @@
 `frame_rate` / `client_hello` / `server_hello` / `auth_request` / `auth_result` /
 `host_proof` / `session_hello` / `session_ended` / `video_frame` / `video_au` /
 `audio_frame` / `cursor_pos` / `cursor_shape` / `video_ack` / `input_event` /
-`request_full` / `display_list` / `select_display` / `clipboard` / `ping` / `pong`。
+`text_commit` / `text_result` / `window_key` / `request_full` / `display_list` / `select_display` /
+`clipboard` / `ping` / `pong`。
+
+`text.json` 覆盖窗口单行提交、整桌面多行填写、中文和 emoji 的 UTF-8 长度、
+无符号请求编号，以及成功、失焦和结果不确定的回执。
+`window-key.json` 覆盖单窗回车、Ctrl+A、左方向键和 Ctrl+左方向键，以及高位窗口编号和请求编号上限。
 
 ## HMAC 向量
 
@@ -128,7 +133,7 @@
   补丁 media_kind、单丢片恢复（全片/短尾片/多块偏移）与双丢片失败、非法 FEC 头。
 - `clock.json`：ClockSync request/response 四时间戳、RTT/offset 计算、seq 回绕 0xFFFFFFFF。
 
-PICO/Harmony 当前只读 `caps.json`/`window.json`/`hmac.json`/`invalid.json`；
+PICO/Harmony 读取 `caps.json`、`window.json`、`hmac.json`、`invalid.json` 和 `text.json`。Harmony 另读取 `window-key.json`。
 新增 5 个 v2 文件暂只由 Rust conformance 校验，`scripts/gen-vectors-ets.mjs` 不读取它们。
 
 ## 工具

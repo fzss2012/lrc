@@ -27,6 +27,9 @@ pub const MSG_VIDEO_AU: u8 = 0x14;
 /// M3 音频通道：一帧 Opus/PCM
 pub const MSG_AUDIO_FRAME: u8 = 0x15;
 pub const MSG_INPUT_EVENT: u8 = 0x20;
+pub const MSG_TEXT_COMMIT: u8 = 0x21;
+pub const MSG_TEXT_RESULT: u8 = 0x22;
+pub const MSG_WINDOW_KEY: u8 = 0x23;
 pub const MSG_REQUEST_FULL: u8 = 0x30;
 /// 主控端 → 被控端：切换到第 N 个显示输出
 pub const MSG_SELECT_DISPLAY: u8 = 0x31;
@@ -77,6 +80,7 @@ pub const WINDOW_DESKTOP: u32 = 0;
 pub const WINDOW_REFRESH: u32 = u32::MAX;
 /// 一次剪贴板同步的 UTF-8 文本上限（超出的内容不发送，避免撑爆帧长）。
 pub const MAX_CLIPBOARD: usize = 256 * 1024;
+pub const MAX_TEXT_COMMIT: usize = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClientHello {
@@ -341,6 +345,62 @@ pub struct Clipboard<'a> {
     pub text: &'a str,
 }
 
+/// 一次显式文本输入。窗口 ID 是会话内的协议 ID，不能当成原生句柄。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextCommit<'a> {
+    pub request_id: u32,
+    pub window_id: u32,
+    pub submit: bool,
+    pub text: &'a str,
+}
+
+impl TextCommit<'_> {
+    /// 主机收到语义无效的请求也可以用 request_id 回复 INVALID，不应截断后执行。
+    pub fn is_valid(&self) -> bool {
+        self.request_id != 0
+            && self.window_id != WINDOW_REFRESH
+            && !self.text.is_empty()
+            && self.text.len() <= MAX_TEXT_COMMIT
+            && !self.text.bytes().any(|b| b.is_ascii_control() && !matches!(b, b'\n' | b'\t'))
+            && (!self.submit
+                || (self.window_id != WINDOW_DESKTOP && !self.text.contains(['\n', '\t'])))
+    }
+}
+
+/// 单窗口的完整按键动作。按下和释放始终由主机成对执行。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowKey {
+    pub request_id: u32,
+    pub window_id: u32,
+    pub scancode: u16,
+    pub extended: bool,
+    pub ctrl: bool,
+}
+
+impl WindowKey {
+    pub fn is_valid(&self) -> bool {
+        self.request_id != 0
+            && !matches!(self.window_id, WINDOW_DESKTOP | WINDOW_REFRESH)
+            && (1..=0x7f).contains(&self.scancode)
+    }
+}
+
+pub mod text_status {
+    /// 主机已交给系统输入接口，不能保证应用已处理。
+    pub const OK: u8 = 0;
+    pub const FOCUS_CHANGED: u8 = 1;
+    pub const UNAVAILABLE: u8 = 2;
+    pub const INVALID: u8 = 3;
+    /// 可能已经部分输入。主控端不得自动重试。
+    pub const UNCERTAIN: u8 = 4;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextResult {
+    pub request_id: u32,
+    pub status: u8,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameAck {
     pub seq: u32,
@@ -382,6 +442,9 @@ pub enum Message<'a> {
     CursorPos(CursorPos),
     VideoAck(FrameAck),
     Input(InputEvent),
+    TextCommit(TextCommit<'a>),
+    TextResult(TextResult),
+    WindowKey(WindowKey),
     RequestFull,
     DisplayList(Vec<DisplayInfo>),
     SelectDisplay(SelectDisplay),
@@ -418,6 +481,9 @@ impl<'a> Message<'a> {
             Message::CursorPos(_) => MSG_CURSOR_POS,
             Message::VideoAck(_) => MSG_VIDEO_ACK,
             Message::Input(_) => MSG_INPUT_EVENT,
+            Message::TextCommit(_) => MSG_TEXT_COMMIT,
+            Message::TextResult(_) => MSG_TEXT_RESULT,
+            Message::WindowKey(_) => MSG_WINDOW_KEY,
             Message::RequestFull => MSG_REQUEST_FULL,
             Message::DisplayList(_) => MSG_DISPLAY_LIST,
             Message::SelectDisplay(_) => MSG_SELECT_DISPLAY,
@@ -566,6 +632,22 @@ impl<'a> Message<'a> {
                 let text = truncate_utf8(c.text, MAX_CLIPBOARD);
                 w.u32(text.len() as u32);
                 w.bytes(text.as_bytes());
+            }
+            Message::TextCommit(req) => {
+                w.u32(req.request_id);
+                w.u32(req.window_id);
+                w.bool(req.submit);
+                w.blob(req.text.as_bytes());
+            }
+            Message::TextResult(result) => {
+                w.u32(result.request_id);
+                w.u8(result.status);
+            }
+            Message::WindowKey(key) => {
+                w.u32(key.request_id);
+                w.u32(key.window_id);
+                w.u16(key.scancode);
+                w.u8(u8::from(key.extended) | (u8::from(key.ctrl) << 1));
             }
             Message::RequestFull => {}
             Message::Ping(p) => w.u64(p.ts_ms),
@@ -763,6 +845,45 @@ impl<'a> Message<'a> {
                 }
                 let text = std::str::from_utf8(r.take(len)?).map_err(|_| ProtoError::BadValue)?;
                 Message::Clipboard(Clipboard { kind, text })
+            }
+            MSG_TEXT_COMMIT => {
+                let request_id = r.u32()?;
+                let window_id = r.u32()?;
+                let submit = match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(ProtoError::BadValue),
+                };
+                let len = r.u32()? as usize;
+                if len > MAX_TEXT_COMMIT || len != r.remaining() {
+                    return Err(ProtoError::BadValue);
+                }
+                let text = std::str::from_utf8(r.take(len)?).map_err(|_| ProtoError::BadValue)?;
+                Message::TextCommit(TextCommit { request_id, window_id, submit, text })
+            }
+            MSG_WINDOW_KEY => {
+                let request_id = r.u32()?;
+                let window_id = r.u32()?;
+                let scancode = r.u16()?;
+                let flags = r.u8()?;
+                if !r.is_empty() || flags & !3 != 0 {
+                    return Err(ProtoError::BadValue);
+                }
+                Message::WindowKey(WindowKey {
+                    request_id,
+                    window_id,
+                    scancode,
+                    extended: flags & 1 != 0,
+                    ctrl: flags & 2 != 0,
+                })
+            }
+            MSG_TEXT_RESULT => {
+                let request_id = r.u32()?;
+                let status = r.u8()?;
+                if !r.is_empty() || status > text_status::UNCERTAIN {
+                    return Err(ProtoError::BadValue);
+                }
+                Message::TextResult(TextResult { request_id, status })
             }
             MSG_PING => Message::Ping(Ping { ts_ms: r.u64()? }),
             MSG_PONG => Message::Pong(Pong { ts_ms: r.u64()? }),

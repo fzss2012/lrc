@@ -10,6 +10,7 @@
 
 use std::error::Error;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,16 +24,60 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::{COPY_DEPTH_FROM_PARENT, CURRENT_TIME};
 
 use lrc_proto::message::MAX_CLIPBOARD;
+use lrc_proto::text_status;
+
+mod paste;
+
+enum Command {
+    Set(String),
+    Paste(paste::Request, Sender<u8>),
+}
 
 /// 向剪贴板线程下发“把它设为本机剪贴板”的命令。
 pub struct Handle {
-    tx: Sender<String>,
+    tx: Sender<Command>,
+    conn: Arc<RustConnection>,
 }
 
 impl Handle {
     /// 把对端发来的文本写进本机剪贴板（同时持有 selection owner）。
     pub fn set_text(&self, text: impl Into<String>) {
-        let _ = self.tx.send(text.into());
+        let _ = self.tx.send(Command::Set(text.into()));
+    }
+
+    /// 只在 X11 仍聚焦于目标窗口时整段粘贴。桌面模式也要锁定入队时的焦点。
+    pub fn paste(
+        &self,
+        text: &str,
+        window: Option<Window>,
+        submit: bool,
+        current: impl Fn() -> bool + Send + 'static,
+    ) -> u8 {
+        if window.is_none() && submit {
+            return text_status::INVALID;
+        }
+        let Some(focus) = self
+            .conn
+            .get_input_focus()
+            .ok()
+            .and_then(|c| c.reply().ok())
+        else {
+            return text_status::UNAVAILABLE;
+        };
+        let (tx, rx) = mpsc::channel();
+        let req = paste::Request {
+            text: text.to_owned(),
+            window,
+            focus: focus.focus,
+            current: Box::new(current),
+            submit,
+            deadline: Instant::now() + Duration::from_millis(1500),
+        };
+        if self.tx.send(Command::Paste(req, tx)).is_err() {
+            return text_status::UNAVAILABLE;
+        }
+        rx.recv_timeout(Duration::from_secs(2))
+            .unwrap_or(text_status::UNCERTAIN)
     }
 }
 
@@ -42,6 +87,7 @@ struct Atoms {
     targets: Atom,
     property: Atom,
     incr: Atom,
+    active: Atom,
 }
 
 impl Atoms {
@@ -51,12 +97,24 @@ impl Atoms {
         let targets = conn.intern_atom(false, b"TARGETS")?.reply()?.atom;
         let property = conn.intern_atom(false, b"LRC_CLIPBOARD")?.reply()?.atom;
         let incr = conn.intern_atom(false, b"INCR")?.reply()?.atom;
-        Ok(Self { clipboard, utf8, targets, property, incr })
+        let active = conn
+            .intern_atom(false, b"_NET_ACTIVE_WINDOW")?
+            .reply()?
+            .atom;
+        Ok(Self {
+            clipboard,
+            utf8,
+            targets,
+            property,
+            incr,
+            active,
+        })
     }
 }
 
 struct Clipboard {
-    conn: RustConnection,
+    conn: Arc<RustConnection>,
+    root: Window,
     win: Window,
     atoms: Atoms,
     /// 当前由我们持有的文本
@@ -69,6 +127,11 @@ struct Clipboard {
 ///
 /// 连不上 X（比如无图形会话）时返回 `None`，调用方按“没有剪贴板能力”处理。
 pub fn spawn(sink: impl Fn(String) + Send + 'static) -> Option<Handle> {
+    spawn_with_sync(true, sink)
+}
+
+/// 仅协商整段输入时，不读本地剪贴板，也不回送变更。
+pub fn spawn_with_sync(sync: bool, sink: impl Fn(String) + Send + 'static) -> Option<Handle> {
     let (conn, screen_num) = x11rb::connect(None).ok()?;
     let root = conn.setup().roots[screen_num].root;
     let win = conn.generate_id().ok()?;
@@ -88,26 +151,33 @@ pub fn spawn(sink: impl Fn(String) + Send + 'static) -> Option<Handle> {
     .ok()?;
     let atoms = Atoms::intern(&conn).ok()?;
 
+    let conn = Arc::new(conn);
+    let handle_conn = Arc::clone(&conn);
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
         .name("lrc-clipboard".to_string())
         .spawn(move || {
-            let mut clip = Clipboard { conn, win, atoms, owned: None, last: None };
-            clip.run(rx, sink);
+            let mut clip = Clipboard {
+                conn,
+                root,
+                win,
+                atoms,
+                owned: None,
+                last: None,
+            };
+            clip.run(rx, sync, sink);
         })
         .ok()?;
-    Some(Handle { tx })
+    Some(Handle {
+        tx,
+        conn: handle_conn,
+    })
 }
 
 impl Clipboard {
-    fn run(&mut self, rx: Receiver<String>, sink: impl Fn(String)) {
+    fn run(&mut self, rx: Receiver<Command>, sync: bool, sink: impl Fn(String)) {
         let mut next_check = Instant::now();
         loop {
-            while let Ok(text) = rx.try_recv() {
-                if let Err(e) = self.own(&text) {
-                    log::warn!("设置剪贴板失败：{e}");
-                }
-            }
             loop {
                 match self.conn.poll_for_event() {
                     Ok(Some(ev)) => {
@@ -122,7 +192,7 @@ impl Clipboard {
                     }
                 }
             }
-            if Instant::now() >= next_check {
+            if sync && Instant::now() >= next_check {
                 next_check = Instant::now() + Duration::from_millis(300);
                 match self.poll_selection() {
                     Ok(Some(text)) => {
@@ -135,15 +205,24 @@ impl Clipboard {
                     Err(e) => log::debug!("读剪贴板失败：{e}"),
                 }
             }
-            thread::sleep(Duration::from_millis(20));
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(Command::Set(text)) => {
+                    if let Err(e) = self.own(&text) {
+                        log::warn!("设置剪贴板失败：{e}");
+                    }
+                }
+                Ok(Command::Paste(req, reply)) => {
+                    let status = self.paste(&req);
+                    let _ = reply.send(status);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
         }
     }
 
     /// 自己成为 selection owner（别人粘贴时由 [`Self::serve`] 应答）。
     fn own(&mut self, text: &str) -> Result<(), Box<dyn Error>> {
-        if self.owned.as_deref() == Some(text) {
-            return Ok(());
-        }
         self.conn
             .set_selection_owner(self.win, self.atoms.clipboard, CURRENT_TIME)?
             .check()?;
@@ -217,24 +296,38 @@ impl Clipboard {
     fn handle_event(&mut self, ev: Event) -> Result<(), Box<dyn Error>> {
         match ev {
             Event::SelectionClear(_) => {
-                // 被别的程序抢走了 owner
-                self.owned = None;
+                // 旧的 Clear 可能在重新持有之后才从队列取出。
+                if self
+                    .conn
+                    .get_selection_owner(self.atoms.clipboard)?
+                    .reply()?
+                    .owner
+                    != self.win
+                {
+                    self.owned = None;
+                }
             }
-            Event::SelectionRequest(req) => self.serve(req)?,
+            Event::SelectionRequest(req) => {
+                self.serve(req, true)?;
+            }
             _ => {}
         }
         Ok(())
     }
 
     /// 应答别人的粘贴请求。
-    fn serve(&mut self, ev: SelectionRequestEvent) -> Result<(), Box<dyn Error>> {
+    fn serve(&self, ev: SelectionRequestEvent, allow: bool) -> Result<bool, Box<dyn Error>> {
         let prop = if ev.property == AtomEnum::NONE.into() {
             ev.target
         } else {
             ev.property
         };
         let mut ok = false;
-        if let Some(text) = self.owned.clone() {
+        if let Some(text) = self
+            .owned
+            .as_ref()
+            .filter(|_| allow && ev.selection == self.atoms.clipboard)
+        {
             if ev.target == self.atoms.targets {
                 let list = [self.atoms.utf8, AtomEnum::STRING.into(), self.atoms.targets];
                 let mut data = Vec::with_capacity(list.len() * 4);
@@ -251,7 +344,8 @@ impl Clipboard {
                         32,
                         list.len() as u32,
                         &data,
-                    )
+                    )?
+                    .check()
                     .is_ok();
             } else if ev.target == self.atoms.utf8 || ev.target == AtomEnum::STRING.into() {
                 ok = self
@@ -264,7 +358,8 @@ impl Clipboard {
                         8,
                         text.len() as u32,
                         text.as_bytes(),
-                    )
+                    )?
+                    .check()
                     .is_ok();
             }
         }
@@ -280,6 +375,6 @@ impl Clipboard {
         self.conn
             .send_event(false, ev.requestor, EventMask::NO_EVENT, notify)?
             .check()?;
-        Ok(())
+        Ok(ok && ev.target != self.atoms.targets)
     }
 }

@@ -31,11 +31,11 @@
 | 4 | VIDEO_HEVC | 支持 HEVC VideoAu |
 | 5 | KEYBOARD | 支持键盘事件 |
 | 6 | IME | 支持输入法 / KeyUnicode |
-| 7 | CLIPBOARD | 支持剪贴板（预留） |
-
-> CLIPBOARD（bit 7）自 2026-12-06 起实装：Clipboard(0x37) 文本双向同步，见 PROTOCOL.md §5.6。
+| 7 | CLIPBOARD | 支持 Clipboard(0x37) 文本双向同步，见 PROTOCOL.md §5.6 |
 | 8 | FRAME_RATE_HINT | 支持 FrameRate(0x36) |
 | 9 | VIEW_ONLY | 被控端只投屏/协助，不接收远程控制（仅 HostCaps 有意义） |
+| 10 | TEXT_COMMIT | 支持整段文本输入及回执 0x21、0x22，见 PROTOCOL.md §4.1 |
+| 11 | WINDOW_KEY | 支持带目标的单窗口按键 0x23，复用 0x22，见 PROTOCOL.md §4.2 |
 
 codec_mask：bit0 LOSSLESS，bit1 JPEG，bit2 RAW，bit3 H264，bit4 HEVC。
 audio_mask：bit0 Opus。
@@ -75,6 +75,8 @@ audio_mask：bit0 Opus。
 | 键盘/IME | 支持（旧密码/账号模式原有行为） |
 
 老被控端不认 0x08/0x09，按未知消息丢弃；新客户端 300ms 后回退 legacy，不会卡住。
+
+HarmonyOS 主控的键盘入口等待 HOST_CAPS，1 秒内未收到才允许旧端整桌面逐字输入。主控支持 KEYBOARD、IME、TEXT_COMMIT 和 WINDOW_KEY，不声明 CLIPBOARD。单窗口按键要求双方同时声明 WINDOW_MODE、KEYBOARD、TEXT_COMMIT 和 WINDOW_KEY。HarmonyOS 被控端不声明键盘和整段输入。
 
 ## 5. 媒体选择
 

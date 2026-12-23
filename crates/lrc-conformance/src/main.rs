@@ -98,6 +98,9 @@ fn message_name(msg: &lrc_proto::Message<'_>) -> &'static str {
         M::CursorPos(_) => "cursor_pos",
         M::VideoAck(_) => "video_ack",
         M::Input(_) => "input_event",
+        M::TextCommit(_) => "text_commit",
+        M::TextResult(_) => "text_result",
+        M::WindowKey(_) => "window_key",
         M::RequestFull => "request_full",
         M::DisplayList(_) => "display_list",
         M::SelectDisplay(_) => "select_display",
@@ -122,6 +125,33 @@ fn check_fields(msg: &lrc_proto::Message<'_>, fields: &Json) -> Result<(), Strin
             .ok_or_else(|| format!("fields 缺少整数 {key}"))
     };
     match msg {
+        M::TextCommit(req) => {
+            if i64::from(req.request_id) != want_i("request_id")?
+                || i64::from(req.window_id) != want_i("window_id")?
+                || req.submit != field_bool(fields, "submit")?
+                || Some(req.text) != fields.get("text").and_then(Json::as_str)
+            {
+                return Err("text_commit 字段不一致".into());
+            }
+        }
+        M::WindowKey(key) => {
+            if !key.is_valid()
+                || i64::from(key.request_id) != want_i("request_id")?
+                || i64::from(key.window_id) != want_i("window_id")?
+                || i64::from(key.scancode) != want_i("scancode")?
+                || key.extended != field_bool(fields, "extended")?
+                || key.ctrl != field_bool(fields, "ctrl")?
+            {
+                return Err("window_key 字段不一致".into());
+            }
+        }
+        M::TextResult(result) => {
+            if i64::from(result.request_id) != want_i("request_id")?
+                || i64::from(result.status) != want_i("status")?
+            {
+                return Err("text_result 字段不一致".into());
+            }
+        }
         M::ClientCaps(c) | M::HostCaps(c) => {
             if i64::from(c.features) != want_i("features")?
                 || i64::from(c.max_fps) != want_i("max_fps")?
@@ -1092,6 +1122,89 @@ fn window_fields(list: &[lrc_proto::WindowInfo]) -> Json {
         ("count", jnum(list.len() as i64)),
         ("windows", Json::Arr(windows)),
     ])
+}
+
+fn window_key_vectors() -> Vec<Json> {
+    use lrc_proto::{Message, WindowKey};
+    let mut vectors = Vec::new();
+    for (name, request_id, scancode, extended, ctrl) in [
+        ("window_key-enter", 2, 0x1c, false, false),
+        ("window_key-ctrl-a", 3, 0x1e, false, true),
+        ("window_key-left", 4, 0x4b, true, false),
+        ("window_key-ctrl-left", u32::MAX, 0x4b, true, true),
+    ] {
+        let window_id = 0x80000002;
+        vectors.push(msg_vector(
+            name,
+            "C2H",
+            Message::WindowKey(WindowKey {
+                request_id,
+                window_id,
+                scancode,
+                extended,
+                ctrl,
+            }),
+            obj(vec![
+                ("request_id", jnum(request_id.into())),
+                ("window_id", jnum(window_id.into())),
+                ("scancode", jnum(scancode.into())),
+                ("extended", Json::Bool(extended)),
+                ("ctrl", Json::Bool(ctrl)),
+            ]),
+            "单窗口按键和整段文字共用请求编号及回执",
+        ));
+    }
+    vectors
+}
+
+fn text_vectors() -> Vec<Json> {
+    use lrc_proto::{text_status, Message, TextCommit, TextResult};
+    let mut vectors = Vec::new();
+    for (name, request_id, window_id, submit, text) in [
+        ("text_commit-window", 1, 0x80000002, true, "中🙂"),
+        (
+            "text_commit-desktop",
+            u32::MAX,
+            0,
+            false,
+            "第一行\n\t第二行",
+        ),
+    ] {
+        vectors.push(msg_vector(
+            name,
+            "C2H",
+            Message::TextCommit(TextCommit {
+                request_id,
+                window_id,
+                submit,
+                text,
+            }),
+            obj(vec![
+                ("request_id", jnum(request_id.into())),
+                ("window_id", jnum(window_id.into())),
+                ("submit", Json::Bool(submit)),
+                ("text", jstr(text)),
+            ]),
+            "UTF-8 字节数与字符数不同，编号按无符号小端编码",
+        ));
+    }
+    for (name, request_id, status) in [
+        ("text_result-ok", 1, text_status::OK),
+        ("text_result-focus", 2, text_status::FOCUS_CHANGED),
+        ("text_result-uncertain", u32::MAX, text_status::UNCERTAIN),
+    ] {
+        vectors.push(msg_vector(
+            name,
+            "H2C",
+            Message::TextResult(TextResult { request_id, status }),
+            obj(vec![
+                ("request_id", jnum(request_id.into())),
+                ("status", jnum(status.into())),
+            ]),
+            "回执与原请求编号关联",
+        ));
+    }
+    vectors
 }
 
 fn window_vectors() -> Vec<Json> {
@@ -2936,6 +3049,8 @@ fn write_vectors(dir: &Path) -> Result<(), String> {
     let files: Vec<(&str, Vec<Json>)> = vec![
         ("caps.json", caps_vectors()),
         ("window.json", window_vectors()),
+        ("text.json", text_vectors()),
+        ("window-key.json", window_key_vectors()),
         ("hmac.json", hmac_vectors()),
         ("invalid.json", invalid_vectors()),
         ("media.json", media_vectors()),

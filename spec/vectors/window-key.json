@@ -1,0 +1,62 @@
+[
+  {
+    "name": "window_key-enter",
+    "kind": "message",
+    "message": "window_key",
+    "direction": "C2H",
+    "hex": "2302000000020000801c0000",
+    "fields": {
+      "request_id": 2,
+      "window_id": 2147483650,
+      "scancode": 28,
+      "extended": false,
+      "ctrl": false
+    },
+    "notes": "单窗口按键和整段文字共用请求编号及回执"
+  },
+  {
+    "name": "window_key-ctrl-a",
+    "kind": "message",
+    "message": "window_key",
+    "direction": "C2H",
+    "hex": "2303000000020000801e0002",
+    "fields": {
+      "request_id": 3,
+      "window_id": 2147483650,
+      "scancode": 30,
+      "extended": false,
+      "ctrl": true
+    },
+    "notes": "单窗口按键和整段文字共用请求编号及回执"
+  },
+  {
+    "name": "window_key-left",
+    "kind": "message",
+    "message": "window_key",
+    "direction": "C2H",
+    "hex": "2304000000020000804b0001",
+    "fields": {
+      "request_id": 4,
+      "window_id": 2147483650,
+      "scancode": 75,
+      "extended": true,
+      "ctrl": false
+    },
+    "notes": "单窗口按键和整段文字共用请求编号及回执"
+  },
+  {
+    "name": "window_key-ctrl-left",
+    "kind": "message",
+    "message": "window_key",
+    "direction": "C2H",
+    "hex": "23ffffffff020000804b0003",
+    "fields": {
+      "request_id": 4294967295,
+      "window_id": 2147483650,
+      "scancode": 75,
+      "extended": true,
+      "ctrl": true
+    },
+    "notes": "单窗口按键和整段文字共用请求编号及回执"
+  }
+]

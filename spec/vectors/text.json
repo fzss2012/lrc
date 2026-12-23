@@ -1,0 +1,66 @@
+[
+  {
+    "name": "text_commit-window",
+    "kind": "message",
+    "message": "text_commit",
+    "direction": "C2H",
+    "hex": "2101000000020000800107000000e4b8adf09f9982",
+    "fields": {
+      "request_id": 1,
+      "window_id": 2147483650,
+      "submit": true,
+      "text": "中🙂"
+    },
+    "notes": "UTF-8 字节数与字符数不同，编号按无符号小端编码"
+  },
+  {
+    "name": "text_commit-desktop",
+    "kind": "message",
+    "message": "text_commit",
+    "direction": "C2H",
+    "hex": "21ffffffff000000000014000000e7acace4b880e8a18c0a09e7acace4ba8ce8a18c",
+    "fields": {
+      "request_id": 4294967295,
+      "window_id": 0,
+      "submit": false,
+      "text": "第一行\n\t第二行"
+    },
+    "notes": "UTF-8 字节数与字符数不同，编号按无符号小端编码"
+  },
+  {
+    "name": "text_result-ok",
+    "kind": "message",
+    "message": "text_result",
+    "direction": "H2C",
+    "hex": "220100000000",
+    "fields": {
+      "request_id": 1,
+      "status": 0
+    },
+    "notes": "回执与原请求编号关联"
+  },
+  {
+    "name": "text_result-focus",
+    "kind": "message",
+    "message": "text_result",
+    "direction": "H2C",
+    "hex": "220200000001",
+    "fields": {
+      "request_id": 2,
+      "status": 1
+    },
+    "notes": "回执与原请求编号关联"
+  },
+  {
+    "name": "text_result-uncertain",
+    "kind": "message",
+    "message": "text_result",
+    "direction": "H2C",
+    "hex": "22ffffffff04",
+    "fields": {
+      "request_id": 4294967295,
+      "status": 4
+    },
+    "notes": "回执与原请求编号关联"
+  }
+]

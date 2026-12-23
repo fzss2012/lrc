@@ -33,6 +33,9 @@
 | 0x14 | H→C | VideoAu |
 | 0x15 | H→C | AudioFrame |
 | 0x20 | C→H | InputEvent |
+| 0x21 | C→H | TextCommit |
+| 0x22 | H→C | TextResult |
+| 0x23 | C→H | WindowKey |
 | 0x30 | C→H | RequestFull |
 | 0x31 | C→H | SelectDisplay |
 | 0x32 | H→C | DisplayList |
@@ -159,6 +162,30 @@ InputEvent（0x20）：
 
 x/y 是当前视口局部坐标；被控端注入前加 origin。
 
+### 4.1 整段输入和回执
+
+    TextCommit { request_id:u32, window_id:u32, submit:u8, byte_len:u32, utf8[byte_len] }
+    TextResult { request_id:u32, status:u8 }
+
+两条消息走可靠有序控制通道。仅在双方均声明 `TEXT_COMMIT`（bit 10）、会话允许控制时使用。PICO 和 HarmonyOS 主控通过 v1 与 Windows 或 Linux X11 被控端协商，与 `CLIPBOARD` 独立。旧端可用原来的 `InputEvent.KeyUnicode`。
+
+- 每会话的请求编号从 1 开始严格递增，不复用、不回绕。主机拒绝重复或倒序请求。主控同一时间最多有一份待确认草稿，只接受当前请求编号的回执。
+- `window_id` 对应当前会话的窗口列表。主机只在已选目标与前台窗口一致时输入，切换中或最小化时拒绝。0 表示整桌面当前焦点，0xFFFFFFFF 非法。窗口校验不区分同一窗口内的不同编辑框。
+- `submit=0` 仅填写。只有用户单独确认的非桌面单行内容可以使用 `submit=1` 追加回车。其他值非法。正文为 1 至 16384 字节的 UTF-8，不截断。禁止 ASCII 控制符和 DEL，仅填写时允许 LF、Tab。发送前将 CRLF 规范为 LF。帧长度、编码或标志非法时丢弃。
+- 状态 0 表示主机已执行输入，1 表示目标或焦点变化，2 表示不可用，3 表示参数无效，4 表示结果不确定（含部分执行、重复请求）。成功不保证应用已经处理文字。PICO 和 HarmonyOS 等待 5 秒后保留草稿。超时或非零状态不得自动重试或降级重发。
+- Windows 使用一批 UTF-16 SendInput 事件。Linux X11 由主机持有 CLIPBOARD、注入 Ctrl+V，收到目标应用取文请求才确认。显式回车还要等应用读走属性并复核焦点。会替换 Linux 剪贴板并抑制本次输入的同步回声。
+
+### 4.2 单窗口按键及回执
+
+    WindowKey { request_id:u32, window_id:u32, scancode:u16, flags:u8 }
+
+每条消息表示按下并松开一次，含类型共 12 字节。v1 双方须同时支持 `WINDOW_KEY`（bit 11）、`WINDOW_MODE`、`KEYBOARD` 和 `TEXT_COMMIT`，且会话允许控制。消息走可靠有序控制通道。
+
+- `request_id` 与 §4.1 的文本共用同一递增序列和 `TextResult` 回执。鸿蒙主控允许连续发送按键，最多等待 16 个按键回执。按编号匹配，5 秒超时视为结果不确定，不重发。
+- `window_id` 为 1 至 0xFFFFFFFE 的会话窗口编号。扫描码使用 Set 1 的按下码，范围为 1 至 0x7F。标志 bit 0 表示 E0 扩展，bit 1 表示加左 Ctrl，其余位必须为 0。Ctrl 在主键之前按下，在主键之后松开。
+- 主机核对已确认的采集目标与系统当前焦点。目标切换中、窗口最小化或焦点不符时拒绝。成功回执表示系统接受了按键，应用仍可能拦截快捷键。
+- 协商本扩展后，普通 `InputEvent.Key`、`InputEvent.KeyUnicode` 只用于已确认的整桌面。未协商的旧客户端沿用原行为。鸿蒙主控在旧主机的单窗口模式下禁用无目标的按键和逐字输入，仍可使用已协商的整段填写。
+
 ## 5. 显示与窗口
 
 DisplayList（0x32）：count:u8 + count × { index:u8, width:u32, height:u32, origin_x:i32, origin_y:i32, primary:u8 }。
@@ -196,6 +223,8 @@ count=0 表示无可用窗口。标题按 UTF-8 字符边界截断。id=0 保留
     reason:u8   // 0 切换 / 1 移动 / 2 缩放 / 3 回桌面 / 4 其他
 
 唯一会改变帧空间的消息。收到后客户端重建帧空间；被控端必须紧跟一帧 FULL；客户端再发 RequestFull 兜底。非法视口（0 或 >16384）忽略。移动/缩放节流 ≤10 次/秒。
+
+鸿蒙主控一次只等待一个选窗请求，重选已确认目标时不发请求。选择窗口时等原因 0，返回桌面时等原因 3。中途收到旧窗口关闭、移动或缩放的通知只更新画面，不确认新窗口。由于 v1 的 CaptureRect 没有请求编号，等待超过 3 秒后暂停输入，直至主动返回桌面并得到确认或重新连接。
 
 ### 5.4 FrameRate（0x36）
 
