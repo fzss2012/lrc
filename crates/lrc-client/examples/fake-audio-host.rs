@@ -11,6 +11,8 @@
 //! 4. 收到客户端的 \`SelectDisplay\` 就写 marker；
 //! 5. \`--capture\` 时用回环采集录客户端放出来的声音，算 RMS 写 marker（证明确实出声）。
 
+#![cfg_attr(not(windows), allow(dead_code, unused_imports))]
+
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::net::TcpListener;
@@ -19,6 +21,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use lrc_audio::{pcm_stats, AudioFormat, LoopbackCapturer, OpusEncoder};
 use lrc_proto::{
     auth_reason, AudioFrame, AuthResult, DisplayInfo, InputEvent, Message, Pong, SelectDisplay,
@@ -155,6 +158,7 @@ fn handshake(conn: &mut Conn) -> Result<(), String> {
 }
 
 /// 双音测试信号（48kHz/2ch/16bit）。
+#[cfg(windows)]
 fn synth_tone(format: AudioFormat, seconds: f32) -> Vec<u8> {
     let frames = (format.sample_rate as f32 * seconds) as usize;
     let mut out = Vec::with_capacity(frames * format.channels as usize * 2);
@@ -177,6 +181,12 @@ fn main() {
     }
 }
 
+#[cfg(not(windows))]
+fn run() -> Result<(), String> {
+    Err("lrc-audio 回环采集和编码仅支持 Windows".into())
+}
+
+#[cfg(windows)]
 fn run() -> Result<(), String> {
     let args = parse_args()?;
     let listener = TcpListener::bind(("127.0.0.1", args.port))

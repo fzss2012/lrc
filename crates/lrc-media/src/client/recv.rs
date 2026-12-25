@@ -315,7 +315,7 @@ pub struct MediaReceiver {
     /// 无基底时丢掉它会让客户端陷入 KeyframeRequest 循环；P 帧不受影响。
     keyframe_grace_ms: u32,
     /// 大帧（补丁/ANCHOR）的传输预算速率（bps）：0 = 不加预算（纯逻辑默认）。
-    /// 生产路径由 net.rs 按 host pacing 下界传入（LRC-003：默认 8Mbps）。
+    /// 桌面端由 for_desktop 按 host pacing 下界设置（LRC-003，默认 8Mbps）。
     min_transfer_bps: u64,
     /// deadline 是否用 capture_ts（跨机时钟）而不是本地首片到达时刻。
     /// host 编码管线延迟远大于网络 deadline 时应关掉，否则所有帧都会被判过期。
@@ -344,6 +344,17 @@ pub struct MediaReceiver {
 }
 
 impl MediaReceiver {
+    /// Windows 和 Linux 桌面会话共用的接收策略。ffmpeg 启动时采集到发送可能超过
+    /// 200ms，从首片到达开始计时，关键帧额外宽限 500ms。仅补丁与 ANCHOR 按
+    /// 主机 pacing 下限增加传输预算，普通 P 帧保持原有时限。
+    pub fn for_desktop(media_id: u32, fps: u16) -> Self {
+        let mut receiver = Self::new(media_id, fps, 0);
+        receiver.set_capture_deadline(false);
+        receiver.set_keyframe_grace_ms(500);
+        receiver.set_min_transfer_bps(crate::patch::MIN_PACE_BPS);
+        receiver
+    }
+
     /// `fps` 用于 deadline；`rtt_ms` 来自会话时钟/CC，jitter 由收包间隔自动估计。
     pub fn new(media_id: u32, fps: u16, rtt_ms: u32) -> Self {
         Self {
@@ -1596,10 +1607,9 @@ mod tests {
         let packets = patch_datagrams(302, 100, &blob);
         // capture_deadline=false：起点是首片到达（无 capture_ts 校准），
         // 预算只加在有效 deadline 上、不重复：首片 0ms 到、最后一片 717ms 到仍应接受。
-        let mut receiver = MediaReceiver::new(MEDIA_ID, 60, 20);
-        receiver.set_capture_deadline(false);
+        let mut receiver = MediaReceiver::for_desktop(MEDIA_ID, 60);
+        receiver.set_rtt_ms(20);
         receiver.set_base_frame_id(100);
-        receiver.set_min_transfer_bps(8_000_000);
         let events = push_paced_frame(&mut receiver, &packets, 0, 100, 717_000);
         assert!(
             events
@@ -1610,10 +1620,9 @@ mod tests {
         assert_eq!(receiver.patch_frames(), 1);
 
         // 对照：1.2s 收齐超过 50ms+865ms 预算，仍必须丢。
-        let mut late = MediaReceiver::new(MEDIA_ID, 60, 20);
-        late.set_capture_deadline(false);
+        let mut late = MediaReceiver::for_desktop(MEDIA_ID, 60);
+        late.set_rtt_ms(20);
         late.set_base_frame_id(100);
-        late.set_min_transfer_bps(8_000_000);
         let events = push_paced_frame(&mut late, &packets, 0, 100, 1_200_000);
         assert!(
             events

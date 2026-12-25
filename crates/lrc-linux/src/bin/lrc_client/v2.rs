@@ -210,12 +210,7 @@ struct V2Session {
 impl V2Session {
     fn new(setup: &V2Setup) -> Self {
         let fps = setup.media.max_fps.max(1);
-        let mut receiver = MediaReceiver::new(setup.media_id, fps, 0);
-        // 与 Windows 控制端同样的取舍：host 的 capture→send 延迟（ffmpeg 子进程）可达 200ms+，
-        // 按 capture_ts 判 deadline 会把视频/补丁全当过期丢掉；改用本地首片到达时刻，
-        // 会话时钟仍用于每帧 e2e 统计。关键帧额外宽限 500ms（按需 IDR 可能晚到）。
-        receiver.set_keyframe_grace_ms(500);
-        receiver.set_capture_deadline(false);
+        let receiver = MediaReceiver::for_desktop(setup.media_id, fps);
         Self {
             target_fps: fps,
             receiver,

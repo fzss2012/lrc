@@ -573,13 +573,6 @@ const V2_MEDIA_CAPS_WAIT: Duration = Duration::from_millis(500);
 const V2_FEEDBACK_INTERVAL: Duration = Duration::from_millis(50);
 /// KeyframeRequest 限流：同一 base_frame_id 1s 内最多一次；base 变化（新基底）可立即再要。
 const V2_KEYFRAME_REQUEST_MIN: Duration = Duration::from_secs(1);
-/// 关键帧 deadline 宽限：host 按需 IDR 走 ffmpeg 重启时 capture→send 可能 >100ms，
-/// 严格 deadline 会把所有 IDR 丢掉、陷入 KeyframeRequest 循环。P 帧仍用严格 deadline。
-const V2_KEYFRAME_GRACE_MS: u32 = 500;
-/// Linux host 对 v2 补丁/ANCHOR 的最小 pacing 速率（LRC-003：默认 8Mbps，
-/// `LRC_V2_PACE_MBPS` 可在 8–20 调高）。客户端按该下界估算大帧传输预算，
-/// 否则 700KB 补丁在 8Mbps 下要 ~717ms，会被固定 deadline 误判 late_drop。
-const V2_HOST_MIN_PACE_BPS: u64 = 8_000_000;
 
 /// 在统一链路上发一条握手消息。
 fn send_link(writer: &mut LinkWriter, payload: &[u8]) -> Result<(), HandshakeError> {
@@ -1409,16 +1402,7 @@ impl V2Session {
         let mut feedback = FeedbackBuilder::new(media_id);
         feedback.note_display_hz(display_hz);
         feedback.note_target_fps(target_fps);
-        let mut receiver = MediaReceiver::new(media_id, target_fps, 0);
-        receiver.set_keyframe_grace_ms(V2_KEYFRAME_GRACE_MS);
-        // 补丁/ANCHOR 在 host 侧按 pacing 发送（LRC-003）：deadline 叠加按帧字节数的
-        // 传输预算；普通 P 帧/普通关键帧仍严格 deadline（见 media/recv.rs）。
-        receiver.set_min_transfer_bps(V2_HOST_MIN_PACE_BPS);
-        // 临时取舍（待 host 编码延迟下降后切回 spec 的 capture_ts deadline）：当前 host
-        // 视频走 ffmpeg 子进程，capture→send 的管线延迟可达 200ms+，按 capture_ts 判 deadline
-        // 会把所有视频/补丁都当过期丢掉。这里改用本地首片到达时刻；会话时钟仍用于每帧 e2e
-        // 统计（SessionClock::e2e_ms），latest-wins 队列仍为 1，不会累积延迟。
-        receiver.set_capture_deadline(false);
+        let receiver = MediaReceiver::for_desktop(media_id, target_fps);
         log::debug!(
             "v2 session media_id={media_id} target_fps={target_fps} display_hz={display_hz}"
         );

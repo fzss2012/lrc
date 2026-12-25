@@ -185,7 +185,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut bytes = 0u64;
     let mut decode_err = 0usize;
     let mut bad_message = 0usize;
-    let mut recv_total = 0u64;
+    // host 从 AuthResult 开始计入本会话发送的 payload。
+    let mut recv_total = auth_buf.len() as u64;
     let mut last_ping = Instant::now();
     let mut last_report = Instant::now();
     let mut sec_frames = 0usize;
@@ -221,10 +222,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut video_ts_first: Option<u32> = None;
     let mut video_ts_last = 0u32;
     // 采集→客户端收到的延迟（GetTickCount64 低 32 位，同机可用）
-    let mut lat_min = u32::MAX;
-    let mut lat_max = 0u32;
-    let mut lat_sum = 0u64;
-    let mut lat_n = 0u64;
+    #[cfg(windows)]
+    let (mut lat_min, mut lat_max, mut lat_sum, mut lat_n) = (u32::MAX, 0u32, 0u64, 0u64);
     let mut sec_video_aus = 0u64;
     let mut sec_video_bytes = 0u64;
 
@@ -343,15 +342,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         if au.ts_ms != 0 {
                             video_ts_last = au.ts_ms;
-                            // SAFETY: 只读系统计时器
-                            let now = unsafe {
-                                windows::Win32::System::SystemInformation::GetTickCount64()
-                            } as u32;
-                            let lat = now.wrapping_sub(au.ts_ms);
-                            lat_min = lat_min.min(lat);
-                            lat_max = lat_max.max(lat);
-                            lat_sum += u64::from(lat);
-                            lat_n += 1;
+                            #[cfg(windows)]
+                            {
+                                // SAFETY: 只读系统计时器
+                                let now = unsafe {
+                                    windows::Win32::System::SystemInformation::GetTickCount64()
+                                } as u32;
+                                let lat = now.wrapping_sub(au.ts_ms);
+                                lat_min = lat_min.min(lat);
+                                lat_max = lat_max.max(lat);
+                                lat_sum += u64::from(lat);
+                                lat_n += 1;
+                            }
                         }
                         if let Some(f) = dump.as_mut() {
                             use std::io::Write as _;
@@ -476,6 +478,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "VIDEO aus={video_aus} bytes={video_bytes} keyframes={video_keyframes} codec={video_codec} ts_first={video_ts_first:?} ts_last={video_ts_last} ts_nonzero={}",
         video_ts_last != 0
     );
+    #[cfg(windows)]
     if lat_n > 0 {
         println!(
             "VIDEO_LAT ms min={} avg={:.1} max={} n={lat_n}（抓帧→客户端收到 AU，同机时钟）",

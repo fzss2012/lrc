@@ -5,7 +5,7 @@ Windows 版的 `lrc-host` / `lrc-client` 依赖 DXGI/D3D11/Win32，不能直接�
 
 | 复用（未改一行） | 新写（lrc-linux） |
 |---|---|
-| lrc-proto 线格式、lrc-codec 块编码、lrc-transport/udp/relay 传输与 P2P | capture.rs（x11rb + MIT-SHM）、input.rs（XTEST）、cursor.rs（XFixes） |
+| lrc-proto 线格式、lrc-codec 块编码、lrc-transport/udp/relay 传输与 P2P | capture.rs（x11rb + XDamage + MIT-SHM）、input.rs（XTEST）、cursor.rs（XFixes） |
 | | lrc-host-linux（被控端）、lrc-client-linux（控制端，x11rb 窗口） |
 
 两端可以**互连**：Windows ↔ Linux 任意方向都行。
@@ -47,6 +47,12 @@ target/release/lrc-panel-linux
 | 采集 | MIT-SHM **3.5 ms/帧**（回退 GetImage 6.95 ms，`LRC_NO_SHM=1` 可强制回退） |
 | 光标 | XFixes `GetCursorImage`，不动时 0 上报；poll 约 90–120 µs |
 | 输入 | XTEST（含指针加速补偿、keysym→keycode 临时映射） |
+
+### 静止桌面的采集
+
+块模式下，主机在画面同步且没有待确认补丁时用 XDamage 监听 X root。没有重绘通知时跳过读回和块哈希，每隔约 250 ms 仍采样一次，防止漏报造成画面长期停滞。其他显示器的重绘也会唤醒采集，实际发送仍按所选区域的块哈希决定。光标独立轮询。
+
+首帧、切屏、整帧请求、视频和未确认补丁照常采集。扩展不可用或失效时自动恢复逐帧采集。若某个应用有迟滞，可用 `LRC_NO_DAMAGE=1` 启动 host 对照，和 `LRC_NO_SHM=1` 可分别设置。详见[隔离桌面测试](TODESK-REA.md)。
 
 ## 部署（yanfa2 已装好）
 
@@ -95,6 +101,9 @@ X11 的 root 是**一张合成画面**（yanfa2 是 3840×1080），默认推的
 # 或者直接给区域（WxH+X+Y，root 坐标）
 ~/lrc/bin/lrc-host-linux --password 1234 --display :1 --region 1920x1080+1920+0
 ```
+
+独立模式也可以用环境变量 `LRC_PASSWORD` 代替 `--password`，避免密码出现在进程命令行里
+（`--managed` 账号模式会忽略该变量）。Web 端浏览器入口（`lrc-web` 网关）见 [WEB.md](WEB.md)。
 
 装上系统服务时用安装脚本的一行参数：`-Monitor DP-1`。
 

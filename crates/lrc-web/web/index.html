@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>lrc Web 远程桌面</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="app">
+    <section id="loginView" class="view login-view">
+      <div class="login-card">
+        <div class="brand">
+          <img class="brand-logo" src="/favicon.svg" alt="">
+          <div>
+            <h1 id="loginTitle">lrc Web 远程桌面</h1>
+            <p class="subtitle">浏览器直连 lrc 被控端 · 零安装</p>
+          </div>
+        </div>
+        <form id="loginForm" autocomplete="off">
+          <label for="password">被控端密码</label>
+          <div class="password-row">
+            <input id="password" name="password" type="password" autocomplete="current-password" placeholder="输入 lrc-host 共享密码" required>
+            <button type="button" id="togglePassword" class="ghost small">显示</button>
+          </div>
+          <button type="submit" id="connectBtn" class="primary">连接远程桌面</button>
+          <p id="loginError" class="error" role="alert" hidden></p>
+        </form>
+        <ul class="login-hints">
+          <li>画面走 lrc 原生块协议：静止零发送，文字块无损。</li>
+          <li>密码只在浏览器内参与 HMAC 握手，网关不保存密码。</li>
+          <li>默认仅监听 127.0.0.1；远程访问请用 SSH 隧道或 HTTPS。</li>
+        </ul>
+        <div class="login-foot">lrc-web <span id="versionLabel"></span></div>
+      </div>
+    </section>
+
+    <section id="remoteView" class="view remote-view" hidden>
+      <header class="toolbar">
+        <div class="toolbar-left">
+          <img class="brand-logo small" src="/favicon.svg" alt="">
+          <span id="sessionTitle" class="session-title">lrc Web 远程桌面</span>
+          <span id="statusPill" class="status-pill" data-tone="idle"><i></i><span id="statusText">未连接</span></span>
+        </div>
+        <div class="toolbar-right">
+          <select id="displaySelect" class="toolbar-select" title="切换显示器" hidden></select>
+          <button id="clipboardSend" class="toolbar-btn" title="把本机剪贴板发送到远端（然后在远端按 Ctrl+V）">发送剪贴板</button>
+          <button id="clipboardGet" class="toolbar-btn" title="把远端剪贴板复制到本机">取回剪贴板</button>
+          <button id="fullscreenBtn" class="toolbar-btn" title="全屏">全屏</button>
+          <button id="disconnectBtn" class="toolbar-btn danger" title="断开远程桌面">断开</button>
+        </div>
+      </header>
+      <main id="stage" class="stage">
+        <div id="viewport" class="viewport">
+          <canvas id="screen" width="1280" height="720"></canvas>
+          <canvas id="cursorLayer" width="1280" height="720"></canvas>
+          <textarea id="imeInput" class="ime-input" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="远程键盘输入"></textarea>
+        </div>
+        <div id="overlay" class="overlay" hidden>
+          <div class="overlay-card">
+            <div id="overlaySpinner" class="spinner" hidden></div>
+            <h2 id="overlayTitle">正在连接</h2>
+            <p id="overlayText">正在与被控端握手…</p>
+            <div class="overlay-actions">
+              <button id="overlayRetry" class="primary" hidden>重试</button>
+              <button id="overlayBack" class="ghost" hidden>返回登录</button>
+            </div>
+          </div>
+        </div>
+        <div id="toast" class="toast" hidden></div>
+      </main>
+      <footer class="statusbar">
+        <span id="statsFps">0 FPS</span>
+        <span id="statsRtt">RTT —</span>
+        <span id="statsMode">块模式</span>
+        <span id="statsBytes">0 B</span>
+        <span id="statsCodec">JPEG 0 · 无损 0 · RAW 0</span>
+        <span id="statsResolution">—</span>
+      </footer>
+    </section>
+  </div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -364,6 +364,7 @@ fn main() {
 fn real_main() -> Result<(), Box<dyn std::error::Error>> {
     let opts = parse_args()?;
     // 物理像素：否则窗口位置/尺寸会被 DPI 虚拟化，窗口枚举对不上
+    #[cfg(windows)]
     lrc_capture::set_dpi_aware();
     let ready = spawn_test_window(opts.x, opts.y, opts.width, opts.height);
     ready

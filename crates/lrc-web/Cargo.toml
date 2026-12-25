@@ -1,0 +1,16 @@
+[package]
+name = "lrc-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "lrc Web 端远程桌面网关：静态页面 + WebSocket 到 lrc-host 的二进制桥"
+
+[[bin]]
+name = "lrc-web"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+env_logger.workspace = true
+log.workspace = true
+sha1 = "0.10"

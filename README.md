@@ -7,6 +7,8 @@
 2. **块级脏区**：64×64 块，未变块不发
 3. **文字无损 / 图像有损逐块分流**：zstd(左预测) ⇄ JPEG，按块自动选小者
 
+[ToDesk 安装包静态调研与 LRC 实测](docs/TODESK-REA.md) 记录了 Linux 静止采集、桌面端补丁重发和 Web 增量绘制的改动与复测方法。
+
 ## 仓库结构（2026-12-05 起单仓）
 
 | 路径 | 内容 |
@@ -42,13 +44,15 @@
 | `lrc-bench` | 离线带宽基准（真实桌面帧 + 五种场景） |
 | `lrc-video` | （M2）NVENC 视频通道 |
 | `lrc-panel-linux` | Linux（X11）图形控制面板（对应 Windows `lrc-panel`）：进程内跑监督器，管理被控端/远程视口 |
+| `lrc-web` | Web 端远程桌面网关：内嵌浏览器前端 + WebSocket↔lrc-host 二进制桥（见 `docs/WEB.md`） |
 
 线格式与行为契约见 [spec/PROTOCOL.md](spec/PROTOCOL.md)，能力协商见 [spec/CAPABILITIES.md](spec/CAPABILITIES.md)，
 工程规范见 [spec/DEVELOPMENT-GUIDE.md](spec/DEVELOPMENT-GUIDE.md)，长期路线见 [docs/PLATFORM-ROADMAP.md](docs/PLATFORM-ROADMAP.md)，
 使用手册见 `docs/USAGE.md`，实测数据见 `docs/MEASUREMENTS.md`，
 **Linux（X11）被控端/控制端/图形控制面板见 `docs/LINUX.md`**（面板见其中「控制面板（lrc-panel-linux）」一节），
 **yanfa2 运维见 `docs/YANFA2.md`**，
-**VPS 部署（lrc-relay）见 `docs/VPS-DEPLOY.md`**（含本次腾讯云部署的真实记录与排障清单）。
+**VPS 部署（lrc-relay）见 `docs/VPS-DEPLOY.md`**（含本次腾讯云部署的真实记录与排障清单），
+**Web 端远程桌面见 `docs/WEB.md`**（浏览器直连 lrc-host，含 yanfa2 部署、安全边界与限制；技术调研见 `docs/WEB-REMOTE-SURVEY.md`）。
 
 ## 快速开始
 
@@ -79,6 +83,23 @@ target/release/lrc-panel-linux
 
 也可以从 Windows 一键构建+安装（含桌面菜单入口）：
 `powershell -NoProfile -File scripts\remote\install-linux-clients.ps1 -Monitor DP-1`。
+
+### Web 端（浏览器远程桌面）
+
+浏览器打开即用，不需要安装主控端。独立密码模式 host + `lrc-web` 网关（默认只监听回环）：
+
+```bash
+cargo build --release -p lrc-linux --bin lrc-host-linux
+cargo build --release -p lrc-web
+# 被控端（示例：X11 :1，仅推 DP-1，仅 TCP；密码也可用 LRC_PASSWORD 环境变量）
+./target/release/lrc-host-linux --listen 127.0.0.1:7810 --display :1 --monitor DP-1 --video off --p2p off --password 请换成强密码
+# 网关（另开终端）
+./target/release/lrc-web --host 127.0.0.1:7810 --listen 127.0.0.1:8088
+# 浏览器打开 http://127.0.0.1:8088/
+```
+
+功能：v1 块模式（无损/JPEG/RAW 逐块解码、静止零发送）、光标、键鼠/滚轮/触摸、中文 IME（KeyUnicode）、文本剪贴板、多屏切换、全屏、断线自动重连。
+限制：仅密码模式与 v1 块模式，暂不支持账号目录、v2 视频/音频与文件传输；远程访问请走 SSH 隧道或 HTTPS 反代。详见 [docs/WEB.md](docs/WEB.md)。
 
 ## 验收脚本
 

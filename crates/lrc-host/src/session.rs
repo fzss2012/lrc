@@ -30,7 +30,7 @@ use windows::Win32::System::SystemInformation::GetTickCount64;
 use crate::auth;
 use crate::cli::Args;
 use crate::input;
-use crate::media::patch::{DirtyTracker, PatchBuilder, PatchError, ANCHOR_AGE_MS};
+use crate::media::patch::{DirtyTracker, PatchBuilder, PatchError, PatchResendGate, ANCHOR_AGE_MS};
 use crate::media::sender::{FrameSender, OutgoingFrame};
 use crate::stats::{self, Stats};
 use crate::text::{TextSession, TextTarget};
@@ -85,14 +85,12 @@ const V2_ADVERTISED_MIN_FPS: u32 = 60;
 /// 补丁 ANCHOR 未确认时的重发间隔 / 放弃阈值（§6.4）。
 const V2_ANCHOR_RETRY_MS: u64 = 500;
 const V2_ANCHOR_CONFIRM_TIMEOUT_MS: u64 = 1_500;
-/// 未确认补丁的重发间隔（§6.4）。
-const V2_PATCH_RESEND_MS: u64 = 100;
 /// CC 的 QP 边界：当前编码器没有 QP 旋钮，用 nvenc 默认附近的保守值。
 const V2_BASE_QP: u8 = 26;
 const V2_MAX_QP: u8 = 40;
 /// 补丁突发 pacing：单帧补丁 >64KB 时按 8Mbps 摊开发送，避免 UDP 上瞬时突发
 /// 把客户端的到达间隔梯度打高（补丁层不是视频 CC 的惩罚对象）。
-const V2_PATCH_PACE_BPS: u64 = 8_000_000;
+const V2_PATCH_PACE_BPS: u64 = crate::media::patch::MIN_PACE_BPS;
 const V2_PATCH_PACE_THRESHOLD: usize = 64 * 1024;
 
 /// 停播和切换期间拒绝输入，窗口 ID 只能配合采集线程实际选中的句柄使用。
@@ -116,7 +114,7 @@ fn text_target(host: &WindowHost<Win32Source>) -> Option<TextTarget> {
 pub(crate) struct Shared {
     /// 收发线程共享同一个写端；一帧必须整条原子写入。
     writer: Mutex<LinkWriter>,
-    /// 累计发出的线上字节（含 4 字节长度前缀；UDP 分片开销不计）
+    /// 累计发送的 payload 字节，排除长度前缀和 UDP 分片开销。
     sent_bytes: AtomicU64,
     /// 主线程要求结束（接收线程断开 / 发送失败）。
     stop: AtomicBool,
@@ -2876,7 +2874,7 @@ fn capture_loop(
     let mut v2_tracker = v2
         .as_ref()
         .map(|_| DirtyTracker::new(track.grid, track.width, track.height));
-    let mut v2_last_patch_ms: u64 = 0;
+    let mut v2_resend = PatchResendGate::default();
     let mut v2_last_applied: u32 = 0;
     let mut v2_last_target_bps: u32 = 0;
     let mut v2_last_fec_pct: u16 = 0;
@@ -3511,16 +3509,22 @@ fn capture_loop(
         // 窗口模式 v1 只用块模式（视频 AU 没有 viewport 语义）
         let want_owned = (mode_switch.mode() == Mode::Video && window_viewport.is_none())
             || (v2.is_some() && v2_anchor_wait);
+        // 500ms 刷新一次的 RequestFull 缓存可能早于最后一次补丁。静止重发直接借用采集底图。
+        let v2_patch_resend = v2_tracker.as_ref().is_some_and(|tracker| {
+            !tracker.is_empty() && v2_resend.due(shared.elapsed_ms(), false)
+        });
         let grabbed: Result<Grabbed<'_>, CaptureError> = if want_owned {
             capturer.grab().map(|o| match o {
                 Some(f) => Grabbed::Owned(f),
                 None => Grabbed::Idle,
             })
         } else {
-            capturer.grab_view().map(|o| match o {
-                Some(v) => Grabbed::Borrowed(v),
-                None => Grabbed::Idle,
-            })
+            capturer
+                .grab_view_with_idle_snapshot(v2_patch_resend)
+                .map(|o| match o {
+                    Some(v) => Grabbed::Borrowed(v),
+                    None => Grabbed::Idle,
+                })
         };
         let capture_ms = t_cap.elapsed().as_secs_f64() * 1000.0;
 
@@ -3779,6 +3783,7 @@ fn capture_loop(
                             if let Some(tracker) = v2_tracker.as_mut() {
                                 tracker.set_base(fid);
                             }
+                            v2_resend.reset();
                             v2_base_seen = base;
                             v2_anchor_wait = false;
                             v2_anchor_wait_start = None;
@@ -3905,20 +3910,7 @@ fn capture_loop(
         if has_new_frame {
             force_cache_resend = false;
         }
-        // v2 补丁未确认时即使客户端没有新画面也要按 100ms 重发 pending 快照（§6.4）。
-        let v2_patch_resend = if v2.is_some() {
-            v2_tracker
-                .as_ref()
-                .map(|tracker| {
-                    !tracker.is_empty()
-                        && shared.elapsed_ms().saturating_sub(v2_last_patch_ms)
-                            >= V2_PATCH_RESEND_MS
-                })
-                .unwrap_or(false)
-        } else {
-            false
-        };
-        let resend_from_cache = (force_cache_resend && !has_new_frame) || v2_patch_resend;
+        let resend_from_cache = force_cache_resend && !has_new_frame;
         if resend_from_cache {
             force_cache_resend = false;
         }
@@ -4150,7 +4142,7 @@ fn capture_loop(
                 if !dirty_tiles.is_empty() {
                     tracker.mark_dirty(&dirty_tiles, now_ms);
                 }
-                if tracker.is_empty() {
+                if tracker.is_empty() || !v2_resend.due(now_ms, !dirty_tiles.is_empty()) {
                     sec.idle += 1;
                     if let Err(e) = cursor.poll_and_send(&shared, &mut sec) {
                         log_send_failure(&shared, "发送光标", &e);
@@ -4213,7 +4205,7 @@ fn capture_loop(
                         match shared.v2_send_patch(&built.blob, base, capture_ts_us) {
                             Ok(frame) => {
                                 tracker.note_patch_sent(frame.frame_id, &built.tiles);
-                                v2_last_patch_ms = now_ms;
+                                v2_resend.note_sent(shared.elapsed_ms());
                                 v2_patches_since_anchor =
                                     v2_patches_since_anchor.saturating_add(1);
                                 // 只有真正发出去才推进“客户端已知状态”。
@@ -4239,7 +4231,8 @@ fn capture_loop(
                                 );
                             }
                             Err(e) => {
-                                // 媒体发送失败只记日志；pending 保留，下一轮重试/重锚。
+                                // 本轮脏区已被 DXGI 消费。重试时重新比对底图，成功后再推进哈希。
+                                track.scan_all = true;
                                 log::warn!("v2: 发送补丁失败：{e}");
                             }
                         }

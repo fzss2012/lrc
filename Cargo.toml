@@ -23,6 +23,7 @@ members = [
     "crates/lrc-window",
     "crates/lrc-clipboard",
     "crates/lrc-media",
+    "crates/lrc-web",
 ]
 
 [workspace.package]

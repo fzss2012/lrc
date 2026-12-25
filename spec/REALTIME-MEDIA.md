@@ -552,6 +552,7 @@ pub trait VideoDecoder: Send {
 - 补丁速率 ≤ 显示刷新率；每帧最多一个补丁帧；无变化不发。
 - host 维护 `dirty_pending`（自基底以来**尚未被 feedback 确认**的脏 tile 集合）；每个补丁帧重发该集合的完整快照（不只是上一帧的增量），客户端按 tile 幂等覆盖。
 - host 用 feedback `frame_id` 确认补丁：收到 `feedback.frame_id >= 补丁 frame_id` 后，把这些 tile 从 `dirty_pending` 移除；集合为空时**不再发包**（零变化零发送）。未确认则在 100ms 后重发同一快照，直到确认或进入锚点流程。
+- 确认按每个 tile 当前内容首次成功发送的帧号判断，使用协议的回绕比较。同内容重发保留首发帧号。像素再次变化后，旧反馈不能清除新内容，即使新补丁还未发出。
 - 补丁优先级：`text_tiles` 优先；单帧补丁编码后 >8MiB 时放弃该补丁帧并请求新锚点 keyframe（不拆成多个逻辑帧）。
 - 补丁丢失/基底不匹配：客户端请求 keyframe；host 发新 `ANCHOR` keyframe，客户端替换基底后继续补丁。
 - 视频→补丁切换：`REFINE` 状态先发一轮覆盖全部脏 tile 的补丁，再进入 `PATCH`；客户端在补丁到达前继续显示视频最后一帧。

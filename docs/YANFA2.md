@@ -37,8 +37,18 @@ app-lrc\x2dpanel\x2dlinux@autostart.service   ← 开机自启，Restart=no
 | 被控端（managed） | `~/lrc/bin/lrc-host-linux` → `.real` | **按需启动**：面板登录账号且允许被控时才跑 |
 | 旧密码模式单元 | `lrc-host-linux.service` | **已 disabled / inactive**；切账号模式后不要启用，否则面板会提示“旧密码服务仍在运行” |
 | 图形通道（可选） | `lrc-x11vnc.service` | `127.0.0.1:5900`，本地调试用，不参与 lrc 协议 |
+| Web 端独立被控端 | `~/lrc/bin/lrc-host-web` + `lrc-host-web.service` | `127.0.0.1:7810`，独立密码模式，专供浏览器入口；与面板 managed host 并存 |
+| Web 网关 | `~/lrc/bin/lrc-web` + `lrc-web.service` | `127.0.0.1:8088`，内嵌前端 + WebSocket↔TCP 桥 |
 
 ### 2.1 `lrc-host-linux` 是包装脚本
+
+> **Web 端入口（2026-12-17 新增）**：`lrc-web` 网关（8088）连接独立密码模式的
+> `lrc-host-web`（7810，`--display :1 --monitor DP-1 --video off --p2p off`），与面板的 managed host（7800）
+> 和账号目录互不影响。登录密码在 `~/.config/lrc/web.env` 的 `LRC_PASSWORD`（权限 600）；
+> 服务：`systemctl --user status lrc-host-web lrc-web`；日志：`journalctl --user -u lrc-host-web -u lrc-web -f`。
+> 本机浏览器打开 `http://127.0.0.1:8088/`；从 Windows 侧用既有隧道
+> `ssh -F "$env:USERPROFILE\.ssh\lrc-ssh-config" -N -L 8088:127.0.0.1:8088 yanfa2` 后访问 `http://127.0.0.1:8088/`。
+> 完整说明、安全边界与限制见 [WEB.md](WEB.md)。
 
 `~/lrc/bin/lrc-host-linux` 只有几百字节，作用是把 host 输出同时写进日志和面板管道
 （面板靠 stdout 的 `ready` / `tcp_ready` 事件判断就绪）：
@@ -60,7 +70,7 @@ exec /home/yanfa2/lrc/bin/lrc-host-linux.real "$@"
 
 | 键 | 当前值 | 说明 |
 |---|---|---|
-| `password` | `1234` | 仅旧密码模式用；账号模式由目录下发密钥 |
+| `password` | （已隐藏） | 仅旧密码模式用；账号模式由目录下发密钥 |
 | `listen_port` | `7800` | managed host 的 TCP 兜底端口（只绑 127.0.0.1） |
 | `display` | `:1` | 采集的 X11 显示 |
 | `monitor` | `DP-1` | 只推一块屏；留空 = 推整张 X root（3840×1080） |
@@ -87,6 +97,8 @@ exec /home/yanfa2/lrc/bin/lrc-host-linux.real "$@"
 | 端口 | 绑定 | 用途 |
 |---|---|---|
 | `7800/tcp` | 127.0.0.1 | managed host 的 TCP 兜底；外部需 SSH 隧道 |
+| `7810/tcp` | 127.0.0.1 | Web 端独立密码模式被控端（`lrc-host-web.service`），供 `lrc-web` 连接 |
+| `8088/tcp` | 127.0.0.1 | Web 端远程桌面入口（`lrc-web.service`），浏览器访问 `http://127.0.0.1:8088/` |
 | `5900/tcp` | 127.0.0.1 | x11vnc（本地调试） |
 | `17800/tcp` | 127.0.0.1 | 反向隧道落点（Windows → yanfa2 的旧直连路径） |
 | `udp` 随机 | — | 账号模式由目录下发，走 relay 或打洞 |

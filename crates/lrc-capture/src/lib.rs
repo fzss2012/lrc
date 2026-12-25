@@ -696,7 +696,16 @@ impl Capturer {
     /// 返回的 FrameView 借用了 self，下一次 grab_view() 之前必须用完
     /// （host 的"取一帧 → 编码 → 下一帧"循环天然满足）。需要拥有数据时仍可用 grab()。
     pub fn grab_view(&mut self) -> CaptureResult<Option<FrameView<'_>>> {
-        if !self.grab_core()? {
+        self.grab_view_with_idle_snapshot(false)
+    }
+
+    /// 待重发补丁可在静止时借用最新完整底图。此时没有新脏区，不能重放上一帧元数据。
+    pub fn grab_view_with_idle_snapshot(
+        &mut self,
+        include_idle: bool,
+    ) -> CaptureResult<Option<FrameView<'_>>> {
+        let fresh = self.grab_core()?;
+        if !fresh && (!include_idle || self.first_frame) {
             return Ok(None);
         }
         self.debug.clone_us = 0;
@@ -705,9 +714,9 @@ impl Capturer {
             height: self.tex_h,
             stride: self.stride(),
             bgra: &self.full_buf,
-            dirty: &self.dirty,
-            moves: &self.moves,
-            full: self.last_full,
+            dirty: if fresh { &self.dirty } else { &[] },
+            moves: if fresh { &self.moves } else { &[] },
+            full: fresh && self.last_full,
             ts_ms: self.last_ts,
             debug: self.debug,
         }))

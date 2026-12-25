@@ -4,7 +4,7 @@
 //! 增量由上层（host）用 64×64 块哈希自己算 —— 与 Windows 端保持一致的分工。
 //!
 //! 实现要点：
-//! - X11 没有脏区通知，每次都是整屏 `GetImage(ZPixmap)`；
+//! - XDamage 只用作跳过静止帧的提示。实际读回仍覆盖整个采集区域；
 //! - 服务器返回的是**原生字节序的像素**（x86 上是 BGRX，第 4 字节无意义），
 //!   这里统一转成 **BGRA 且 alpha 填 255**（客户端 D3D/Vulkan 纹理按 alpha 混合，
 //!   不填的话整屏会是全透明/黑）；
@@ -12,11 +12,13 @@
 
 use crate::display::DisplayInfo;
 use std::fmt;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use x11rb::connection::Connection;
+use x11rb::protocol::damage::{self, ConnectionExt as _};
 use x11rb::protocol::shm::ConnectionExt as _;
 use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat};
+use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
 /// 一帧整屏画面，BGRA8，行紧凑。
@@ -141,6 +143,46 @@ impl Drop for ShmSegment {
     }
 }
 
+/// 部分合成器或硬件加速窗口可能漏报重绘，静止期间仍周期性读回核对。
+const DAMAGE_RECHECK: Duration = Duration::from_millis(250);
+
+struct DamageWatch {
+    id: damage::Damage,
+    last_read: Option<Instant>,
+}
+
+impl DamageWatch {
+    fn new(conn: &RustConnection, root: u32) -> Option<Self> {
+        if std::env::var_os("LRC_NO_DAMAGE").is_some() {
+            return None;
+        }
+        conn.damage_query_version(1, 0).ok()?.reply().ok()?;
+        let id = conn.generate_id().ok()?;
+        // NON_EMPTY 合并两次读回之间的所有绘制，避免高帧率下积压逐矩形事件。
+        conn.damage_create(id, root, damage::ReportLevel::NON_EMPTY)
+            .ok()?
+            .check()
+            .ok()?;
+        Some(Self {
+            id,
+            last_read: None,
+        })
+    }
+
+    fn needs_read(&self, conn: &RustConnection) -> Result<bool, x11rb::errors::ReplyError> {
+        // 本连接由采集器独占。先清服务器上的累积区域再读像素，这样读回期间
+        // 新发生的绘制仍会唤醒下一轮。多显示器下其他屏幕的变化也可能唤醒。
+        while let Some(event) = conn.poll_for_event()? {
+            if matches!(event, Event::DamageNotify(e) if e.damage == self.id) {
+                conn.damage_subtract(self.id, x11rb::NONE, x11rb::NONE)?
+                    .check()?;
+                return Ok(true);
+            }
+        }
+        Ok(self.last_read.is_none_or(|t| t.elapsed() >= DAMAGE_RECHECK))
+    }
+}
+
 /// X11 采集器（复用同一条连接，避免每帧重连）。
 pub struct X11Capturer {
     conn: RustConnection,
@@ -155,6 +197,8 @@ pub struct X11Capturer {
     bits_per_pixel: u8,
     /// MIT-SHM 段；不可用时为 None，自动回退到普通 GetImage
     shm: Option<ShmSegment>,
+    /// 生命周期与采集连接相同，断开时服务器释放 Damage 对象。
+    damage: Option<DamageWatch>,
 }
 
 impl X11Capturer {
@@ -253,6 +297,8 @@ impl X11Capturer {
             log::info!("采集走普通 GetImage（MIT-SHM 不可用）");
         }
 
+        let damage = DamageWatch::new(&conn, root);
+        log::info!("XDamage 静止帧跳过：{}", damage.is_some());
         Ok(Self {
             conn,
             root,
@@ -263,6 +309,7 @@ impl X11Capturer {
             bytes_per_line,
             bits_per_pixel,
             shm,
+            damage,
         })
     }
 
@@ -284,8 +331,26 @@ impl X11Capturer {
         (self.width, self.height)
     }
 
-    /// 抓一整帧。X11 是"请求-应答"，没有脏区通知，所以每次都是整屏；
-    /// 上层靠块哈希过滤没变的块（1080p 全屏哈希约 1 ms，可接受）。
+    /// 块模式可跳过静止帧。首次调用、定期复核、扩展不可用或出错时仍抓整帧。
+    pub fn capture_if_changed(&mut self) -> Result<Option<Frame>, CaptureError> {
+        if let Some(watch) = &mut self.damage {
+            match watch.needs_read(&self.conn) {
+                Ok(false) => return Ok(None),
+                Ok(true) => watch.last_read = None,
+                Err(e) => {
+                    log::warn!("XDamage 失效，恢复逐帧采集：{e}");
+                    self.damage = None;
+                }
+            }
+        }
+        let frame = self.capture()?;
+        if let Some(watch) = &mut self.damage {
+            watch.last_read = Some(Instant::now());
+        }
+        Ok(Some(frame))
+    }
+
+    /// 无条件抓一整帧。用于首帧、强制刷新、视频编码与待确认补丁。
     pub fn capture(&mut self) -> Result<Frame, CaptureError> {
         let w = self.width;
         let h = self.height;
@@ -492,6 +557,57 @@ fn copy_slow(data: &[u8], out: &mut [u8], bpl: usize, w: u32, h: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 只在独立的测试 X server 上运行，避免改动真实桌面。
+    #[test]
+    #[ignore = "需要隔离的 Xvfb 和 LRC_TEST_X11_DISPLAY，测试会在 root 绘制色块"]
+    fn damage_idle_wakes_on_repeated_paints_and_periodic_checks() {
+        use x11rb::protocol::xproto::{CreateGCAux, Rectangle};
+
+        assert_eq!(
+            std::env::var("LRC_TEST_X11_DISPLAY").unwrap(),
+            std::env::var("DISPLAY").unwrap()
+        );
+        // 直接采左上角的小区域，避免探测连接退出后 Xvfb 重置。
+        let mut cap = X11Capturer::new(DisplayInfo {
+            width: 64,
+            height: 64,
+            screen: 0,
+        })
+        .unwrap();
+        assert!(cap.damage.is_some(), "需要开启 DAMAGE 的 Xvfb");
+        assert!(cap.capture_if_changed().unwrap().is_some());
+        assert!(cap.capture_if_changed().unwrap().is_none());
+        let rect = Rectangle {
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 8,
+        };
+        for color in [0x112233u32, 0x445566] {
+            let gc = cap.conn.generate_id().unwrap();
+            cap.conn
+                .create_gc(gc, cap.root, &CreateGCAux::new().foreground(color))
+                .unwrap()
+                .check()
+                .unwrap();
+            cap.conn
+                .poly_fill_rectangle(cap.root, gc, &[rect])
+                .unwrap()
+                .check()
+                .unwrap();
+            cap.conn.free_gc(gc).unwrap().check().unwrap();
+            let frame = cap.capture_if_changed().unwrap().expect("重绘必须唤醒");
+            assert_eq!(&frame.bgra[..3], &color.to_le_bytes()[..3]);
+            assert!(cap.capture_if_changed().unwrap().is_none());
+        }
+        assert!(cap.capture().is_ok(), "强制抓帧不受静止检测影响");
+        cap.damage.as_mut().unwrap().last_read = Some(Instant::now() - DAMAGE_RECHECK);
+        assert!(cap.capture_if_changed().unwrap().is_some());
+        cap.damage = None;
+        assert!(cap.capture_if_changed().unwrap().is_some());
+        assert!(cap.capture_if_changed().unwrap().is_some());
+    }
 
     #[test]
     fn bgrx_to_bgra_keeps_rgb_and_sets_alpha() {

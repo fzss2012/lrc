@@ -24,6 +24,7 @@ use lrc_proto::{
 };
 use lrc_transport::{Conn, ConnReader, ConnWriter};
 use lrc_video::{EncoderConfig, FfmpegEncoder, VideoEncoder};
+#[cfg(windows)]
 use windows::Win32::System::SystemInformation::GetTickCount64;
 
 const WIDTH: u32 = 1920;
@@ -70,9 +71,16 @@ fn parse_args() -> Result<Args, String> {
     Ok(args)
 }
 
+#[cfg(windows)]
 fn host_clock_ms() -> u32 {
     let uptime = unsafe { GetTickCount64() };
     (uptime & 0xFFFF_FFFF) as u32
+}
+
+// 非 Windows 主机没有和 Win32 客户端共享的 GetTickCount64 时钟域，跳过同机延迟采样。
+#[cfg(not(windows))]
+fn host_clock_ms() -> u32 {
+    0
 }
 
 fn mark(path: &Option<String>, text: &str) {

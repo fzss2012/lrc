@@ -6,7 +6,7 @@
 //!                  [--monitor DP-1 | --region 1920x1080+0+0]
 //!
 //! 与 Windows 版 crates/lrc-host 的差别（平台相关部分）：
-//! - 采集：lrc_linux::X11Capturer 每次抓整屏，没有脏区通知，靠块哈希自己算增量
+//! - 采集：XDamage 跳过静止帧，读回后靠块哈希计算增量
 //! - 输入：通过 XKB 物理键名将 Windows 扫描码对应到 XTEST keycode，字符输入按 keysym 回放
 //! - 多显示器：Windows 版按 DXGI 输出逐屏推；Linux 版是**单个 X root**，
 //!   双屏会被合成一张（例如 3840x1080）。只想推一台屏时用 --monitor / --region
@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use hmac::{Hmac, Mac};
 use lrc_codec::frame::{pixel_offset, BlockEncoder, BlockFrame, EncodedBlock};
 use lrc_linux::input::scancode_to_keysym;
-use lrc_media::patch::{DirtyTracker, PATCH_RESEND_MS};
+use lrc_media::patch::{DirtyTracker, PatchResendGate};
 use lrc_media::sender::FrameSender;
 use lrc_proto::media::{
     clock_sync_kind, datagram, encode_patch_blob, frame_id_cmp, keyframe_reason,
@@ -118,9 +118,9 @@ const V2_ADVERTISED_MIN_FPS: u32 = 60;
 
 /// v2 补丁 / ANCHOR keyframe 的 pacing 预算（§6.5；与 Windows host 一致默认 8Mbps）。
 /// 可用环境变量 `LRC_V2_PACE_MBPS`（8–20）覆盖；调高只影响大帧的首包延迟，不影响普通视频帧。
-const V2_MEDIA_PACE_BPS: u64 = 8_000_000;
+const V2_MEDIA_PACE_BPS: u64 = lrc_media::patch::MIN_PACE_BPS;
 /// pacing 速率可配置区间（Mbps）：低于 8 会让 700KB 帧超过客户端补丁 deadline 预算。
-const V2_PACE_MBPS_MIN: u64 = 8;
+const V2_PACE_MBPS_MIN: u64 = V2_MEDIA_PACE_BPS / 1_000_000;
 const V2_PACE_MBPS_MAX: u64 = 20;
 /// 整批媒体超过该字节数才摊开发送：小补丁不值得引入额外延迟（与 Windows host 一致）。
 const V2_PACE_THRESHOLD_BYTES: usize = 64 * 1024;
@@ -367,6 +367,13 @@ fn parse_args(argv: Vec<String>) -> Result<Args, String> {
             }
             other => return Err(format!("未知参数 {other}")),
         }
+    }
+    // 与 Windows 版一致：允许用环境变量 LRC_PASSWORD 提供共享密码，
+    // 避免密码出现在进程命令行里；账号模式（--managed）忽略该变量。
+    if !managed && password.is_none() {
+        password = std::env::var("LRC_PASSWORD")
+            .ok()
+            .filter(|value| !value.is_empty());
     }
     let password = match (managed, password) {
         (true, None) => String::new(),
@@ -793,11 +800,11 @@ struct Shared {
     writer: Mutex<LinkWriter>,
     stop: AtomicBool,
     peer_gone: AtomicBool,
-    /// 客户端最近确认的 seq / 已收字节 / 是否有过 ack
+    /// 客户端最近确认的 seq / 已收字节 / ACK 有效期（会话单调毫秒，0 表示未收到）。
     ack_seq: AtomicU32,
     ack_bytes: AtomicU64,
-    ack_seen: AtomicBool,
-    /// 累计发出的线上字节（含 4 字节长度前缀）
+    ack_valid_until_ms: AtomicU64,
+    /// 与 VideoAck.recv_bytes 同口径，只计消息 payload，不含 TCP 长度前缀。
     sent_bytes: AtomicU64,
     /// 客户端请求整帧
     request_full: AtomicBool,
@@ -840,7 +847,7 @@ impl Shared {
             peer_gone: AtomicBool::new(false),
             ack_seq: AtomicU32::new(0),
             ack_bytes: AtomicU64::new(0),
-            ack_seen: AtomicBool::new(false),
+            ack_valid_until_ms: AtomicU64::new(0),
             sent_bytes: AtomicU64::new(0),
             request_full: AtomicBool::new(false),
             select_display: AtomicI32::new(-1),
@@ -1030,7 +1037,7 @@ impl Shared {
     fn send(&self, payload: &[u8]) -> std::io::Result<()> {
         self.writer_guard().send(payload)?;
         self.sent_bytes
-            .fetch_add(payload.len() as u64 + 4, Ordering::Relaxed);
+            .fetch_add(payload.len() as u64, Ordering::Relaxed);
         Ok(())
     }
 
@@ -1040,7 +1047,7 @@ impl Shared {
         let mut total = 0u64;
         for p in payloads {
             w.send(p)?;
-            total = total.saturating_add(p.len() as u64 + 4);
+            total = total.saturating_add(p.len() as u64);
         }
         self.sent_bytes.fetch_add(total, Ordering::Relaxed);
         Ok(())
@@ -1051,7 +1058,8 @@ impl Shared {
     }
 
     fn ack_fresh(&self) -> bool {
-        self.ack_seen.load(Ordering::Relaxed)
+        // 与 Windows host 保持一致。旧 ACK 失效后靠传输层背压，避免永久丢帧。
+        self.elapsed_ms() < self.ack_valid_until_ms.load(Ordering::Acquire)
     }
 
     fn inflight_bytes(&self) -> u64 {
@@ -1123,7 +1131,8 @@ impl Shared {
     fn note_ack(&self, seq: u32, recv_bytes: u64) {
         self.ack_seq.store(seq, Ordering::Relaxed);
         self.ack_bytes.store(recv_bytes, Ordering::Relaxed);
-        self.ack_seen.store(true, Ordering::Relaxed);
+        self.ack_valid_until_ms
+            .store(self.elapsed_ms().saturating_add(2_000), Ordering::Release);
     }
 
     fn set_udp_stats(&self, st: lrc_udp::UdpStats) {
@@ -2104,32 +2113,6 @@ impl PatchFecController {
     }
 }
 
-/// dirty_pending 的发送节拍（§6.4）：有新脏 tile 立即发；否则 100ms 重发同一份待确认快照。
-#[derive(Default)]
-struct PatchResendGate {
-    last_sent_ms: Option<u64>,
-}
-
-impl PatchResendGate {
-    fn due(&self, now_ms: u64, new_dirty: bool) -> bool {
-        if new_dirty {
-            return true;
-        }
-        match self.last_sent_ms {
-            None => true,
-            Some(last) => now_ms.saturating_sub(last) >= PATCH_RESEND_MS,
-        }
-    }
-
-    fn note_sent(&mut self, now_ms: u64) {
-        self.last_sent_ms = Some(now_ms);
-    }
-
-    fn reset(&mut self) {
-        self.last_sent_ms = None;
-    }
-}
-
 /// v2 补丁模式在采集线程里的状态机（ANCHOR 门控 + 确认 + dirty_pending + CC/FEC 落地记录）。
 struct V2CaptureState {
     /// 客户端已知的补丁基底（ANCHOR frame_id；0 = 还没有）。
@@ -2245,29 +2228,31 @@ fn refresh_hashes(
     }
 }
 
-/// 把本帧已编码的变化块组装成补丁 tile 列表（复用 lrc_codec 的编码结果，不重编码）。
+/// 补丁 ACK 是累积的。BlockEncoder 会跳过失败块，必须核对完整快照才能发送。
 fn patch_tiles_from_blocks<'a>(
+    pending: &[u32],
     blocks: &'a [EncodedBlock],
     grid: &Grid,
     frame_size: (u32, u32),
-) -> Vec<PatchTile<'a>> {
+) -> Option<Vec<PatchTile<'a>>> {
+    if pending.is_empty() || pending.len() != blocks.len() {
+        return None;
+    }
     let mut tiles = Vec::with_capacity(blocks.len());
-    for block in blocks {
-        let Some(rect) = grid.block_rect(block.idx, frame_size.0, frame_size.1) else {
-            continue;
-        };
-        let (Ok(w), Ok(h)) = (u16::try_from(rect.w), u16::try_from(rect.h)) else {
-            continue;
-        };
+    for (&idx, block) in pending.iter().zip(blocks) {
+        if idx != block.idx {
+            return None;
+        }
+        let rect = grid.block_rect(idx, frame_size.0, frame_size.1)?;
         tiles.push(PatchTile {
-            idx: block.idx,
+            idx,
             codec: block.codec,
-            w,
-            h,
+            w: u16::try_from(rect.w).ok()?,
+            h: u16::try_from(rect.h).ok()?,
             data: &block.data,
         });
     }
-    tiles
+    Some(tiles)
 }
 
 // ─────────────────────────── 会话 ───────────────────────────
@@ -4337,9 +4322,30 @@ fn capture_loop(
         let scheduled_grab = next_grab_at;
         next_grab_at = next_capture_at(scheduled_grab, now, frame_interval);
 
-        // 抓整帧（X11 没有脏区通知）
-        let frame = match capturer.capture() {
-            Ok(f) => {
+        // 只在块模式已同步、无补发任务时允许跳过。光标、切屏、统计在上方独立推进。
+        let can_skip = mode_switch.mode() == VidMode::Blocks
+            && have_prev
+            && !force_full
+            && !shared.request_full.load(Ordering::Relaxed)
+            && v2_state.as_ref().is_none_or(|st| {
+                !st.anchor_wait
+                    && st.anchor_confirm.is_none()
+                    && now >= st.patch_start_at
+                    && !shared.v2_anchor_requested()
+                    && st.tracker.is_empty()
+            });
+        let capture = if can_skip {
+            capturer.capture_if_changed()
+        } else {
+            capturer.capture().map(Some)
+        };
+        let frame = match capture {
+            Ok(None) => {
+                sec.idle += 1;
+                mode_switch.reset_streaks();
+                continue;
+            }
+            Ok(Some(f)) => {
                 capture_failures = 0;
                 f
             }
@@ -4429,15 +4435,13 @@ fn capture_loop(
             if applied != st.last_applied {
                 st.last_applied = applied;
                 log::debug!("v2: feedback 应用进度 frame_id={applied}");
-            }
-            // 每帧用 feedback 确认 dirty_pending（§6.4）：frame_id=0/乱序由 DirtyTracker
-            // 的 frame_id_cmp 语义忽略；确认后对应 tile 才停止重发。
-            let confirmed_tiles = st.tracker.confirmed(applied);
-            if confirmed_tiles > 0 {
-                log::debug!(
-                    "v2: dirty_pending 确认 applied={applied}，清除 {confirmed_tiles} 个 tile（剩 {}）",
-                    st.tracker.pending_len()
-                );
+                let confirmed_tiles = st.tracker.confirmed(applied);
+                if confirmed_tiles > 0 {
+                    log::debug!(
+                        "v2: dirty_pending 确认 applied={applied}，清除 {confirmed_tiles} 个 tile（剩 {}）",
+                        st.tracker.pending_len()
+                    );
+                }
             }
             // 补丁态收到客户端关键帧请求：普通 keyframe 会被编码线程丢弃，必须转成新 ANCHOR。
             if shared.v2_patching()
@@ -4803,13 +4807,13 @@ fn capture_loop(
         let encode_us = encode_started.elapsed().as_micros() as u64;
         sec.encode_us_max = sec.encode_us_max.max(encode_us);
         sec.encode_us_sum = sec.encode_us_sum.saturating_add(encode_us);
-        if used == 0 {
+        if used == 0 && v2_state.is_none() {
             log::warn!("本帧变化块全部编码失败，跳过");
             continue;
         }
 
         // v2：块模式 = 补丁层。把待确认快照的已编码数据打成补丁 blob（0x82），不发 v1 VideoFrame。
-        if let Some(st) = v2_state.as_mut() {
+        if let (Some(st), Some(pending)) = (v2_state.as_mut(), v2_pending.as_deref()) {
             let base = shared.v2_base_frame_id();
             if base == 0 {
                 log::warn!("v2: 补丁基底 base_frame_id=0，先请求 ANCHOR");
@@ -4822,7 +4826,14 @@ fn capture_loop(
                 next_grab_at = grab_done + frame_interval;
                 continue;
             }
-            let tiles = patch_tiles_from_blocks(blocks, &grid, (frame.width, frame.height));
+            let Some(tiles) =
+                patch_tiles_from_blocks(pending, blocks, &grid, (frame.width, frame.height))
+            else {
+                log::warn!("v2: 补丁快照不完整，放弃本轮并请求 ANCHOR");
+                st.begin_anchor(&shared, true);
+                next_grab_at = grab_done + video_interval;
+                continue;
+            };
             let blob = match encode_patch_blob(&tiles) {
                 Ok(blob) => blob,
                 Err(e) => {
@@ -4844,7 +4855,6 @@ fn capture_loop(
             }
             match shared.v2_send_patch(&blob, base, capture_ts_us) {
                 Ok(frame_id) => {
-                    let sent_tiles: Vec<u32> = blocks.iter().map(|block| block.idx).collect();
                     // 只有真正发出去，才把“客户端已知状态”推进到当前（零变化零发送）。
                     for block in blocks {
                         if let Some(h) = hashes.get_mut(block.idx as usize) {
@@ -4852,7 +4862,7 @@ fn capture_loop(
                         }
                     }
                     // 记录本快照携带的 tile：feedback 确认 frame_id 后才从 pending 移除（§6.4）。
-                    st.tracker.note_patch_sent(frame_id, &sent_tiles);
+                    st.tracker.note_patch_sent(frame_id, pending);
                     st.resend.note_sent(shared.elapsed_ms());
                     have_prev = true;
                     force_full = false;
@@ -5056,6 +5066,34 @@ mod tests {
         let (_client, reader) =
             link::from_tcp(lrc_transport::Conn::from_tcp(client).unwrap()).unwrap();
         (Arc::new(Shared::new(writer)), reader)
+    }
+
+    #[test]
+    fn flow_control_counts_payloads_and_expires_stale_acks() {
+        let (shared, mut reader) = text_test_session();
+        assert!(!shared.ack_fresh());
+        shared.send(&[1, 2]).unwrap();
+        shared.send_batch(&[vec![3; 8], vec![4; 64]]).unwrap();
+        let mut buf = Vec::new();
+        let mut received = 0;
+        for len in [2, 8, 64] {
+            let n = reader
+                .recv_timeout(&mut buf, Duration::from_secs(1))
+                .unwrap()
+                .unwrap();
+            assert_eq!(n, len);
+            received += n as u64;
+            shared.note_ack(1, received);
+            assert!(shared.ack_fresh());
+            assert_eq!(shared.inflight_bytes(), 74 - received);
+        }
+        // 无需睡眠即可模拟有效期已到，后续 ACK 恢复流控。
+        shared
+            .ack_valid_until_ms
+            .store(shared.elapsed_ms(), Ordering::Relaxed);
+        assert!(!shared.ack_fresh());
+        shared.note_ack(2, received);
+        assert!(shared.ack_fresh());
     }
 
     fn check_input_result(
@@ -5730,7 +5768,7 @@ mod tests {
                 data,
             });
         }
-        let tiles = patch_tiles_from_blocks(&blocks, &grid, (128, 120));
+        let tiles = patch_tiles_from_blocks(&[0, 3], &blocks, &grid, (128, 120)).expect("快照完整");
         assert_eq!(tiles.len(), 2);
         assert_eq!(
             (tiles[0].idx, u32::from(tiles[0].w), u32::from(tiles[0].h)),
@@ -5742,8 +5780,10 @@ mod tests {
         );
         let blob = encode_patch_blob(&tiles).expect("patch blob");
         assert!(blob.len() > 2);
-        // 零变化 → 空 tile 列表（零发送）。
-        assert!(patch_tiles_from_blocks(&[], &grid, (128, 120)).is_empty());
+        // 空快照、跳过失败块或 tile 编号不一致时都不能发送。
+        assert!(patch_tiles_from_blocks(&[], &[], &grid, (128, 120)).is_none());
+        assert!(patch_tiles_from_blocks(&[0, 3], &blocks[..1], &grid, (128, 120)).is_none());
+        assert!(patch_tiles_from_blocks(&[0, 2], &blocks, &grid, (128, 120)).is_none());
     }
 
     #[test]
@@ -6042,10 +6082,11 @@ mod tests {
         tracker.note_patch_sent(7, &[1, 2, 3]);
         gate.note_sent(120);
 
-        // feedback 只确认 5/6 时，1/2/3 还在 patch 7 里（新内容在途）→ 保留。
-        assert_eq!(tracker.confirmed(5), 0);
-        assert_eq!(tracker.pending_snapshot(), vec![1, 2, 3]);
-        assert_eq!(tracker.confirmed(7), 3);
+        // 旧 ACK 仍覆盖 1/2 的当前内容。仅 3 需要等待 patch 7。
+        assert_eq!(tracker.confirmed(5), 2);
+        assert_eq!(tracker.pending_snapshot(), vec![3]);
+        assert_eq!(tracker.confirmed(6), 0);
+        assert_eq!(tracker.confirmed(7), 1);
         assert!(tracker.is_empty());
 
         // 锚点确认后 set_base 清空 pending（确认前不清由采集线程门控保证）。
