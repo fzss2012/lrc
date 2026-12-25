@@ -13,7 +13,8 @@
 //!   裁出那块矩形，ServerHello 报的是这块的尺寸，输入坐标也按这块换算。
 //! - 媒体：v1 块/视频通道保持原样；v2 会话支持 MediaCaps 协商、视频 MediaPacket+FEC、
 //!   块模式补丁层（ANCHOR 基底）、feedback/CC 与 ClockSync（spec/REALTIME-MEDIA.md）。
-//! - 不做：音频、自适应控制器、v2 运行中切显示/窗口模式（遇到会结束会话让客户端回退 v1）
+//! - v2 运行中切显示输出 / 采集尺寸变化：重建编码器 + 重置补丁基底 + CaptureRect，会话不断
+//! - 不做：音频、自适应控制器、窗口模式 v2（v2 下仍不声明 WINDOW_MODE）
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
@@ -32,10 +33,11 @@ use lrc_proto::media::{
     PatchTile, VideoCodec, DEFAULT_FEC_PCT, MAX_MEDIA_FRAME,
 };
 use lrc_proto::{
-    auth_reason, clipboard_kind, codec_bits, feature_bits, frame_flags, legacy_peer_caps,
-    negotiate_version, text_status, AuthResult, BlockEntry, Caps, ClientHello, Clipboard,
-    DisplayInfo as ProtoDisplay, Grid, InputEvent, Message, NegotiatedCaps, Pong, ServerHello,
-    SessionRoute, TextCommit, TextResult, VideoFrame, WindowKey, PROTO_VERSION_V2,
+    auth_reason, capture_reason, clipboard_kind, codec_bits, feature_bits, frame_flags,
+    legacy_peer_caps, negotiate_version, text_status, AuthResult, BlockEntry, Caps, CaptureRect,
+    ClientHello, Clipboard, DisplayInfo as ProtoDisplay, Grid, InputEvent, Message, NegotiatedCaps,
+    Pong, ServerHello, SessionRoute, TextCommit, TextResult, VideoFrame, WindowKey,
+    PROTO_VERSION_V2,
 };
 use lrc_transport::account::{self, Role};
 use lrc_transport::link::{self, LinkPacket, LinkReader, LinkWriter};
@@ -75,7 +77,8 @@ const PEER_WAIT: Duration = Duration::from_secs(60);
 const PUNCH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// v2 会话：等客户端 MediaCaps（500ms）与 ContentHint（300ms）的上限（spec §5.1）。
-const V2_MEDIA_CAPS_WAIT: Duration = Duration::from_millis(500);
+// 与客户端同口径：弱网下控制包重传可能超过 500ms，等 1.5s 才不会误判。
+const V2_MEDIA_CAPS_WAIT: Duration = Duration::from_millis(1500);
 const V2_CONTENT_HINT_WAIT: Duration = Duration::from_millis(300);
 /// ANCHOR 确认窗口下限（§6.4：500ms 未确认视为丢包，必须重发锚点，不得提前开补丁）。
 const V2_ANCHOR_CONFIRM_MIN_US: u64 = 500_000;
@@ -87,8 +90,28 @@ const V2_ANCHOR_MAX_ATTEMPTS: u32 = 4;
 const V2_PATCH_START_DELAY: Duration = Duration::from_millis(100);
 /// 等编码器产出 ANCHOR 的上限；超时结束会话（客户端会回退 v1）。
 const V2_ANCHOR_PRODUCE_TIMEOUT: Duration = Duration::from_secs(6);
+/// ANCHOR 迟迟不确认（丢包）时的重发次数上限。
 /// v2 CC 的 QP 边界（与 Windows host 一致；本轮不做动态码率/分辨率）。
 const V2_BASE_QP: u8 = 26;
+/// CC 码率落地的最小间隔：改码率要重启 ffmpeg，太频繁会持续掉帧。
+const V2_CC_BITRATE_MIN_INTERVAL: Duration = Duration::from_secs(2);
+
+/// CC 目标码率是否值得落地（§6.6）：<20% 变化且距上次不足 2s 就不重启编码器。
+fn should_apply_bitrate(applied_bps: u32, target_bps: u32, since_last: Duration) -> bool {
+    if target_bps == 0 || target_bps == applied_bps {
+        return false;
+    }
+    if since_last >= V2_CC_BITRATE_MIN_INTERVAL {
+        return true;
+    }
+    let delta = target_bps.abs_diff(applied_bps);
+    let pct = if applied_bps == 0 {
+        100
+    } else {
+        delta.saturating_mul(100) / applied_bps
+    };
+    pct >= 20
+}
 const V2_MAX_QP: u8 = 40;
 /// v2 端点在 v1 Caps 里报的真实帧率下限（§5.1：≥60，除非硬件上限更低）。
 const V2_ADVERTISED_MIN_FPS: u32 = 60;
@@ -1456,6 +1479,13 @@ impl Shared {
         }
     }
 
+    /// v2：清掉当前补丁基底（切屏/换尺寸后旧 ANCHOR 与新画面不再对应）。
+    fn v2_reset_base(&self) {
+        if let Some(v2) = self.v2.get() {
+            v2.base.store(0, Ordering::Release);
+        }
+    }
+
     fn v2_anchor_requested(&self) -> bool {
         self.v2
             .get()
@@ -2118,6 +2148,10 @@ struct V2CaptureState {
     last_fec: u16,
     last_target_bps: u32,
     last_step: u8,
+    /// 编码器当前实际码率（CC 落地后再更新，避免重复重启 ffmpeg）。
+    applied_bps: u32,
+    /// 上次真正改码率的时刻（<20% 变化且 <2s 不重启编码器）。
+    last_bitrate_at: Instant,
     /// 仅 UDP 路径启用 CC（TCP 按 §5.3 关闭）。
     cc_enabled: bool,
     /// 等 ANCHOR 时驱动编码器的节拍（避免按采集帧率猛塞单槽邮箱）。
@@ -2144,6 +2178,8 @@ impl V2CaptureState {
             last_fec: u16::MAX,
             last_target_bps: 0,
             last_step: u8::MAX,
+            applied_bps: 0,
+            last_bitrate_at: Instant::now() - Duration::from_secs(10),
             cc_enabled,
             next_drive: Instant::now(),
             tracker: DirtyTracker::new(grid, width, height),
@@ -3380,6 +3416,8 @@ struct VidPipe {
     stop: AtomicBool,
     generation: AtomicU32,
     keyframe_req: AtomicBool,
+    /// CC 要求的新码率（0 = 无请求）；由编码线程在下一帧前应用。
+    bitrate_req: AtomicU32,
     broken: AtomicBool,
     send_failed: AtomicBool,
     aus: AtomicU64,
@@ -3417,6 +3455,11 @@ impl VideoPipe {
             .generation
             .fetch_add(1, Ordering::Relaxed)
             .wrapping_add(1)
+    }
+
+    /// 请求改视频码率（编码线程下一帧前用 set_bitrate 应用；重启 ffmpeg ~120ms，首帧为 IDR）。
+    fn request_bitrate(&self, bps: u32) {
+        self.pipe.bitrate_req.store(bps.max(1), Ordering::Relaxed);
     }
 
     /// 把整帧交给编码线程（Arc 复用，不拷贝像素）。邮箱里已有的旧帧会被丢掉。
@@ -3577,6 +3620,7 @@ fn start_video(
         stop: AtomicBool::new(false),
         generation: AtomicU32::new(0),
         keyframe_req: AtomicBool::new(false),
+        bitrate_req: AtomicU32::new(0),
         broken: AtomicBool::new(false),
         send_failed: AtomicBool::new(false),
         aus: AtomicU64::new(0),
@@ -3633,6 +3677,18 @@ fn video_encode_loop(
         // 切模式之后剩下的旧帧直接丢
         if job.generation != pipe.generation.load(Ordering::Relaxed) {
             continue;
+        }
+        // CC：码率调整（set_bitrate 会重启编码进程，新进程首帧必为 IDR）。
+        let want_bitrate = pipe.bitrate_req.swap(0, Ordering::Relaxed);
+        if want_bitrate != 0 && want_bitrate != encoder.bitrate() {
+            match encoder.set_bitrate(want_bitrate) {
+                Ok(()) => log::info!(
+                    "视频：码率切到 {}kbps（重启 {}us，新首帧为 IDR）",
+                    want_bitrate / 1000,
+                    encoder.restart_cost_us()
+                ),
+                Err(e) => log::warn!("视频：切换码率失败：{e}"),
+            }
         }
         // v1：模式切换请求的 IDR；v2：另有读线程/CC 写入 shared 的 keyframe_req。
         let mut want_key = pipe.keyframe_req.swap(false, Ordering::Relaxed);
@@ -3750,6 +3806,41 @@ fn next_capture_at(scheduled: Instant, started: Instant, interval: Duration) -> 
     }
 }
 
+/// v2：运行中切屏 / 采集尺寸变化后，编码器与补丁基底都绑定旧尺寸 —— 重建编码器、
+/// 清掉旧基底并重新请求 ANCHOR；客户端收到 CaptureRect 后按新尺寸重建解码器。
+///
+/// 返回 None 表示编码器重建失败：v2 没有视频就建不出补丁基底，调用方应结束会话。
+fn v2_restart_encoder(
+    args: &Args,
+    shared: &Arc<Shared>,
+    caps: &NegotiatedCaps,
+    st: Option<&mut V2CaptureState>,
+    width: u32,
+    height: u32,
+    reason: u8,
+    origin: (i32, i32),
+) -> Option<VideoPipe> {
+    // 先让客户端知道帧空间变了（v2 客户端据此重建解码器并主动要关键帧）。
+    let rect = CaptureRect {
+        origin_x: origin.0,
+        origin_y: origin.1,
+        width,
+        height,
+        reason,
+    };
+    if let Err(e) = shared.send(&Message::CaptureRect(rect).encode()) {
+        log::warn!("v2: 发送 CaptureRect 失败：{e}");
+    }
+    // 旧基底作废：确认前不再发补丁，编码线程只放行新的 ANCHOR。
+    shared.v2_set_patching(true);
+    shared.v2_reset_base();
+    match st {
+        Some(st) => st.begin_anchor(shared, true),
+        None => shared.v2_request_anchor(),
+    }
+    start_video(args, width, height, Arc::clone(shared), caps)
+}
+
 fn capture_loop(
     args: &Args,
     info: lrc_linux::DisplayInfo,
@@ -3815,7 +3906,7 @@ fn capture_loop(
     let mut v2_state = v2.as_ref().map(|media| {
         let cc_enabled = path != link::PATH_TCP;
         if cc_enabled {
-            log::info!("v2: CC 启用（UDP 路径；target/step 本轮只记日志，动态码率未接）");
+            log::info!("v2: CC 启用（UDP 路径；target 落地为编码码率，step 暂不调分辨率）");
         } else {
             log::info!(
                 "v2: TCP 路径按 §5.3 不启用拥塞控制（编码码率固定 {}kbps）",
@@ -3829,6 +3920,7 @@ fn capture_loop(
             out_h,
             media.negotiated.fec_max_pct,
         );
+        st.applied_bps = args.video_bitrate;
         st.enter_patch(&shared);
         log::info!("v2: 以补丁模式启动（首帧 KEY|ANCHOR keyframe 建立补丁基底；运动后切视频）");
         st
@@ -3905,11 +3997,29 @@ fn capture_loop(
                     }
                     if decision.target_bps != st.last_target_bps {
                         st.last_target_bps = decision.target_bps;
-                        log::info!(
-                            "v2 CC: target={}kbps state={}（本轮只记日志，不重启编码器）",
-                            decision.target_bps / 1000,
-                            decision.state.label()
-                        );
+                        // 落地门槛（§6.6）：<20% 变化且距上次 <2s 不重启编码器（重启 ~120ms）。
+                        if should_apply_bitrate(
+                            st.applied_bps,
+                            decision.target_bps,
+                            st.last_bitrate_at.elapsed(),
+                        ) {
+                            if let Some(v) = video.as_ref() {
+                                v.request_bitrate(decision.target_bps);
+                                st.applied_bps = decision.target_bps;
+                                st.last_bitrate_at = Instant::now();
+                                log::info!(
+                                    "v2 CC: state={} 编码码率 → {}kbps（重启编码器，首帧 IDR）",
+                                    decision.state.label(),
+                                    decision.target_bps / 1000
+                                );
+                            }
+                        } else {
+                            log::info!(
+                                "v2 CC: state={} target={}kbps（未达去抖门槛，暂不重启编码器）",
+                                decision.state.label(),
+                                decision.target_bps / 1000
+                            );
+                        }
                     }
                     if decision.step != st.last_step {
                         st.last_step = decision.step;
@@ -3931,12 +4041,6 @@ fn capture_loop(
         // 客户端请求切换显示输出：重建采集器 → 更新区域原点 → 下一帧整帧重同步。
         // 状态更新顺序与 Windows 版一致：采集器、原点、尺寸、整帧标志，最后立刻取帧。
         if let Some(index) = shared.take_display_request() {
-            if v2.is_some() {
-                log::warn!(
-                    "v2 会话暂不支持运行中切换显示输出（#{index}：编码器/补丁基底绑定旧尺寸），结束会话（客户端会回退 v1）"
-                );
-                return Ok(());
-            }
             match display_region(index) {
                 Ok(region) => match lrc_linux::X11Capturer::new_with_region(info, region) {
                     Ok(fresh) => {
@@ -3949,8 +4053,39 @@ fn capture_loop(
                         log::info!(
                             "已切换到显示输出 #{index}：{w}x{h}+{ox}+{oy}，下一帧整帧重同步"
                         );
-                        // 视频编码器按旧尺寸建的：尺寸不一致就本会话禁用（与 Windows 版一致）
-                        if let Some(v) = video.as_ref() {
+                        if v2.is_some() {
+                            // v2：编码器/补丁基底绑定旧尺寸 → 重建编码器并重新锚定，会话继续。
+                            drop(video.take());
+                            video_gen = 0;
+                            // 切屏后的网格/哈希一次到位，避免下一帧再走一遍尺寸变化分支。
+                            match Grid::new(BLOCK_SIZE, w, h) {
+                                Some(g) => {
+                                    hashes = vec![0; g.count() as usize];
+                                    grid = g;
+                                    cur_size = (w, h);
+                                }
+                                None => log::warn!(
+                                    "v2: 新显示尺寸非法 {w}x{h}，保持旧网格（下一帧再校正）"
+                                ),
+                            }
+                            video = v2_restart_encoder(
+                                args,
+                                &shared,
+                                &caps,
+                                v2_state.as_mut(),
+                                w,
+                                h,
+                                capture_reason::SWITCH,
+                                (ox, oy),
+                            );
+                            if video.is_none() {
+                                return Err(format!(
+                                    "v2 切屏 #{index} 后重建编码器失败（{w}x{h}），结束会话（客户端会回退 v1）"
+                                ));
+                            }
+                            mode_switch.force_blocks();
+                        } else if let Some(v) = video.as_ref() {
+                            // 视频编码器按旧尺寸建的：尺寸不一致就本会话禁用（与 Windows 版一致）
                             let (vw, vh) = v.frame_size();
                             if (vw, vh) != (w, h) {
                                 log::warn!(
@@ -4224,16 +4359,6 @@ fn capture_loop(
 
         // 尺寸变化（分辨率/旋转）：重建网格；v2 编码器/补丁基底绑定旧尺寸，直接结束会话。
         if (frame.width, frame.height) != cur_size {
-            if v2.is_some() {
-                log::warn!(
-                    "v2 会话运行中采集尺寸变化 {}x{} → {}x{}（编码器/补丁基底不一致），结束会话（客户端会回退 v1）",
-                    cur_size.0,
-                    cur_size.1,
-                    frame.width,
-                    frame.height
-                );
-                return Ok(());
-            }
             match Grid::new(BLOCK_SIZE, frame.width, frame.height) {
                 Some(g) => {
                     log::info!(
@@ -4253,6 +4378,32 @@ fn capture_loop(
                     log::warn!("帧尺寸非法 {}x{}，跳过", frame.width, frame.height);
                     continue;
                 }
+            }
+            if v2.is_some() {
+                // v2：编码器/补丁基底绑定旧尺寸 → 重建编码器并重新锚定，会话继续。
+                let (ox, oy) = (origin_x, origin_y);
+                drop(video.take());
+                video_gen = 0;
+                video = v2_restart_encoder(
+                    args,
+                    &shared,
+                    &caps,
+                    v2_state.as_mut(),
+                    frame.width,
+                    frame.height,
+                    capture_reason::RESIZE,
+                    (ox, oy),
+                );
+                if video.is_none() {
+                    return Err(format!(
+                        "v2 尺寸变化后重建编码器失败（{}x{}），结束会话（客户端会回退 v1）",
+                        frame.width,
+                        frame.height
+                    ));
+                }
+                mode_switch.force_blocks();
+                out_w = frame.width;
+                out_h = frame.height;
             }
         }
 
@@ -6146,4 +6297,19 @@ mod tests {
         assert!(pending.is_empty(), "握手消息都应被消费");
         client.join().expect("client thread");
     }
+
+    #[test]
+    fn cc_bitrate_debounces_small_early_changes() {
+        let interval = V2_CC_BITRATE_MIN_INTERVAL;
+        // 距上次够久：任何变化都落地
+        assert!(should_apply_bitrate(4000, 2000, interval));
+        // 刚改过：<20% 的变化不落地（避免反复重启 ffmpeg）
+        assert!(!should_apply_bitrate(4000, 4300, Duration::from_millis(200)));
+        // 刚改过但降幅很大：仍然落地
+        assert!(should_apply_bitrate(4000, 2000, Duration::from_millis(200)));
+        // 没变化 / 目标为 0：不落地
+        assert!(!should_apply_bitrate(4000, 4000, interval));
+        assert!(!should_apply_bitrate(4000, 0, interval));
+    }
+
 }

@@ -12,13 +12,14 @@ mod cli;
 #[cfg(windows)]
 mod mapping;
 #[cfg(windows)]
-mod media;
-#[cfg(windows)]
 mod net;
 #[cfg(windows)]
 mod state;
 #[cfg(windows)]
 mod window;
+
+/// v2 客户端媒体纯逻辑已抽到 lrc-media，这里保留 crate::media::… 的旧路径。
+pub use lrc_media::client as media;
 
 #[cfg(windows)]
 use std::process::ExitCode;

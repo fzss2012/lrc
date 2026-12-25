@@ -571,6 +571,9 @@ systemd 模式下的 host 日志：`journalctl --user -u lrc-host-linux`；直�
 
 ### 实测（yanfa2，X11 `:1`）
 
+v2 实时媒体验收：`scripts/remote/verify-v2-linux.sh`（TCP 基线断言 `proto=2` / 补丁落地 /
+快照非黑；`--loss N` 时起 relay + `udp-proxy` 注入丢包，断言会话不断、FEC 恢复、ANCHOR 重发）。
+
 验收脚本：`scripts/remote/verify-panel-linux.sh`（辅助 `panel_assert.py` 做像素断言、
 `wm_delete.py` 模拟点关闭按钮；隔离 HOME/XDG 与临时端口 17880/17898，每步打印 PASS/FAIL，
 可重复运行；截图输出到 `/tmp/lrc-panel-verify/`，不进仓库）。

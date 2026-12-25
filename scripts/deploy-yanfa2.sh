@@ -111,7 +111,10 @@ if [ "$DO_BUILD" -eq 1 ]; then
         export SOURCE_DATE_EPOCH="$(git -C "$REPO" show -s --format=%ct HEAD)"
         log "可复现模式：SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH（来自 commit 时间）"
     fi
-    run env CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$REPO/target}" cargo build --release -p lrc-linux --bin lrc-host-linux
+        # 显式 --manifest-path：脚本允许在任意目录执行；若依赖调用者 cwd，cargo 会选中
+        # 调用目录的 workspace，实际编译的就不是 $REPO 的源码（LRC-011 追溯会失真）。
+        run env CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$REPO/target}" \
+            cargo build --manifest-path "$REPO/Cargo.toml" --release -p lrc-linux --bin lrc-host-linux
 else
     COMMIT="$(git -C "$REPO" rev-parse HEAD)"
     DIRTY="?"

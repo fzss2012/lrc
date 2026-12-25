@@ -8,9 +8,14 @@
 //! - [`patch`]：脏 tile 跟踪与补丁编码
 //! - [`pipeline`]：§4.2 模式状态机
 //! - [`sender`]：帧→MediaPacket/FEC 数据报
+//!
+//! 客户端侧的收流逻辑同样放在这里（[`client`]），Windows 与 Linux 控制端共用：
+//! [`client::recv`] 分片重组、[`client::present`] 最新帧队列、
+//! [`client::clock`] 四时间戳探针、[`client::feedback`] 聚合。
 #![allow(dead_code)] // 纯逻辑层尚未接入 session，保留完整接口供后续集成。
 
 pub mod classify;
+pub mod client;
 pub mod patch;
 pub mod pipeline;
 pub mod sender;

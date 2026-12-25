@@ -446,6 +446,7 @@ dependencies = [
  "lrc-audio",
  "lrc-clipboard",
  "lrc-codec",
+ "lrc-media",
  "lrc-proto",
  "lrc-relay",
  "lrc-render",
@@ -545,6 +546,7 @@ version = "0.2.0-rc.1"
 dependencies = [
  "lrc-codec",
  "lrc-proto",
+ "lrc-udp",
 ]
 
 [[package]]

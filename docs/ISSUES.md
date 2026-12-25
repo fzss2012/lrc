@@ -20,11 +20,11 @@
 | LRC-003 | S2 | 补丁帧突发无 pacing（单帧最大 745KB、秒峰 6.2Mbps） | 已修复（b2a2055） |
 | LRC-004 | S2 | Windows `--all-targets` / `cargo test` 被 panel example 打断 | 已修复（b2a2055） |
 | LRC-005 | S2 | Linux 上 `cargo check --workspace` 不可用（Windows-only crate 依赖未隔离） | 已修复（b2a2055） |
-| LRC-006 | S2 | Linux 控制端 `lrc-client-linux` 仍是 v1 | 待定 |
+| LRC-006 | S2 | Linux 控制端 `lrc-client-linux` 仍是 v1 | 已修复（05b1303/1bb3fe6） |
 | LRC-007 | S3 | 规范/发行说明与实现漂移（spec §15、RELEASES） | 已修复（b2a2055） |
-| LRC-008 | S2 | v2 下切显示/窗口模式会断流 | 待定 |
+| LRC-008 | S2 | v2 下切显示/窗口模式会断流 | 已修复（4d78337；窗口模式 v2 待接） |
 | LRC-009 | S3 | PATCH 未实现 `dirty_pending` 重发（spec §6.4/§7 未达标） | 已修复（b2a2055） |
-| LRC-010 | S3 | CC 的 target/step 只记日志，编码器不跟随 | 已修复（决策，b2a2055） |
+| LRC-010 | S3 | CC 的 target/step 只记日志，编码器不跟随 | 已修复（381a389：target 落地；step 待接） |
 | LRC-011 | S3 | yanfa2 构建源不是 git，二进制不可追溯 | 已修复（b2a2055） |
 
 ---
@@ -145,7 +145,7 @@ CI 增加 Linux 侧 `cargo check --workspace` 门槛。
 
 ---
 
-## LRC-006 Linux 控制端仍是 v1（S2，待定）
+## LRC-006 Linux 控制端仍是 v1（S2，已修复）
 
 **证据**：`crates/lrc-linux/src/bin/lrc-client-linux.rs:1016` 固定 `version: PROTO_VERSION_V1`；
 `:1053` 对 `ServerHello.version != V1` 直接报错。
@@ -155,6 +155,8 @@ CI 增加 Linux 侧 `cargo check --workspace` 门槛。
 **建议**：按 `crates/lrc-client/src/net.rs` 的 v2 接入方式移植（MediaCaps/recv/feedback/ClockSync/patch 应用）。
 
 **验收**：Linux 控制端连接 yanfa2 时 `proto=2`、补丁增长。
+
+**修复记录（05b1303/1bb3fe6/c23d979）**：`lrc-client-linux` 新增 `lrc_client/v2.rs`，握手/收流/补丁呈递/stats 全接 v2；本机端到端已跑通（`proto=2`、补丁增长）。c23d979 把弱网握手从「误退 v1」改为瞬时错误继续 v2，只有对端明确拒绝才降级。真机 relay 回归未执行。
 
 ---
 
@@ -166,17 +168,19 @@ CI 增加 Linux 侧 `cargo check --workspace` 门槛。
 
 **建议**：更新 §15 与 0.2.0 条目，指向 `docs/YANFA2.md §8`。
 
-**修复记录（b2a2055）**：已同步 `spec/REALTIME-MEDIA.md` §5.1/§6.5/§7.1/§8.3/§15、`RELEASES.md`、`spec/CAPABILITIES.md`、`spec/rfcs/0002-realtime-media-v2.md`、`docs/YANFA2.md` §5/§6/§8，覆盖 Linux host v2、Linux 控制端 v1、瞬时错误不降级、PATCH FEC/pacing/dirty_pending、LRC-010 决策与构建可追溯流程。
+**修复记录（b2a2055）**：已同步 `spec/REALTIME-MEDIA.md` §5.1/§6.5/§7.1/§8.3/§15、`RELEASES.md`、`spec/CAPABILITIES.md`、`spec/rfcs/0002-realtime-media-v2.md`、`docs/YANFA2.md` §5/§6/§8，覆盖 Linux host v2、瞬时错误不降级、PATCH FEC/pacing/dirty_pending 与构建可追溯流程；Linux 控制端 v2 由 05b1303/1bb3fe6 补齐。
 
 ---
 
-## LRC-008 v2 下切显示/窗口模式断流（S2，待定）
+## LRC-008 v2 下切显示/窗口模式断流（S2，已修复显示源切换）
 
 **现象**：v2 运行中切显示源或窗口模式，host 主动结束会话，客户端回退 v1。
 
 **建议**：改为「重新协商 MediaCaps + 重发 ANCHOR」；窗口模式 v2 单独立项（窗口源+X11Source 已有基础）。
 
 **验收**：连接中切 DP-1/HDMI-0 不断开，<1s 恢复画面。
+
+**修复记录（4d78337）**：运行中切显示输出 / 采集尺寸变化时，host 重建编码器、重置补丁基底并重发 ANCHOR，同时发 `CaptureRect`；客户端按新尺寸重建解码器，会话不断。窗口模式 v2 仍未接（v2 不声明 `WINDOW_MODE`）。
 
 ---
 
@@ -197,14 +201,14 @@ CI 增加 Linux 侧 `cargo check --workspace` 门槛。
 
 ---
 
-## LRC-010 CC target/step 未落地（S3，待定）
+## LRC-010 CC target/step 未落地（S3，target 已落地）
 
 **证据**：日志 `v2 CC: target=…（本轮只记日志，不重启编码器）`、`step=4（目标 1280x720@2；本轮不调编码分辨率）`。
 
 **建议**：先做码率阶梯（`--video-bitrate` + 滞回，避免频繁重启 ffmpeg），分辨率档后续；
 或明确「Linux 端 CC 只控 FEC」并写进规范。
 
-**修复记录（b2a2055，决策落实）**：选择「Linux 端 CC 只控 FEC」——已在 `spec/REALTIME-MEDIA.md` §8.3/§15 与 `docs/YANFA2.md` §8.3 写明：`target_bps`/`step` 只记录，不改编码码率/分辨率；PATCH 态 FEC 单独自适应。完整码率阶梯需后续实现编码器动态码率/重启并复用同一滞回。
+**修复记录（b2a2055 + 381a389）**：PATCH 态 FEC 由 `PatchFecController` 单独自适应（b2a2055）；VIDEO 态 CC 的 `target_bps` 已落地为编码器码率（381a389：<20% 变化且 <2s 去抖，重启 ffmpeg 后首帧 IDR）。`step` 仍只记录、不调采集分辨率。原先「Linux 端 CC 只控 FEC」的决策已被本地实现取代，规范 §6.6/§15 已同步。
 
 ---
 
@@ -227,7 +231,7 @@ CI 增加 Linux 侧 `cargo check --workspace` 门槛。
   - 安全演练：`LRC_BIN_DIR=/tmp/lrc-deploy-test/bin bash scripts/deploy-yanfa2.sh --ref refs/heads/fix-verify --repro --no-restart --yes` 走通备份/安装/日志；`deploy.log` 记录 `commit=b2a2055… sha256=46ba6f39… built=2026-12-11T12:45:04Z`；`--rollback` 恢复成功。
   - 可复现：同一 commit + `SOURCE_DATE_EPOCH=1796993104`，在 `~/lrc-build/target` 与全新 `/tmp/lrc-repro-b` 各构建一次，sha256 均为 `46ba6f3982e290a1fd8f3a686a309d12f02b4e6bc212ff3b66d19072137a6ad4`。
   - 生产 `~/lrc/bin/lrc-host-linux.real` 仍是 15:04 的旧二进制（`06e1cea7…`，早于 build-info 机制）；本次未部署。
-- 遗留：`~/mxx/lrc` 是另一份开发 checkout（`master`，比 `origin/feat/linux-v2` 多 9 个未推送提交，含 Linux 控制端 v2 / 补丁重发 / CC 等），已归档 `~/yanfa2-master-20261211.bundle`；这些提交不在 `~/lrc-build`，部署前需先 push/merge 到 origin。
+- 合并记录：本地 `~/mxx/lrc` 的 9 个 v2 提交（Linux 控制端 v2 / 补丁恢复 / 热切换 / CC 落地）已与 `b2a2055`/`e9bab13` 合并为 `c37ec58`（master）——冲突按「远端 dirty_pending + PatchFecController + ANCHOR 状态机，保留本地热切换/CC/验收脚本」收口；此前归档 `~/yanfa2-master-20261211.bundle` 保留。推送 origin 后，默认 `--ref origin/feat/linux-v2` 即可部署该合并。
 - 本次修复提交 `b2a2055` 已用 bundle 归档到 `~/lrc-fix-b2a2055.bundle`，并在 `~/lrc-build` 建了本地分支 `fix-verify`；工作树默认仍 checkout `origin/feat/linux-v2`。
 
 ---

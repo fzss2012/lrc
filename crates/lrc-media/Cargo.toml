@@ -7,3 +7,4 @@ license.workspace = true
 [dependencies]
 lrc-proto.workspace = true
 lrc-codec.workspace = true
+lrc-udp.workspace = true

@@ -755,7 +755,7 @@ every 200ms:
 
 任何情况下不得先降帧率再降分辨率；不得通过关闭补丁层来省带宽（补丁层是文字清晰度的保证）。§6.6 的弱网表必须引用同一 `step` 定义，不得另写阈值。
 
-> **平台差异（2026-12-11，LRC-010 决策）**：Linux 被控端暂不实现 `apply_step` 的分辨率/编码码率联动——CC 只落地 `fec_pct`，`target_bps`/`step` 仅记录日志，编码器码率与尺寸保持启动参数（`--video-bitrate`/采集尺寸）。Windows 被控端按本节实现完整阶梯。Linux 端后续若要接入码率阶梯，必须先支持编码器按 target 重启/调参，并复用本节同一滞回，不得另写阈值。
+> **平台差异（2026-12-11，LRC-010）**：Linux 被控端 VIDEO 态把 CC 的 `target_bps` 落地为编码器码率——变化 <20% 且距上次 <2s 不重启，重启后首帧为 IDR（`--video-bitrate` 为初始值）；`step` 仍只记录，不调采集分辨率/尺寸。PATCH 态 FEC 由独立控制器调节（进入补丁重置 10%，按 feedback 丢包升降，无丢包约 3s 后回落，下限 5%、上限 `min(fec_max_pct,50)`）。Windows 被控端按本节实现完整阶梯；Linux 后续接入分辨率档时须复用本节同一滞回，不得另写阈值。
 
 ---
 
@@ -1092,14 +1092,14 @@ any -> STOPPED          会话结束
 ## 15. 实现状态（2026-12-11）
 
 - Rust Windows host/client 已默认 v2 会话：两阶段握手、MediaCaps/ContentHint、MediaPacket/FEC/补丁/feedback/ClockSync；TCP 与 UDP direct e2e 已出画面并通过补丁闭环验证（见 RELEASES.md）。
-- Linux host（`lrc-host-linux`）已接入 v2 并作为 yanfa2 生产被控端：managed 会话、X11 采集、补丁/ANCHOR、feedback/CC（仅 FEC）、ClockSync、dirty_pending 重发、补丁/ANCHOR pacing；运行时切显示输出仍会结束 v2 会话（LRC-008 待定）。Linux 控制端 `lrc-client-linux` 仍是 v1（LRC-006 待定）。
+- Linux host（`lrc-host-linux`）已接入 v2 并作为 yanfa2 生产被控端：managed 会话、X11 采集、补丁/ANCHOR、feedback/CC、ClockSync、dirty_pending 重发、补丁/ANCHOR pacing；运行时切显示输出/采集尺寸变化会重建编码器并重发 ANCHOR + `CaptureRect`，会话不断（LRC-008 显示源切换已修复，窗口模式 v2 仍待接）。Linux 控制端 `lrc-client-linux` 已接 v2（LRC-006 已修复）。
 - v1 兼容：host 同时接受 1/2；客户端 v2 优先，仅在「对端明确不支持 v2」或「v2 媒体初始化失败」时对本次连接降级 v1 一次；ServerHello 超时/IO 属瞬时错误，继续 v2 重试；认证阶段 5s；重连重新协商（LRC-001）。examples 固定 v1，v2 窗口模式暂降级 v1。
 - 媒体闭环：Windows 与 Linux host 均实现 dirty_pending（自基底未确认 tile 每 100ms 重发完整快照，feedback 确认后清除）、ANCHOR 未确认重发、PATCH 态 FEC 自适应（10% 起步、丢包升高、无丢包回落）与补丁/ANCHOR pacing（8–20Mbps）；客户端补丁 deadline 计入 pacing 传输预算。
-- Linux 端 CC 只控 FEC（LRC-010 决策）：`target_bps`/`step` 只记录，不改编码码率/分辨率；完整码率阶梯仍需编码器动态重启。
+- Linux 端 CC（LRC-010）：VIDEO 态 `target_bps` 落地为编码器码率（<20% 且 <2s 去抖，重启后首帧 IDR），`step` 仍只记录、不调分辨率；PATCH 态 FEC 独立自适应。
 - 构建可追溯（LRC-011）：host 启动日志打印 git commit/构建时间，`scripts/deploy-yanfa2.sh` + `~/lrc-build` git 工作树记录 commit/sha256；Linux `cargo check --workspace`、Windows `cargo check --workspace --all-targets` 均通过（LRC-004/005，CI 已加门槛）。
 - 临时取舍：host 仍用 ffmpeg 子进程 H.264 编码（§12.2 进程内硬编未接）；client 为适配其 200ms+ 延迟暂用“本地首片到达 deadline + 关键帧 500ms 宽限”，latest-wins 与 e2e 统计不变。
-- 未完成：§12.2（NVENC/AMF/QSV/VAAPI、DXGI/WGC/PipeWire、flip/waitable 呈现）、Linux 控制端 v2、v2 窗口模式、PICO/Harmony 互操作、真机弱网/长跑验收。
+- 未完成：§12.2（NVENC/AMF/QSV/VAAPI、DXGI/WGC/PipeWire、flip/waitable 呈现）、v2 窗口模式、Linux 分辨率阶梯（`step`）、PICO/Harmony 互操作、真机弱网/长跑验收。
 
 ---
 
-*规范：DSH（lead），2026-12-10；实现状态更新 2026-12-11。目标态 v2；Rust Windows host/client 与 Linux host 已默认 v2，Linux 控制端/PICO/Harmony 仍 v1。落地按 §12 顺序执行，DoD 见 §13.4。*
+*规范：DSH（lead），2026-12-10；实现状态更新 2026-12-11。目标态 v2；Rust Windows host/client、Linux host 与 Linux 控制端已默认 v2，PICO/Harmony 仍 v1。落地按 §12 顺序执行，DoD 见 §13.4。*

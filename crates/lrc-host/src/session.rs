@@ -1329,7 +1329,8 @@ pub fn run(
     // 则永久留在块模式。探测结果在 capture_loop 里轮询（CAPABILITIES.md §3）。
     // v2 会话用媒体协商帧率（60/120），且必须拿到 H.264 编码器，否则关会话让客户端回退 v1。
     let video_startup = if is_v2 {
-        let started = crate::video::start(
+        // 不阻塞握手：v2 也只是起探测线程，采集循环里等结果（见 capture_loop）。
+        match crate::video::start(
             args,
             info.width,
             info.height,
@@ -1337,11 +1338,10 @@ pub fn run(
             true,
             false,
             shared.v2_media().map(|v| v.fps_cap()).unwrap_or(60),
-        );
-        match started.and_then(|startup| startup.wait(Duration::from_secs(15))) {
-            Some(pipe) => Some(VideoStartup::ready_now(pipe)),
+        ) {
+            Some(startup) => Some(startup),
             None => {
-                log::warn!("v2 会话需要可用的 H.264 编码器，初始化失败 → 关闭会话（客户端回退 v1）");
+                log::warn!("v2 会话需要可用的 H.264 编码器，启动失败 → 关闭会话（客户端回退 v1）");
                 shared.shutdown();
                 return Ok(());
             }
@@ -2911,38 +2911,6 @@ fn capture_loop(
         args.quality
     );
 
-    // v2：编码器在会话建立时已同步等到，进循环前先接管流水线（首帧 ANCHOR 依赖它）。
-    if v2.is_some() {
-        let taken = video_startup.as_ref().and_then(|s| s.poll().ok());
-        if let Some(ready) = taken {
-            video_startup = None;
-            pipeline = Some(ready);
-        }
-    }
-
-    // v2：会话从视频模式开始（首帧 ANCHOR keyframe 让客户端拿到画面并建立补丁基底），
-    // 画面静止后 ModeSwitch 退出视频 → 再请求一个新 ANCHOR 作为补丁基底（§5.1/§6.4）。
-    if v2.is_some() {
-        if let Some(p) = pipeline.as_ref() {
-            mode_switch.force_video();
-            shared.v2_set_patching(false);
-            // 首帧直接 ANCHOR：既让客户端拿到画面，又立刻建立补丁基底（§6.4）。
-            // 客户端对 ANCHOR 的处理是“解码上屏 + 替换基底、不切显示模式”，随后 P 帧
-            // 会正常进入 VIDEO；之后退出视频时再发一个新 ANCHOR 作为补丁基底。
-            p.request_anchor();
-            if v2_cc_enabled {
-                // CC 起点用实际编码码率，避免进视频第一拍就把编码器重启一遍。
-                shared.v2_reset_cc(0, args.video_bitrate);
-            }
-            log::info!(
-                "v2: 以视频模式启动（首帧 ANCHOR keyframe，{}fps；静止后切补丁，基底用新 ANCHOR）",
-                video_fps
-            );
-        } else {
-            return Err("v2 会话缺少视频流水线".to_string());
-        }
-    }
-
     loop {
         if shared.stop() {
             break;
@@ -2961,15 +2929,58 @@ fn capture_loop(
                             ready.request_bitrate(requested_bitrate);
                         }
                         pipeline = Some(ready);
+                        if v2.is_some() {
+                            // v2：编码器就绪后才真正进入视频模式（首帧 ANCHOR 建立补丁基底）。
+                            if let Some(p) = pipeline.as_ref() {
+                                mode_switch.force_video();
+                                shared.v2_set_patching(false);
+                                p.request_anchor();
+                                if v2_cc_enabled {
+                                    // CC 起点用实际编码码率，避免进视频第一拍就把编码器重启一遍。
+                                    shared.v2_reset_cc(0, args.video_bitrate);
+                                }
+                                log::info!(
+                                    "v2: 编码器就绪，以视频模式启动（首帧 ANCHOR keyframe，{}fps；静止后切补丁，基底用新 ANCHOR）",
+                                    video_fps
+                                );
+                            }
+                        }
                     } else {
+                        if v2.is_some() {
+                            // v2 没有视频就没有线上格式，尺寸对不上只能结束会话让客户端回退 v1。
+                            log::error!(
+                                "v2 会话的视频编码器尺寸与当前屏不符（探测 {}x{}，实际 {}x{}），结束会话",
+                                ready.frame_size().0,
+                                ready.frame_size().1,
+                                info.width,
+                                info.height
+                            );
+                            shared.shutdown();
+                            break;
+                        }
                         log::info!("视频探测期间屏幕尺寸已变化，本会话继续使用块模式");
                     }
                 }
-                Err(TryRecvError::Disconnected) => video_startup = None,
+                Err(TryRecvError::Disconnected) => {
+                    video_startup = None;
+                    if v2.is_some() {
+                        log::error!(
+                            "v2 会话的视频编码器不可用（探测失败）：没有视频就无法建立补丁基底，结束会话（客户端会回退 v1）"
+                        );
+                        shared.shutdown();
+                        break;
+                    }
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }
 
+        // v2 会话在编码器就绪前不发帧：块模式不是 v2 的线上格式，
+        // 发了客户端也解不出来（读线程仍在跑，Ping/ClockSync 不受影响）。
+        if v2.is_some() && pipeline.is_none() {
+            std::thread::sleep(IDLE_POLL);
+            continue;
+        }
 
         // ---------- v2：CC 决策 / feedback 确认 / 客户端关键帧请求 ----------
         if v2.is_some() {

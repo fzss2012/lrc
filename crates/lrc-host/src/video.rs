@@ -10,7 +10,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use lrc_capture::Frame;
 use lrc_proto::media::MAX_MEDIA_FRAME;
@@ -336,24 +336,6 @@ impl VideoStartup {
 
     pub fn poll(&self) -> Result<VideoPipeline, TryRecvError> {
         self.ready.try_recv()
-    }
-
-    /// 阻塞等待探测结果（v2 会话用：编码器是 v2 的硬前置，宁可等 1–3s）。
-    pub fn wait(self, timeout: Duration) -> Option<VideoPipeline> {
-        match self.ready.recv_timeout(timeout) {
-            Ok(p) => Some(p),
-            Err(_) => None,
-        }
-    }
-
-    /// 已经就绪的流水线：阻塞等待后交给采集循环，保持参数类型统一。
-    pub fn ready_now(pipe: VideoPipeline) -> Self {
-        let (tx, ready) = mpsc::sync_channel(1);
-        let _ = tx.send(pipe);
-        Self {
-            ready,
-            cancelled: Arc::new(AtomicBool::new(false)),
-        }
     }
 }
 

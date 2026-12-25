@@ -25,7 +25,7 @@ use lrc_proto::{
     auth_reason, codec_bits, codec_tag, feature_bits, legacy_peer_caps, Caps, ClientHello,
     DisplayInfo, FrameAck, FrameRate, Grid, InputEvent, Message, NegotiatedCaps, Pong,
     SelectDisplay, SelectWindow, SessionRoute, VideoAu, VideoFrame, WindowInfo, MSG_INPUT_EVENT,
-    PROTO_VERSION_V1, WINDOW_DESKTOP, WINDOW_REFRESH,
+    PROTO_VERSION, PROTO_VERSION_V1, PROTO_VERSION_V2, WINDOW_DESKTOP, WINDOW_REFRESH,
 };
 use lrc_transport::link::{self, LinkReader, LinkWriter};
 use lrc_transport::account::{self, Role, ViewerGrant};
@@ -44,6 +44,8 @@ use x11rb::wrapper::ConnectionExt as _;
 
 #[path = "lrc_client/display.rs"]
 mod display_geometry;
+#[path = "lrc_client/v2.rs"]
+mod v2;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -323,8 +325,25 @@ impl Canvas {
     }
 }
 
+/// 写线程的出站单元：控制消息走可靠流，媒体数据报走不可靠路径（spec §5.3）。
+#[derive(Debug)]
+enum Outbound {
+    Control(Vec<u8>),
+    Media(Vec<u8>),
+}
+
+impl Outbound {
+    /// 取出字节（单测里校验发出去的线上字节）。
+    #[allow(dead_code)]
+    fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Outbound::Control(bytes) | Outbound::Media(bytes) => bytes,
+        }
+    }
+}
+
 struct SessionOutput {
-    tx: Sender<Vec<u8>>,
+    tx: Sender<Outbound>,
     generation: u64,
     displays: Vec<u8>,
     windows: Vec<u32>,
@@ -373,6 +392,14 @@ struct Shared {
     view_only: AtomicBool,
     /// 单调时钟起点（Ping 用）
     clock: Instant,
+    /// 协议版本（1=v1 块/视频，2=v2 媒体管线）与 v2 会话信息，进 --stats。
+    proto: AtomicU64,
+    media_id: AtomicU32,
+    v2_patch_frames: AtomicU64,
+    v2_late_drop: AtomicU64,
+    v2_fec_recovered: AtomicU64,
+    v2_feedback_sent: AtomicU64,
+    v2_keyframe_requests: AtomicU64,
 }
 
 impl Shared {
@@ -413,6 +440,13 @@ impl Shared {
             stalled: AtomicBool::new(false),
             view_only: AtomicBool::new(false),
             clock: Instant::now(),
+            proto: AtomicU64::new(1),
+            media_id: AtomicU32::new(0),
+            v2_patch_frames: AtomicU64::new(0),
+            v2_late_drop: AtomicU64::new(0),
+            v2_fec_recovered: AtomicU64::new(0),
+            v2_feedback_sent: AtomicU64::new(0),
+            v2_keyframe_requests: AtomicU64::new(0),
         }
     }
 
@@ -463,7 +497,26 @@ impl Shared {
         self.clock.elapsed().as_millis() as u64
     }
 
-    fn open_session(&self, tx: Sender<Vec<u8>>, generation: u64) -> bool {
+    fn set_proto(&self, version: u64) {
+        self.proto.store(version, Ordering::Relaxed);
+    }
+
+    fn set_media_id(&self, id: u32) {
+        self.media_id.store(id, Ordering::Relaxed);
+    }
+
+    /// 发一条媒体数据报（不可靠路径，v2 的 feedback 走这里）。
+    fn send_media(&self, datagram: Vec<u8>) -> bool {
+        if self.ended.load(Ordering::Acquire) {
+            return false;
+        }
+        let guard = lock(&self.out);
+        guard
+            .as_ref()
+            .is_some_and(|out| out.tx.send(Outbound::Media(datagram)).is_ok())
+    }
+
+    fn open_session(&self, tx: Sender<Outbound>, generation: u64) -> bool {
         let mut out = lock(&self.out);
         if self.ended.load(Ordering::Acquire) || self.quit.load(Ordering::Acquire) {
             return false;
@@ -486,7 +539,7 @@ impl Shared {
             return false;
         }
         let guard = lock(&self.out);
-        guard.as_ref().is_some_and(|out| out.tx.send(payload).is_ok())
+        guard.as_ref().is_some_and(|out| out.tx.send(Outbound::Control(payload)).is_ok())
     }
 
     fn set_display_list(&self, list: &[DisplayInfo]) -> Option<u64> {
@@ -519,7 +572,9 @@ impl Shared {
                 && (id == WINDOW_DESKTOP || id == WINDOW_REFRESH || out.windows.contains(&id))
                 && out
                     .tx
-                    .send(Message::SelectWindow(SelectWindow { id }).encode())
+                    .send(Outbound::Control(
+                        Message::SelectWindow(SelectWindow { id }).encode(),
+                    ))
                     .is_ok()
         })
     }
@@ -534,7 +589,9 @@ impl Shared {
                 && out.displays.contains(&index)
                 && out
                     .tx
-                    .send(Message::SelectDisplay(SelectDisplay { index }).encode())
+                    .send(Outbound::Control(
+                        Message::SelectDisplay(SelectDisplay { index }).encode(),
+                    ))
                     .is_ok()
         })
     }
@@ -621,6 +678,8 @@ enum SessionEnd {
 enum HandshakeError {
     Terminal(String),
     Transient(String),
+    /// v2 协商失败：本端要退回 v1 重连（老 host / 缺 H.264 / 补丁层不可用）。
+    Downgrade(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -678,6 +737,11 @@ fn supervise(cfg: Config, shared: Arc<Shared>) {
     let mut attempt: u32 = 0;
     let mut connected_once = false;
     let mut generation = 0;
+    // v2 协商失败后本进程退回 v1（同一台 host 仍可连，只是没有 v2 媒体）。
+    let mut force_v1 = false;
+    // 连续多少次 v2 协商失败。弱网下单个控制包丢失就会让 500ms 窗口超时，
+    // 第一次失败只重试、不永久退回 v1。
+    let mut v2_downgrades: u32 = 0;
     let mut last_error = "等待连接超时".to_owned();
     loop {
         if shared.quit.load(Ordering::Acquire) || shared.ended.load(Ordering::Acquire) {
@@ -738,16 +802,22 @@ fn supervise(cfg: Config, shared: Arc<Shared>) {
                 writer.path()
             };
             let until = deadline.map(|end| end.min(Instant::now() + Duration::from_secs(7)));
-            match handshake(writer, reader, &cfg, path, until, &shared) {
-                Ok((writer, reader, server, pending)) => {
+            let version = if force_v1 {
+                PROTO_VERSION_V1
+            } else {
+                PROTO_VERSION
+            };
+            match handshake(writer, reader, &cfg, path, until, &shared, version) {
+                Ok((writer, reader, server, pending, setup)) => {
                     if shared.ended.load(Ordering::Acquire) {
                         return;
                     }
-                    if deadline.is_some_and(|end| Instant::now() >= end) {
-                        break;
-                    }
-                    *lock(&shared.remote) = Some((server.width, server.height));
-                    opened = Some((writer, reader, path, pending));
+                if deadline.is_some_and(|end| Instant::now() >= end) {
+                    break;
+                }
+                *lock(&shared.remote) = Some((server.width, server.height));
+                v2_downgrades = 0;
+                opened = Some((writer, reader, path, pending, setup));
                     preferred = kind;
                     break;
                 }
@@ -756,10 +826,20 @@ fn supervise(cfg: Config, shared: Arc<Shared>) {
                     log::error!("{e}");
                     return;
                 }
+                Err(HandshakeError::Downgrade(e)) => {
+                    v2_downgrades = v2_downgrades.saturating_add(1);
+                    if v2_downgrades >= 2 {
+                        log::warn!("v2 协商连续失败（{e}），本进程退回 v1");
+                        force_v1 = true;
+                    } else {
+                        log::warn!("v2 协商失败（{e}），重试一次再决定是否退回 v1");
+                    }
+                    last_error = e;
+                }
                 Err(HandshakeError::Terminal(e) | HandshakeError::Transient(e)) => last_error = e,
             }
         }
-        let Some((writer, mut reader, path, pending)) = opened else {
+        let Some((writer, mut reader, path, pending, setup)) = opened else {
             attempt = attempt.saturating_add(1);
             if managed {
                 let status = if connected_once {
@@ -788,7 +868,7 @@ fn supervise(cfg: Config, shared: Arc<Shared>) {
 
         generation += 1;
         shared.reset_session();
-        let (tx, rx) = channel::<Vec<u8>>();
+        let (tx, rx) = channel::<Outbound>();
         if !shared.open_session(tx.clone(), generation) {
             return;
         }
@@ -802,12 +882,21 @@ fn supervise(cfg: Config, shared: Arc<Shared>) {
         attempt = 0;
         spawn_writer(writer, rx);
         log::info!("已连接（{path}），开始接收");
-        shared.send(Message::RequestFull.encode());
-        // 会话建立后发一次帧率提示（PROTOCOL §5.4）；被控端按自身 --fps 钳制。
-        let _ = tx.send(Message::FrameRate(FrameRate { fps: 60 }).encode());
-        spawn_control(shared.clone());
-
-        let end = session_loop(&mut reader, &shared, &tx, managed, pending);
+        let end = match setup {
+            // v2：时间戳/feedback/ClockSync 由会话循环自己维持，不需要 v1 的 ack/Ping 线程。
+            Some(setup) => v2::session_loop(&mut reader, &shared, &tx, pending, setup, managed),
+            None => {
+                shared.send(Message::RequestFull.encode());
+                // 会话建立后发一次帧率提示（PROTOCOL §5.4）；被控端按自身 --fps 钳制。
+                let _ = tx.send(Outbound::Control(
+                    Message::FrameRate(FrameRate { fps: 60 }).encode(),
+                ));
+                spawn_control(shared.clone());
+                shared.set_proto(PROTO_VERSION_V1 as u64);
+                shared.set_media_id(0);
+                session_loop(&mut reader, &shared, &tx, managed, pending)
+            }
+        };
         *lock(&shared.out) = None;
         drop(tx);
         match end {
@@ -866,14 +955,20 @@ fn open_udp(
     link::connect_udp(relay, room, punch, mode == P2pMode::Direct, deadline)
 }
 
-fn spawn_writer(mut writer: LinkWriter, rx: Receiver<Vec<u8>>) {
+fn spawn_writer(mut writer: LinkWriter, rx: Receiver<Outbound>) {
     std::thread::spawn(move || {
         let _ = writer.set_write_timeout(Some(Duration::from_secs(5)));
         loop {
             match rx.recv_timeout(Duration::from_millis(200)) {
-                Ok(payload) => {
+                Ok(Outbound::Control(payload)) => {
                     if let Err(e) = writer.send(&payload) {
                         log::warn!("发送失败：{e}");
+                        break;
+                    }
+                }
+                Ok(Outbound::Media(datagram)) => {
+                    if let Err(e) = writer.send_media(&datagram) {
+                        log::warn!("媒体数据报发送失败：{e}");
                         break;
                     }
                 }
@@ -1010,10 +1105,20 @@ fn handshake(
     path: &str,
     deadline: Option<Instant>,
     shared: &Arc<Shared>,
-) -> Result<(LinkWriter, LinkReader, lrc_proto::ServerHello, Vec<Vec<u8>>), HandshakeError> {
+    version: u16,
+) -> Result<
+    (
+        LinkWriter,
+        LinkReader,
+        lrc_proto::ServerHello,
+        Vec<Vec<u8>>,
+        Option<v2::V2Setup>,
+    ),
+    HandshakeError,
+> {
     let nonce = || random_id().map_err(|e| HandshakeError::Transient(e.to_string()));
     let hello = ClientHello {
-        version: PROTO_VERSION_V1,
+        version,
         client_id: match cfg.session_id {
             Some(id) => id,
             None => nonce()?,
@@ -1050,10 +1155,10 @@ fn handshake(
         }
         Err(e) => return Err(e),
     };
-    if server.version != PROTO_VERSION_V1 {
+    if server.version < PROTO_VERSION_V1 || server.version > PROTO_VERSION_V2 {
         return Err(HandshakeError::Terminal(format!(
-            "协议版本不匹配：对端 v{}，本地 v{}",
-            server.version, PROTO_VERSION_V1
+            "协议版本不匹配：对端 v{}，本端支持 v1..v{}",
+            server.version, PROTO_VERSION_V2
         )));
     }
     log::info!(
@@ -1106,16 +1211,35 @@ fn handshake(
     }
     log::info!("认证通过");
 
+    // ---- v2：鉴权完成后切 v2 framing，再做媒体能力交换（REALTIME-MEDIA.md §5.1）----
+    if server.version >= PROTO_VERSION_V2 {
+        writer.enter_v2();
+        reader.enter_v2();
+        let mut pending: Vec<Vec<u8>> = Vec::new();
+        let setup = v2::finish_handshake(
+            &mut writer,
+            &mut reader,
+            &mut buf,
+            deadline,
+            &mut pending,
+            shared,
+            &server.nonce_s,
+        )?;
+        return Ok((writer, reader, server, pending, Some(setup)));
+    }
+
     // ---- 能力协商（CAPABILITIES.md §3）----
     // 鉴权成功后客户端先发 ClientCaps；300ms 内没等到 HostCaps 就按 legacy 处理，
     // 窗口内到达的其他消息按原顺序留给会话循环（不能丢，否则首帧同步会晚一拍）。
     let ours = local_caps();
     if let Err(e) = send_link(&mut writer, &Message::ClientCaps(ours).encode()) {
         let why = match e {
-            HandshakeError::Terminal(m) | HandshakeError::Transient(m) => m,
+            HandshakeError::Terminal(m)
+            | HandshakeError::Transient(m)
+            | HandshakeError::Downgrade(m) => m,
         };
         log::warn!("发送 ClientCaps 失败（按 legacy 继续）：{why}");
-        return Ok((writer, reader, server, Vec::new()));
+        return Ok((writer, reader, server, Vec::new(), None));
     }
     let mut pending: Vec<Vec<u8>> = Vec::new();
     let host = await_host_caps(&mut reader, &mut buf, remaining(), &mut pending)?;
@@ -1132,7 +1256,7 @@ fn handshake(
         caps.audio_opus(),
         caps.view_only()
     );
-    Ok((writer, reader, server, pending))
+    Ok((writer, reader, server, pending, None))
 }
 
 /// 本端（Linux 桌面主控端）能力声明（CAPABILITIES.md §2）。
@@ -1185,7 +1309,9 @@ fn await_host_caps(
             Ok(None) => return Ok(None),
             Err(e) => {
                 let why = match e {
-                    HandshakeError::Terminal(m) | HandshakeError::Transient(m) => m,
+                    HandshakeError::Terminal(m)
+                    | HandshakeError::Transient(m)
+                    | HandshakeError::Downgrade(m) => m,
                 };
                 log::debug!("能力协商窗口内读失败（按 legacy 继续）：{why}");
                 return Ok(None);
@@ -1250,7 +1376,7 @@ fn keyframe_request_due(last: Option<Instant>, now: Instant, min: Duration) -> b
 }
 
 /// 限频地请求被控端出 IDR（视频模式下 RequestFull = 请求关键帧）。
-fn request_keyframe(tx: &Sender<Vec<u8>>, last: &mut Option<Instant>, reason: &str) {
+fn request_keyframe(tx: &Sender<Outbound>, last: &mut Option<Instant>, reason: &str) {
     let now = Instant::now();
     if !keyframe_request_due(*last, now, keyframe_min_interval()) {
         log::debug!("跳过 IDR 请求（限频）：{reason}");
@@ -1258,7 +1384,7 @@ fn request_keyframe(tx: &Sender<Vec<u8>>, last: &mut Option<Instant>, reason: &s
     }
     *last = Some(now);
     log::info!("请求 IDR：{reason}");
-    let _ = tx.send(Message::RequestFull.encode());
+    let _ = tx.send(Outbound::Control(Message::RequestFull.encode()));
 }
 
 /// 帧序号是否出现缺口：期望 `prev + 1`（u32 回绕按连续算）。
@@ -1275,7 +1401,7 @@ fn frame_seq_gap(prev: u32, seq: u32) -> bool {
 /// 视频模式已有解码失败触发 RequestFull 的路径，这里不再叠加噪声。恢复请求限频。
 fn note_frame_seq(
     shared: &Shared,
-    tx: &Sender<Vec<u8>>,
+    tx: &Sender<Outbound>,
     last_seq: &mut Option<u32>,
     last_recover: &mut Option<Instant>,
     seq: u32,
@@ -1285,7 +1411,7 @@ fn note_frame_seq(
         if frame_seq_gap(prev, seq) && !shared.video_mode.load(Ordering::Relaxed) && !recent {
             *last_recover = Some(Instant::now());
             log::debug!("帧序号缺口 {prev}->{seq}，请求整帧重同步");
-            let _ = tx.send(Message::RequestFull.encode());
+            let _ = tx.send(Outbound::Control(Message::RequestFull.encode()));
         }
     }
     *last_seq = Some(seq);
@@ -1294,7 +1420,7 @@ fn note_frame_seq(
 fn session_loop(
     reader: &mut LinkReader,
     shared: &Arc<Shared>,
-    tx: &Sender<Vec<u8>>,
+    tx: &Sender<Outbound>,
     managed: bool,
     pending: Vec<Vec<u8>>,
 ) -> SessionEnd {
@@ -1434,7 +1560,7 @@ fn session_loop(
                 log::debug!("收到 HostCaps features=0x{:08x}", host.features);
             }
             Message::Ping(ping) => {
-                let _ = tx.send(Message::Pong(Pong { ts_ms: ping.ts_ms }).encode());
+                let _ = tx.send(Outbound::Control(Message::Pong(Pong { ts_ms: ping.ts_ms }).encode()));
             }
             Message::Pong(pong) => shared.note_pong(pong.ts_ms),
             Message::ServerHello(hello) => {
@@ -1449,7 +1575,7 @@ fn session_loop(
                 };
                 if changed {
                     log::info!("被控端尺寸变化: {}x{}", hello.width, hello.height);
-                    let _ = tx.send(Message::RequestFull.encode());
+                    let _ = tx.send(Outbound::Control(Message::RequestFull.encode()));
                 }
             }
             Message::WindowList(list) => {
@@ -1503,7 +1629,7 @@ fn session_loop(
                             "帧空间变更 → {}x{} origin=({}, {}) reason={}",
                             rect.width, rect.height, rect.origin_x, rect.origin_y, rect.reason
                         );
-                        let _ = tx.send(Message::RequestFull.encode());
+                        let _ = tx.send(Outbound::Control(Message::RequestFull.encode()));
                     }
                 }
             }
@@ -1544,7 +1670,7 @@ fn codec_name(tag: u8) -> Option<&'static str> {
 fn handle_au(
     au: &VideoAu<'_>,
     shared: &Arc<Shared>,
-    tx: &Sender<Vec<u8>>,
+    tx: &Sender<Outbound>,
     decoder: &mut Option<(u8, FfmpegDecoder)>,
     seen_key: &mut bool,
     last_key_request: &mut Option<Instant>,
@@ -2152,15 +2278,20 @@ fn run_loop(ui: &mut Ui, cfg: &Config, shared: &Arc<Shared>) -> Result<(), Strin
         if last_render.elapsed() >= RENDER_INTERVAL && ui.render_if_dirty(shared)? {
             last_render = Instant::now();
             rendered = true;
-            let first = *first_render.get_or_insert_with(Instant::now);
-            // 整帧是分多条 VideoFrame 发的，第一块到手就截图会只截到一条；
-            // 等 1.5 秒（拿到完整画面）再写快照。
-            if let Some(path) = cfg.snapshot.as_deref() {
-                if !snapshot_done && first.elapsed() >= Duration::from_millis(1500) {
-                    snapshot_done = true;
-                    match write_ppm(path, &ui.view, ui.win_w, ui.win_h) {
-                        Ok(()) => log::info!("窗口内容已写到 {path}"),
-                        Err(e) => log::warn!("写快照失败: {e}"),
+            first_render.get_or_insert_with(Instant::now);
+        }
+
+        // 快照放在渲染分支外面：桌面静止时不会再进 render 分支，靠渲染触发会漏写。
+        // 整帧是分多条 VideoFrame 发的，第一块到手就截图会只截到一条；等 1.5 秒再写。
+        if let Some(path) = cfg.snapshot.as_deref() {
+            if !snapshot_done {
+                if let Some(first) = first_render {
+                    if first.elapsed() >= Duration::from_millis(1500) {
+                        snapshot_done = true;
+                        match write_ppm(path, &ui.view, ui.win_w, ui.win_h) {
+                            Ok(()) => log::info!("窗口内容已写到 {path}"),
+                            Err(e) => log::warn!("写快照失败: {e}"),
+                        }
                     }
                 }
             }
@@ -2208,7 +2339,7 @@ fn run_loop(ui: &mut Ui, cfg: &Config, shared: &Arc<Shared>) -> Result<(), Strin
                 "blocks"
             };
             println!(
-                "fps={:.0} recv_kbps={:.1} decoded_blocks={} mode={} video_fps={:.1} rtt_ms={:.2} path={} udp_rtt={:.1} udp_loss={} udp_drop={} window={}x{} decode_ms={:.2} render_ms={:.2} reconnects={} acks={} stalled={} render_fps={:.0}",
+                "fps={:.0} recv_kbps={:.1} decoded_blocks={} mode={} video_fps={:.1} rtt_ms={:.2} path={} udp_rtt={:.1} udp_loss={} udp_drop={} window={}x{} decode_ms={:.2} render_ms={:.2} reconnects={} acks={} stalled={} render_fps={:.0} proto={} media_id={} v2_patch={} v2_late={} v2_fec={} v2_fb={} v2_kf={}",
                 dframes as f64 / dt,
                 dbytes as f64 * 8.0 / 1000.0 / dt,
                 dblocks,
@@ -2226,7 +2357,14 @@ fn run_loop(ui: &mut Ui, cfg: &Config, shared: &Arc<Shared>) -> Result<(), Strin
                 shared.reconnect_count.load(Ordering::Relaxed),
                 shared.acks_sent.load(Ordering::Relaxed),
                 shared.stalled.load(Ordering::Relaxed),
-                render_n as f64 / dt
+                render_n as f64 / dt,
+                shared.proto.load(Ordering::Relaxed),
+                shared.media_id.load(Ordering::Relaxed),
+                shared.v2_patch_frames.load(Ordering::Relaxed),
+                shared.v2_late_drop.load(Ordering::Relaxed),
+                shared.v2_fec_recovered.load(Ordering::Relaxed),
+                shared.v2_feedback_sent.load(Ordering::Relaxed),
+                shared.v2_keyframe_requests.load(Ordering::Relaxed)
             );
             let _ = std::io::stdout().flush();
             last_stats = Instant::now();
@@ -2677,7 +2815,7 @@ mod tests {
         assert!(!shared.select_window(2, 7), "generation 不匹配必须拒绝");
         assert!(shared.select_window(1, 7));
         assert!(matches!(
-            Message::decode(&rx.try_recv().unwrap()),
+            Message::decode(&rx.try_recv().unwrap().into_bytes()),
             Ok(Message::SelectWindow(_))
         ));
         // 回桌面与刷新哨兵总是允许
@@ -2742,7 +2880,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
         handle_managed_control(&shared, "test", "select-display 1 3");
         assert!(matches!(
-            Message::decode(&rx.try_recv().unwrap()),
+            Message::decode(&rx.try_recv().unwrap().into_bytes()),
             Ok(Message::SelectDisplay(SelectDisplay { index: 3 }))
         ));
 
@@ -2758,7 +2896,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
         handle_managed_control(&shared, "test", "select-display 2 3");
         assert!(matches!(
-            Message::decode(&rx.try_recv().unwrap()),
+            Message::decode(&rx.try_recv().unwrap().into_bytes()),
             Ok(Message::SelectDisplay(SelectDisplay { index: 3 }))
         ));
 
@@ -3044,7 +3182,7 @@ mod tests {
         // 块模式缺口：请求整帧
         note_frame_seq(&shared, &tx, &mut last, &mut recover, 10);
         assert!(matches!(
-            Message::decode(&rx.try_recv().unwrap()),
+            Message::decode(&rx.try_recv().unwrap().into_bytes()),
             Ok(Message::RequestFull)
         ));
         // 500ms 内再出现缺口：限频，不再请求
@@ -3057,12 +3195,3 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 }
-
-
-
-
-
-
-
-
-

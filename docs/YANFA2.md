@@ -295,12 +295,17 @@ Windows 面板连接后窗口标题就是 **`yanfa2`**（不再有「兼容模�
 
 **已知限制（v2 on yanfa2）**
 
-- 运行中切显示/窗口模式、采集尺寸变化会结束 v2 会话（客户端回退 v1）；窗口模式 v2 暂未接（LRC-008 待定）。
+- 运行中切显示输出 / 采集尺寸变化：host 会重建编码器 + 重置补丁基底并重新发 ANCHOR（会话不断），
+  客户端按 `CaptureRect` 更新尺寸；窗口模式 v2 仍未接（v2 不声明 WINDOW_MODE，LRC-008 待定）。
 - v2 只用 H.264；`--video off` 时 v2 会话关闭。
-- **Linux CC 只控 FEC（LRC-010 决策）**：`target_bps`/`step` 只记日志，不改编码码率/分辨率；PATCH 态 FEC 从 10% 起，按 feedback 丢包升高、无丢包约 3s 后回落（下限 5%，上限 `min(fec_max,50)`）。
+- CC 的 target 会落地成编码码率（重启 ffmpeg ~120ms，新首帧为 IDR；<20% 且 <2s 去抖），
+  step 暂不调分辨率；PATCH 态 FEC 由 `PatchFecController` 单独控制（进入补丁重置 10%，
+  丢包时上调、无丢包约 3s 后回落，下限 5%，上限 `min(fec_max,50)`）。
 - 补丁/ANCHOR 发送按 8Mbps 摊开；`LRC_V2_PACE_MBPS=8..20` 可调（默认 8）。普通视频帧不 pacing。
-- PATCH dirty_pending：补丁每 100ms 重发完整未确认快照；ANCHOR 未确认会重发（最多 4 次）后才结束会话。
-- Windows 客户端的 v2 降级只针对「对端明确不支持 / 媒体初始化失败」，瞬时超时继续 v2；Linux 控制端仍是 v1（LRC-006 待定）。
+- 补丁模式若遇到大片变化会切视频，来回切换时会重新发 ANCHOR（正常现象，偶有 1-2 帧停顿）。
+- PATCH dirty_pending：补丁每 100ms 重发完整未确认快照，feedback 确认后清除；ANCHOR 未确认会重发
+  （最多 4 次）后才结束会话，确认前不开补丁。
+- Windows 客户端的 v2 降级只针对「对端明确不支持 / 媒体初始化失败」，瞬时超时继续 v2；Linux 控制端已接 v2（05b1303，LRC-006 已修复）。
 
 ## 9. 排障
 

@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 lrc-proto.workspace = true
 lrc-codec.workspace = true
+lrc-media.workspace = true
 lrc-render.workspace = true
 lrc-transport.workspace = true
 lrc-video.workspace = true
