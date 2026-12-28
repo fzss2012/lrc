@@ -12,14 +12,16 @@
 
 ## 0. 一页结论
 
+**2026-12-28 实现更新**。`lrc-web` 账号模式优先尝试 WebRTC 浏览器直连，另保留独立密码入口。下文保留 12 月 17 日外部调研与候选方案。实际行为见第 6 节和 [Web 使用文档](WEB.md)。
+
 1. **浏览器远控有两条工程路线。** ① **协议转换 + 画布指令**：noVNC/KasmVNC（RFB 系）、Apache Guacamole（RDP/VNC/SSH 网关），把桌面编码成图像/绘制指令经 WebSocket 发给浏览器；② **实时媒体网关**：Selkies、RustDesk Web、Chrome Remote Desktop、Moonlight/Sunshine 社区 Web 方案，用 WebSocket/WebRTC 传视频或块，浏览器用 Canvas、WebCodecs 或 WASM 解码。路线①成熟、协议语义简单，但体验上限受指令/图像管线约束；路线②体验上限高，但需要媒体栈和更强的浏览器能力。
 2. **没有现成方案能“包一层”复用 lrc-host。** noVNC 需要另装 VNC 服务端，KasmVNC 与 Selkies 是 Linux 专用（Windows 主机没有对应服务端），Guacamole 需要目标机已有 RDP/VNC/SSH 且自带 Java+guacd 栈，RustDesk Web 是另一套协议/账号且自托管有 Server Pro 门槛，Chrome Remote Desktop 是 Google 托管的闭源服务（不可自托管）。包装它们等于二次抓屏、二次编码、另起认证体系，并丢掉 lrc 的零变化零发送和账号目录。
 3. **可横向对比的实测很有限，且只能降级参考。** 本次找到的唯一跨方案对比来自 voxl 项目自测（`第三方`：竞品自测、无 GPU 的 Linux VM、原生解码客户端，不是浏览器解码）：LAN 滚动场景 selkies 56.8fps/85ms、KasmVNC 51.7fps/99ms、noVNC 6.7fps/198ms（中位延迟）；10Mbps/40ms RTT 下 KasmVNC 降至 8.3fps、noVNC 2.6fps，selkies 55.6fps；全屏动画 LAN 下 selkies 54.8fps、KasmVNC 34.2fps、noVNC 5.9fps（以上为 [voxl 第三方自测](https://github.com/shuv1337/voxl)）。Guacamole、Chrome Remote Desktop、RustDesk Web 的公开可复现实测：**未找到**。
-4. **浏览器能力是边界条件（2026-12-17 快照）。** WebRTC 已 Widely Available（自 2022-07）[官方](https://web-platform-dx.github.io/web-features-explorer/features/webrtc/)；WebCodecs 支持 Chrome/Edge 94、Firefox 130、Safari 26，但 Firefox Android 不支持且仍属 Limited availability [官方](https://web-platform-dx.github.io/web-features-explorer/features/webcodecs/)；WebTransport 支持 Chrome 97、Firefox 114、Safari 26.4，自 2026-03 起属 Baseline 2026 newly available，且强制 HTTPS [官方](https://web-platform-dx.github.io/web-features-explorer/features/webtransport/) [MDN](https://developer.mozilla.org/en-US/docs/Web/API/WebTransport_API)；`DecompressionStream("zstd")` 在 Chrome/Safari 尚不支持、Firefox 138 仅在 pref 后 [MDN BCD](https://github.com/mdn/browser-compat-data/blob/main/api/DecompressionStream.json)，所以块模式的 zstd 解码在 MVP 必须自带 WASM zstd（第三方实测 zstd-wasm 解码 522.6 MiB/s [第三方](https://github.com/shiguredo/zstd-rs)）。
+4. **浏览器能力是边界条件（2026-12-17 快照）。** WebRTC 已 Widely Available（自 2022-07）[官方](https://web-platform-dx.github.io/web-features-explorer/features/webrtc/)；WebCodecs 支持 Chrome/Edge 94、Firefox 130、Safari 26，但 Firefox Android 不支持且仍属 Limited availability [官方](https://web-platform-dx.github.io/web-features-explorer/features/webcodecs/)；WebTransport 支持 Chrome 97、Firefox 114、Safari 26.4，自 2026-03 起属 Baseline 2026 newly available，且强制 HTTPS [官方](https://web-platform-dx.github.io/web-features-explorer/features/webtransport/) [MDN](https://developer.mozilla.org/en-US/docs/Web/API/WebTransport_API)；`DecompressionStream("zstd")` 在 Chrome/Safari 尚不支持、Firefox 138 仅在 pref 后 [MDN BCD](https://github.com/mdn/browser-compat-data/blob/main/api/DecompressionStream.json)，当前块模式自带纯 JS fzstd，WASM zstd 仍是性能备选（第三方实测 zstd-wasm 解码 522.6 MiB/s [第三方](https://github.com/shiguredo/zstd-rs)）。
 5. **WASM 解码适合 zstd 小块，不适合实时视频。** ffmpeg.wasm 官方 benchmark 中，webm→mp4 转码耗时 128.8s（单线程，原生 FFmpeg 为 5.2s，约 0.04x）/60.4s（多线程，约 0.08x）；官方 FAQ 也承认 WASM 明显慢于原生 [官方](https://ffmpegwasm.netlify.app/docs/performance/)。实时视频应走 WebCodecs，ffmpeg.wasm 只做非实时兜底。
 6. **lrc 的现有资产与浏览器天然契合。** lrc 已有零变化零发送（静止 0 B/s、连续打字 16.8 kbps、高速滚动 2.4 Mbps）、64×64 块级无损（zstd+左预测/调色板）/JPEG/RAW、输入回放、窗口模式、账号目录与短期 HMAC 授权；浏览器 Canvas 适合逐块绘制，zstd 解压成本可控。浏览器也能直接使用 lrc 的块模式，不需要先做视频编码 [lrc 仓库](../README.md)。
 7. **选型建议：采用“lrc 原生 Web 入口”（Rust 网关 + 浏览器前端，复用 lrc-host 协议）作为产品方案，不采用包装 noVNC/KasmVNC/Guacamole/Selkies 的方案。** 现成方案最多用于 Linux 测试机上的短期对照原型；Windows 主机和 lrc 账号体系必须以 lrc 原生入口为主线。
-8. **最小可用路径**：新增 Rust 网关（暂名 `lrc-web`），作为 lrc 控制端复用 `lrc-proto`/`lrc-transport` 连接现有 `lrc-host`；浏览器经 HTTPS/WSS 连网关。MVP 只做块模式（LOSSLESS/JPEG/RAW）+ 鼠标键盘 + 文本剪贴板 + 显示器/窗口切换 + 账号登录，不启用音频/视频；先做到“能看能控、静止低流量、断线可恢复”，再演进到 WebCodecs H.264 与 WebTransport/WebRTC（60fps 目标见 [账号规格](../docs/SPEC-PERSONAL-REMOTE.md)，弱网）。前提：浏览器↔网关必须 TLS，网关↔主机之间的明文媒体只能走回环/受信网络或 SSH 隧道。
+8. **已实现的路径**。账号模式由 Rust 网关登录目录并按设备申请授权。浏览器优先通过 WebRTC DataChannel 连接被控电脑，失败时依次尝试网关 UDP 直连、UDP 中继。独立密码模式由网关转发 TCP，浏览器本地计算 HMAC。两种模式共享 v1 块绘制与输入，无需转码。
 
 ---
 
@@ -70,7 +72,7 @@
 | **WebTransport（HTTP/3）** | Chrome 97（2022-01-04）、Firefox 114（2023-06-06）、Safari 26.4（2026-03-24）；Baseline 2026 newly available；**仅安全上下文** [官方](https://web-platform-dx.github.io/web-features-explorer/features/webtransport/) [MDN](https://developer.mozilla.org/en-US/docs/Web/API/WebTransport_API) | HTTP/3 之上的多条流 + 不可靠数据报；支持乱序与类似 UDP 的 datagram [MDN](https://developer.mozilla.org/en-US/docs/Web/API/WebTransport_API) | lrc 原生网关的**首选长期传输**：网关自己就是 HTTP/3 服务端，datagram 可一一映射 lrc v2 媒体包/FEC/反馈，控制走可靠流；需要暴露 UDP/HTTP3，且 Safari 支持很新。若 UDP 被网络封禁则回退 WSS |
 | **lrc 现有 relay/direct UDP** | 浏览器不直接支持 UDP socket | lrc-relay 是自研 UDP 信令/中继；当前 relay 媒体为明文 [lrc 仓库](../spec/PROTOCOL.md) | 只能用于**网关↔host**这一段（网关实现 lrc-udp），不能直接给浏览器；`direct_udp/relay_udp`、`tcp`、`ssh_tunnel` 已出现在账号 Grant 中 [lrc 仓库](../spec/PROTOCOL.md) |
 
-> 运维提示：现有 VPS 部署记录过“入站 UDP 全部不通、需在云安全组放行 UDP 7801” [lrc 仓库](../docs/VPS-DEPLOY.md)。若后续上 WebTransport/relay_udp，UDP 端口规划必须与安全组一起设计；WSS 则只需 443。
+> [VPS 部署记录](VPS-DEPLOY.md)说明了 UDP 7801 的放行要求。当前 `lrc-relay` 用该端口提供 STUN 地址发现和原生 UDP 信令、中继。浏览器通过 WSS 登录成功只说明网关可达，直连还取决于两端 UDP 是否互通。
 
 ### 2.2 浏览器解码：Canvas、WebCodecs、WASM zstd/ffmpeg
 
@@ -79,7 +81,7 @@
 | **块模式 LOSSLESS**（zstd + 左预测/调色板） | WASM zstd 解压 + JS 解包 + Canvas/WebGL 绘制 | `DecompressionStream("zstd")` 在 Chrome/Safari 不支持、Firefox 138 仅 pref 后 [MDN BCD](https://github.com/mdn/browser-compat-data/blob/main/api/DecompressionStream.json)；zstd-wasm 第三方 benchmark 解码 522.6 MiB/s（Chromium 159、4 vCPU、Silesia 6 文件）[第三方](https://github.com/shiguredo/zstd-rs) | lrc 无损块有 4 种 mode（predict/raw/palette8/palette4）+ 5B 头 [lrc 仓库](../crates/lrc-codec/src/lib.rs)；前端需按 lrc-codec 精确实现解包，WASM 只负责 zstd 解压 |
 | **块模式 JPEG** | 浏览器原生 JPEG 解码（如 `createImageBitmap`） | lrc JPEG 块头为 quality+w+h+JPEG 字节 [lrc 仓库](../crates/lrc-codec/src/lib.rs) | 无需 WASM；注意 64×64 小块解码与贴图开销，可批量提交 |
 | **块模式 RAW** | `ImageData`/`putImageData` 或 WebGL 纹理 | lrc RAW 为 BGRA [lrc 仓库](../spec/PROTOCOL.md) | 注意 R/B 交换与 alpha |
-| **整帧视频 H.264/HEVC**（VideoAu） | **WebCodecs `VideoDecoder`** | WebCodecs 支持版本见 §0；AVC/HEVC 注册均支持 Annex B 访问单元，也支持带 description 的 avc/hevc 格式 [AVC 注册](https://www.w3.org/TR/webcodecs-avc-codec-registration/) [HEVC 注册](https://www.w3.org/TR/webcodecs-hevc-codec-registration/)；WebCodecs 接口（如 AudioDecoder）带 SecureContext [W3C](https://w3c.github.io/webcodecs/) | lrc VideoAu 是带 AUD 的 Annex B 访问单元、每消息一个 AU [lrc 仓库](../crates/lrc-video/src/ffmpeg.rs)；需运行时用 `VideoDecoder.isConfigSupported()` 探测 H.264/HEVC 支持，H.264 保底，HEVC 视浏览器/系统硬解而定；WebCodecs 不在 Firefox Android 支持 [官方](https://web-platform-dx.github.io/web-features-explorer/features/webcodecs/) |
+| **整帧视频 H.264/HEVC**（VideoAu） | **WebCodecs `VideoDecoder`** | WebCodecs 支持版本见第 0 节；AVC/HEVC 注册均支持 Annex B 访问单元，也支持带 description 的 avc/hevc 格式 [AVC 注册](https://www.w3.org/TR/webcodecs-avc-codec-registration/) [HEVC 注册](https://www.w3.org/TR/webcodecs-hevc-codec-registration/)；WebCodecs 接口（如 AudioDecoder）带 SecureContext [W3C](https://w3c.github.io/webcodecs/) | lrc VideoAu 是带 AUD 的 Annex B 访问单元、每消息一个 AU [lrc 仓库](../crates/lrc-video/src/ffmpeg.rs)；需运行时用 `VideoDecoder.isConfigSupported()` 探测 H.264/HEVC 支持，H.264 保底，HEVC 视浏览器/系统硬解而定；WebCodecs 不在 Firefox Android 支持 [官方](https://web-platform-dx.github.io/web-features-explorer/features/webcodecs/) |
 | **音频 Opus**（AudioFrame） | WebCodecs `AudioDecoder` 或 WASM Opus + Web Audio | `AudioDecoder` 属 Limited availability 且需安全上下文 [MDN](https://developer.mozilla.org/en-US/docs/Web/API/AudioDecoder)；lrc 音频包是“一包一 Ogg 页”（20ms 一页）[lrc 仓库](../crates/lrc-audio/src/lib.rs) | WebCodecs 音频需要裸 Opus 包，网关/前端需拆 Ogg 页；lrc 音频目前仅 Windows 回环 [lrc 仓库](../crates/lrc-audio/src/lib.rs)。MVP 不做 |
 | **非实时转码/兜底** | ffmpeg.wasm（WASM） | 官方 benchmark：原生 5.2s，单线程 128.8s（0.04x），多线程 60.4s（0.08x）[官方](https://ffmpegwasm.netlify.app/docs/performance/)；FAQ 称 WASM“a lot slower than native”，多线程约 2x 但更耗内存/CPU [官方](https://ffmpegwasm.netlify.app/docs/faq/)；多线程依赖 SharedArrayBuffer，需安全上下文+跨源隔离 [MDN](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/SharedArrayBuffer) | **不用于实时视频解码**；只考虑离线导出/异常格式兜底。缺少 WebCodecs 时退回 lrc 块模式即可 |
 
@@ -87,10 +89,10 @@
 
 ### 2.3 输入、剪贴板、音频、文件
 
-- **输入映射**：lrc 的 `InputEvent` 只有 MouseMove（绝对坐标）、MouseButton、Wheel、Key（scancode+extended）、KeyUnicode 五种 [lrc 仓库](../spec/PROTOCOL.md) [input.rs](../crates/lrc-proto/src/input.rs)。浏览器侧把 pointer 事件换算到远程视口像素坐标发 MouseMove/MouseButton，滚轮发 Wheel；键盘把 `KeyboardEvent.code` 映射为 PC scancode 发 Key，IME 组合输入用 KeyUnicode。坐标统一由网关换算到 host 视口坐标（host 注入前加 origin）。
+- **输入映射**：lrc 的 `InputEvent` 只有 MouseMove（绝对坐标）、MouseButton、Wheel、Key（scancode+extended）、KeyUnicode 五种 [lrc 仓库](../spec/PROTOCOL.md) [input.rs](../crates/lrc-proto/src/input.rs)。浏览器侧把 pointer 事件换算到远程视口像素坐标发 MouseMove/MouseButton，滚轮发 Wheel；键盘把 `KeyboardEvent.code` 映射为 PC scancode 发 Key，IME 组合输入用 KeyUnicode。坐标由浏览器换算到 host 视口坐标（host 注入前加 origin）。
 - **相对鼠标/游戏模式缺口**：lrc 协议暂无相对位移事件；浏览器 Pointer Lock 可提供 movementX/Y，但要支持 FPS 类场景需先扩展协议（KasmVNC 1.5.0 已提供相对鼠标模式 [官方](https://docs.kasmvnc.com/docs/release_notes/1.5.0)）。
 - **浏览器快捷键限制**：浏览器会拦截 Ctrl+W/Ctrl+T/Cmd+Q 等系统快捷键；Keyboard Lock API 可捕获部分按键但需安全上下文且非所有浏览器/平台可用 [MDN](https://developer.mozilla.org/en-US/docs/Web/API/Keyboard/lock)（moonlight-web-stream 也把 Keyboard Lock 列为需 HTTPS 的限制 [第三方社区](https://github.com/MrCreativ3001/moonlight-web-stream)）。前端需提供虚拟功能键/组合键面板（参考 KasmVNC 控制面板）。
-- **剪贴板**：lrc 仅支持 UTF-8 文本（上限 256 KiB、SET/REQUEST、回声抑制），双方都声明 CLIPBOARD 位才启用 [lrc 仓库](../spec/PROTOCOL.md)。浏览器 Async Clipboard API 需要在安全上下文中且满足用户授权条件 [MDN](https://developer.mozilla.org/en-US/docs/Web/API/Clipboard_API)；读取通常需要用户手势/权限提示。lrc 剪贴板 crate 目前仅 Windows 实现，其它平台为 stub [lrc 仓库](../crates/lrc-clipboard/src/lib.rs)。图片/文件剪贴板 lrc 不支持。
+- **剪贴板**：lrc 仅支持 UTF-8 文本（上限 256 KiB、SET/REQUEST、回声抑制），双方都声明 CLIPBOARD 位才启用 [lrc 仓库](../spec/PROTOCOL.md)。浏览器 Async Clipboard API 需要在安全上下文中且满足用户授权条件 [MDN](https://developer.mozilla.org/en-US/docs/Web/API/Clipboard_API)；读取通常需要用户手势/权限提示。共享剪贴板 crate 提供 Windows 实现，Linux 被控端另有 X11 文本剪贴板支持 [lrc 仓库](../crates/lrc-clipboard/src/lib.rs)。图片/文件剪贴板 lrc 不支持。
 - **音频**：lrc 音频为被控端系统回环（非麦克风）、Opus 48kHz/2ch/20ms、Windows only [lrc 仓库](../crates/lrc-audio/src/lib.rs) [lrc 仓库](../spec/PROTOCOL.md)。浏览器自动播放策略要求用户交互后才能启动音频，且需拆 Ogg 页；适合放到 MVP 之后。
 - **文件传输**：lrc 协议没有文件传输消息（见协议消息表 [lrc 仓库](../spec/PROTOCOL.md)）；如产品需要，建议网关提供独立 HTTPS 上传/下载通道，而不是塞进远程控制协议。Selkies/Guacamole/RustDesk Web 的文件能力来自各自协议，lrc 不能直接获得。
 - **多屏/窗口**：lrc 已有 DisplayList/SelectDisplay、WindowList/SelectWindow/CaptureRect（C1–C7）、FrameRate 提示 [lrc 仓库](../spec/CAPABILITIES.md)；窗口模式 v1 只用块模式，正好可由浏览器块解码承载，可在 MVP 作为可选 UI 暴露。
@@ -99,8 +101,9 @@
 
 1. **浏览器侧安全上下文是硬要求**：WebCodecs（如 AudioDecoder）、WebTransport、Clipboard API、Keyboard Lock 均要求 HTTPS/安全上下文 [W3C](https://w3c.github.io/webcodecs/) [MDN](https://developer.mozilla.org/en-US/docs/Web/API/WebTransport_API) [MDN](https://developer.mozilla.org/en-US/docs/Web/API/Clipboard_API) [MDN](https://developer.mozilla.org/en-US/docs/Web/API/Keyboard/lock)。因此 Web 入口从第一天起就必须有可信 TLS 证书（可复用现有 nginx 证书体系 [lrc 仓库](../docs/PERSONAL-DIRECTORY-DEPLOY.md)）。
 2. **lrc 现有认证模型**：旧密码模式用 HMAC-SHA256(password, nonce_c||nonce_s) 挑战应答；账号模式由目录服务通过 HTTPS 下发一次性 Grant（id、secret、signal、room、tcp、tunnel、ttl），两端用短期 secret 做双向 HMAC 证明 [lrc 仓库](../spec/PROTOCOL.md) [lrc 仓库](../docs/SPEC-PERSONAL-REMOTE.md)。账号密码只在目录登录时出现，不进入被控/主控进程。
-3. **lrc 媒体当前不加密**：v1 relay 媒体为明文，仅 HMAC 做身份认证；v2 media packet/feedback 也是明文，`MEDIA_ENCRYPTION` 在 v2.0 必须为 0，协议文档明确“对外发布前需补加密” [lrc 仓库](../spec/PROTOCOL.md) [lrc 仓库](../spec/REALTIME-MEDIA.md)。**因此不能把 lrc-host 的裸 TCP 端口直接暴露给浏览器或公网**；浏览器↔网关用 HTTPS/WSS，网关↔host 必须在同机/同 LAN 回环、SSH 隧道（Grant 已有 `tunnel`/ssh_tunnel 路由）或 WireGuard/Tailscale 等加密通道内；若要把网关部署在公网 VPS 并直连 host 的公网 `tcp` 入口，应先补 lrc 媒体加密（或在 SSH 隧道内承载）。
-4. **Web 网关认证设计建议**：浏览器只登录网关（复用 lrc 账号目录，由网关服务端换取短期 Grant；或独立模式输入 host 密码后由网关做 HMAC），**不把 Grant secret、host 密码、目录 token 下发给 JS**；会话用 `HttpOnly; Secure; SameSite` Cookie，WSS 升级校验 Origin/CSRF token，登录限流，TLS 终止在 nginx 或网关自身；HostCaps 带 VIEW_ONLY 时禁用输入并拒绝发送 InputEvent [lrc 仓库](../spec/CAPABILITIES.md)。
+3. **传输保护**。WebRTC DataChannel 的 DTLS 加密覆盖浏览器与被控端助手之间的画面、输入和剪贴板。助手到本机被控端走明文回环 TCP。原生 [v1](../spec/PROTOCOL.md) 和 [v2](../spec/REALTIME-MEDIA.md) 媒体本身未加密。回退到网关时，WSS 只保护浏览器到网关一段。网关与被控端之间的 UDP 直连、UDP 中继和密码模式 TCP 均需另行保护。禁止将裸被控端端口暴露到公网。
+4. **Web 网关认证现状**。仅在可信网关登录账号，网关会接收登录密码并向 HTTPS 目录换取令牌。账号 WebSocket 要求回环或明确配置的同源 HTTPS。目录令牌与短期授权密钥不发给页面。密码模式下，网页用共享密码完成 HMAC，网关转发消息。
+
 5. **对照**：KasmVNC 用 HTTPS Basic Auth [官方](https://docs.kasmvnc.com/docs/1.5.2/serverside)；Guacamole 用可插拔认证扩展+反向代理 TLS [官方](https://github.com/apache/guacamole-manual/blob/main/src/reverse-proxy.md)；Selkies 用 Basic Auth/secure token+TLS [官方](https://docs.selkies.io/latest/)；RustDesk Web 用 WSS 反代/Server Pro [官方](https://rustdesk.com/blog/rustdesk-web-client-v2-preview/)；CRD 用 Google 账号 [官方](https://support.google.com/chrome/answer/1649523?hl=en)。lrc 的原生入口应复用 lrc 目录，而不是另造一套账号。
 
 ---
@@ -115,7 +118,7 @@
 | Windows 主机 | noVNC 需另装 Windows VNC 服务；KasmVNC/Selkies 不支持 Windows；Guacamole 需 Windows RDP/VNC（可能改变交互会话） | Windows/Linux 同一 host 协议；lrc 已有 DXGI/X11 采集与输入回放 |
 | 带宽与体验 | 方案各有定位；voxl 第三方中 noVNC（配 x11vnc）LAN 滚动 6.7fps [第三方自测](https://github.com/shuv1337/voxl)；KasmVNC/Selkies 表现好但 Linux-only | 直接延续零变化零发送与逐块无损/JPEG：静止 0 B/s、打字 16.8 kbps、滚动 2.4 Mbps 等现有特征可保留（浏览器侧仍需实测）[lrc 仓库](../README.md) |
 | 账号/设备/权限 | 需另建认证、设备列表、权限；与 lrc 目录/账号割裂 | 复用目录登录、设备列表、短期 Grant、VIEW_ONLY、占用状态 [lrc 仓库](../docs/SPEC-PERSONAL-REMOTE.md) |
-| 浏览器能力 | 现成前端成熟（多屏/剪贴板/音频/文件/移动端），但能力受上游路线限制 | 需自研块解码、输入映射、WASM zstd 与前端 UI；但能力与演进节奏自控 |
+| 浏览器能力 | 现成前端成熟（多屏/剪贴板/音频/文件/移动端），但能力受上游路线限制 | 已实现浏览器块解码、输入映射、纯 JS fzstd 与前端 UI；但能力与演进节奏自控 |
 | 性能上限与演进 | 受现成协议与实现约束；升级依赖上游 | 可自主演进：WebCodecs H.264 → WebTransport/WebRTC；可继续用 lrc-relay 做网关↔host |
 | 许可与供应链 | noVNC MPL-2.0、KasmVNC GPL-2.0、Selkies MPL-2.0、Guacamole Apache-2.0、RustDesk Web 属 Server Pro | 自有代码 + 谨慎选择 WASM 依赖许可 |
 | 适合场景 | 临时验证；仅有 Linux 桌面或已有 VNC/RDP 资产 | **lrc 产品化 Web 入口（推荐）** |
@@ -127,51 +130,41 @@
 1. **唯一能复用 lrc 核心价值的路线**：lrc 的差异化是零变化零发送、块级无损/JPEG 分流、以及同一账号的设备目录。包装方案会引入第三套抓屏/编码和独立认证，既丢优势又增加运维面。
 2. **跨 Windows/Linux**：KasmVNC/Selkies 是 Linux 专用，noVNC/Guacamole 在 Windows 上都要额外 VNC/RDP 服务；只有 lrc 原生入口能同时覆盖 lrc 的 Windows 与 Linux 被控端。
 3. **与浏览器能力匹配**：块模式在 Canvas 上逐块更新，zstd-wasm 吞吐足以处理 64×64 小块，JPEG 可原生解码；后续视频可接 WebCodecs，不需要浏览器端维护第二套采集/编码栈。
-4. **账号/安全一致**：复用现有 HTTPS 目录、短期 Grant、HMAC 与设备列表，浏览器永远拿不到 host 密码或长期凭据；VIEW_ONLY 等能力可直接沿用。
-5. **演进空间**：网关可在不改 host 协议的前提下，先在 WSS 上交付块模式 MVP，再逐步接入 v2 媒体、WebCodecs 视频与 WebTransport/WebRTC；若未来需要 P2P，也可复用目录的 signal/room 与 lrc-relay 思路。
+4. **账号/安全一致**：账号模式复用 HTTPS 目录、短期授权和设备列表。浏览器不接收目录令牌或授权密钥。密码模式在网页中输入独立被控端密码。
+5. **演进空间**。WebRTC DataChannel 与 WSS 已能复用现有 v1 块协议。视频解码、v2 媒体和 WebTransport 仍需单独评估。
 
-### 3.3 目标架构与部署形态
+### 3.3 当前架构与部署形态
 
 ```text
-浏览器 SPA（Canvas/WebGL 分块绘制 + WASM zstd + 可选 WebCodecs/Web Audio）
-   │  HTTPS + WSS（MVP：控制 + 块帧；后续 WebTransport / WebRTC）
-   ▼
-lrc-web 网关（建议新增 Rust crate/二进制；暂名）
-   ├─ 静态前端、登录代理、设备列表（复用目录 HTTPS API）
-   ├─ lrc 控制端协议栈：lrc-proto + lrc-transport（后续 lrc-media/lrc-udp）
-   │    握手/HMAC → ClientCaps/HostCaps → 输入/剪贴板/窗口/显示
-   └─ 帧适配：VideoFrame/VideoAu/AudioFrame ↔ 浏览器二进制帧（最新帧优先、背压丢弃）
-   ▼
-lrc-host（现有 Windows/Linux 被控端：采集、编码、输入注入；MVP 不改 host）
+账号信令    浏览器 ── /ws/account ── lrc-web ── HTTPS ── 账号目录 ── HTTPS ── 面板和助手
+首选传输    浏览器 ── WebRTC DataChannel ── lrc-webrtc ── 回环 TCP ── 受管被控端
+回退传输    浏览器 ── /ws/account ── lrc-web ── UDP 直连或中继 ── 受管被控端
+本机密码    浏览器 ── /ws ── lrc-web ── TCP ── 密码模式被控端
 ```
 
-- **网关是“控制端”而不是新被控端**：它走与 `lrc-client` 相同的握手/Caps/输入协议，浏览器只和网关说更简单的私有协议（控制 JSON/二进制 + 媒体二进制）。这样 HMAC、目录 secret、host 密码都留在网关侧，前端无需实现 lrc 握手。
-- **MVP 协商策略（v1 块模式）**：网关以 lrc v1 建连，ClientCaps 声明 LOSSLESS/JPEG/RAW、KEYBOARD、IME、CLIPBOARD、FRAME_RATE_HINT，以及可选的 WINDOW_MODE/MULTI_DISPLAY；**不声明 VIDEO_H264/HEVC、AUDIO_OPUS**，host 因此只跑块模式、不启动视频/音频 [lrc 仓库](../spec/CAPABILITIES.md)。v1 路径按 host 的 v1 帧率设置（CLI 默认 30fps）[lrc 仓库](../crates/lrc-host/src/cli.rs)；v2 虽已默认，但其 TCP 兜底在规范中允许降到 30fps [lrc 仓库](../spec/REALTIME-MEDIA.md)，所以浏览器 WSS 阶段不必强行上 v2。
-- **部署形态**：
-  1. **与 host 同机/同 LAN（MVP 首选）**：网关只监听回环/内网，TLS 可由网关自身或本机反向代理提供；远程访问经 WireGuard/Tailscale/SSH 隧道进入内网。链路最短，网关↔host 明文媒体不离开受信主机/局域网。
-  2. **与目录/VPS 同机（目标形态）**：复用现有 nginx TLS 与目录服务 [lrc 仓库](../docs/PERSONAL-DIRECTORY-DEPLOY.md)；浏览器登录后网关取 Grant，经 Grant 的 `tcp` 或 `tunnel`（SSH 隧道）连 host。若只能走公网明文 TCP，应等 lrc 媒体加密落地（[v2.1 预留](../spec/REALTIME-MEDIA.md)）或强制 SSH 隧道；同时规划 UDP 端口/安全组（见 §2.1 的 VPS UDP 提示）。
-  3. **把 Web 服务嵌进 lrc-host**：不推荐。TLS、HTTP/WS、会话、浏览器兼容与安全边界会侵入 host 单流实现，后续 WebTransport/WebRTC 演进也更困难。
-- **为何不让浏览器直连 lrc-host**：浏览器不能直接收发 lrc 的 TCP 长度前缀/UDP 协议，也无法做 HMAC 以外的媒体保护；直连会把 host 暴露到公网并绕开目录授权。网关层是必要的隔离与适配层。
+网关通过 `/ws/account` 处理登录、选机、授权与会话管理。浏览器与被控端助手经网关和目录交换 SDP，ICE 选择直连地址。助手通过本机 TCP 与受管被控端完成 `SessionHello` 双向验证。直连建立后，画面和输入绕过网关，账号 WebSocket 继续在线。
+
+当前 WebRTC 只使用直连候选，未配置 TURN。若协商失败或直连中断，网关在授权有效时通过原生 UDP 重新连接同一目标，先尝试打洞，再通过 `lrc-relay` 中继。后台探测可以将中继切换为网关 UDP 直连。再次尝试浏览器直连需重新选机。独立密码入口 `/ws` 始终转发至 `--host` 指定的 TCP 上游。
 
 ### 3.4 lrc 协议 → 浏览器映射
 
 | 浏览器侧 | lrc 消息/能力 | 网关/前端处理 | MVP |
 |---|---|---|---|
-| 画面分块 | `VideoFrame`（LOSSLESS/JPEG/RAW）[lrc 仓库](../spec/PROTOCOL.md) | 网关转二进制帧；前端逐块解压/解码后绘制到 Canvas/WebGL；FULL 帧重建整屏，后续帧局部更新 | ✅ |
+| 画面分块 | `VideoFrame`（LOSSLESS/JPEG/RAW）[lrc 仓库](../spec/PROTOCOL.md) | 助手或网关转发二进制数据，前端逐块解码后绘制到 Canvas。FULL 帧重建整屏，后续帧局部更新 | ✅ |
 | 光标 | `CursorShape`/`CursorPos` | 前端 CSS cursor 或 canvas 叠加；隐藏/热点处理 | ✅ |
 | 整帧视频 | `VideoAu`（H.264/HEVC） | 网关按 Annex B AU 转发；前端 WebCodecs `VideoDecoder`，能力探测失败则退回块模式 | 后续 |
-| 输入 | `InputEvent`（Move/Button/Wheel/Key/KeyUnicode） | 前端采集 pointer/key/composition 事件；网关映射 scancode 与视口坐标 | ✅ |
-| 剪贴板 | `Clipboard` 0x37（文本，双向） | 网关校验双方 CLIPBOARD 能力；前端用 Clipboard API 并处理授权/手势 | ✅（host 支持时） |
-| 显示器/窗口 | `DisplayList`/`SelectDisplay`、`WindowList`/`SelectWindow`/`CaptureRect` | 前端提供显示器/窗口下拉；遵守 C1–C7 顺序与节流 | ✅（可选 UI） |
-| 帧率/只读 | `FrameRate`、HostCaps `VIEW_ONLY` | 前端按刷新节奏发 FrameRate；VIEW_ONLY 禁用输入并把输入事件丢弃在网关 | ✅ |
-| 能力协商 | `ClientCaps`/`HostCaps`（v1）；`MediaCaps`（v2） | 网关根据浏览器能力探测结果填写，不声明浏览器做不到的编码/音频 | ✅ |
+| 输入 | `InputEvent`（Move/Button/Wheel/Key/KeyUnicode） | 前端采集 pointer/key/composition 事件并映射 scancode 与视口坐标 | ✅ |
+| 剪贴板 | `Clipboard` 0x37（文本，双向） | 前端用 Clipboard API 并处理授权与用户手势 | ✅（host 支持时） |
+| 显示器/窗口 | `DisplayList`/`SelectDisplay`、`WindowList`/`SelectWindow`/`CaptureRect` | 当前前端可切换显示器，窗口选择尚未提供 | 仅显示器 |
+| 帧率/只读 | `FrameRate`、HostCaps `VIEW_ONLY` | 前端发送帧率提示，VIEW_ONLY 时禁用输入 | ✅ |
+| 能力协商 | `ClientCaps`/`HostCaps`（v1）；`MediaCaps`（v2） | 浏览器声明 v1 能力，不启用视频和音频 | ✅ |
 | 音频 | `AudioFrame`（Opus Ogg 页） | 需拆 Ogg 页后走 AudioDecoder/WASM + Web Audio；注意自动播放策略与 Windows-only | 后续 |
 | v2 媒体/v2 反馈 | `MediaCaps`、MEDIA_VIDEO/PATCH/FEC/FEEDBACK、ClockSync | P3 在 WebTransport/WebRTC 不可靠数据报上承载；WSS 阶段不启用 v2 媒体 | 后续 |
-| 重连/满帧 | `RequestFull`、目录授权与会话占用 | 断线重连沿用短期 Grant/HMAC 逻辑；host 单会话占用时给出明确提示 | ✅ |
+| 重连/满帧 | `RequestFull`、目录授权与会话占用 | 密码模式可自动重连。账号模式结束后在设备列表重新选择，账号连接断开需重新登录 | ✅ |
 
 ---
 
-## 4. MVP 范围、演进与风险
+## 4. MVP 范围、演进与风险（原始调研建议）
 
 ### 4.1 建议阶段划分
 
@@ -196,7 +189,7 @@ lrc-host（现有 Windows/Linux 被控端：采集、编码、输入注入；MVP
 | WSS/TCP 队头阻塞与 v2 TCP 30fps 限制 | lrc v2 规范将 TCP 定为兜底并允许降到 30fps，TCP 媒体不启用 CC [lrc 仓库](../spec/REALTIME-MEDIA.md) | MVP 难达 60fps；弱网体验受限 | MVP 明确定位 30fps 块模式；P3 上 WebTransport/WebRTC；保持输入走独立低延迟通道 |
 | 网关↔host 明文媒体 | relay/v2 媒体明文，v2.0 禁止加密位 [lrc 仓库](../spec/PROTOCOL.md) | 公网部署会泄露屏幕与输入 | 网关与 host 同机/同 LAN，或 SSH 隧道/WireGuard；公网网关直连前先补媒体加密 |
 | 浏览器能力碎片化 | WebCodecs 的 Firefox Android 缺失、Safari 26 才支持；WebTransport Safari 26.4 才支持；zstd 不在 Compression Streams [官方](https://web-platform-dx.github.io/web-features-explorer/features/webcodecs/) [MDN BCD](https://github.com/mdn/browser-compat-data/blob/main/api/DecompressionStream.json) | 部分浏览器黑屏或功能缺失 | 运行时能力探测；H.264 与块模式双保底；zstd 走 WASM；WSS 保底 |
-| 音频/剪贴板平台差异 | lrc 音频与剪贴板仅 Windows；音频为 Ogg 页，浏览器 AudioDecoder 仅 Limited availability [lrc 仓库](../crates/lrc-audio/src/lib.rs) [MDN](https://developer.mozilla.org/en-US/docs/Web/API/AudioDecoder) | Linux host 无音频/剪贴板；浏览器自动播放/剪贴板授权拦截 | 只在 HostCaps 声明且浏览器能力满足时启用；MVP 后置；UI 明确授权提示 |
+| 音频/剪贴板平台差异 | Windows 支持音频和剪贴板，Linux 被控端支持 X11 文本剪贴板，音频为 Ogg 页，浏览器 AudioDecoder 仅 Limited availability [lrc 仓库](../crates/lrc-audio/src/lib.rs) [MDN](https://developer.mozilla.org/en-US/docs/Web/API/AudioDecoder) | Linux host 无音频；浏览器自动播放/剪贴板授权拦截 | 只在 HostCaps 声明且浏览器能力满足时启用；MVP 后置；UI 明确授权提示 |
 | 协议能力缺口（文件、相对鼠标、触摸） | lrc 消息表无文件传输；InputEvent 无相对位移 [lrc 仓库](../spec/PROTOCOL.md) | 与消费级远控/游戏场景体验有差距 | 文件走独立 HTTPS 通道；相对鼠标作为协议增量提案走 CAPABILITIES/向量流程；触摸映射为鼠标+虚拟键盘先满足基本使用 |
 | 自研前端与网关维护成本 | 需要块解码、WASM、重连、UI 等多块工作 | 排期与质量风险 | 协议/编解码复用 Rust crate，前端保持小依赖；用 conformance 向量与逐像素回归守住正确性 |
 | 安全暴露面 | Web 入口直接面向公网；lrc 账号目录已有 TLS 与短期 Grant 机制 [lrc 仓库](../docs/SPEC-PERSONAL-REMOTE.md) | 暴力破解、会话劫持、XSS/CSRF | 复用目录与 nginx TLS；HttpOnly/Secure/SameSite Cookie + Origin 校验 + CSP + 限流；最小权限与审计；不在前端保存长期凭据 |
@@ -209,7 +202,7 @@ lrc-host（现有 Windows/Linux 被控端：采集、编码、输入注入；MVP
 3. **Chrome Remote Desktop 的官方能力矩阵未取全**：帮助页抓取时正文被页面样式截断，本文仅采用官方标题/搜索摘要与 Chromium 源码可确认的 WebRTC、端口信息；其音频/剪贴板/文件能力未找到官方完整说明，标为未找到/第三方。
 4. **Guacamole、RustDesk Web、CRD 缺少公开可复现的延迟/清晰度基准**：本文不对三者给出量化排名。
 5. **浏览器快照时效**：WebCodecs/WebTransport/Compression Streams 的支持仍在变化（2026-12-17 查询）；实现时应以目标浏览器版本重新探测，而不是依赖本文快照。
-6. **lrc 侧前提**：本文按当前仓库实现描述（v2 媒体默认、v1 兼容、音频/剪贴板 Windows-only、媒体明文、TCP 兜底 30fps）；若 v2 媒体加密、Web 适配或 Linux 音频/剪贴板落地，需同步更新本文与接口设计。
+6. **lrc 侧前提**：原生桌面端可使用 v2。当前 Web 两种入口均使用 v1 块模式，支持文本剪贴板，尚未接入音频和视频编码。
 
 ---
 
@@ -299,23 +292,18 @@ lrc-host（现有 Windows/Linux 被控端：采集、编码、输入注入；MVP
 
 ---
 
-## 6. 实现落地补充（2026-12-17）
+## 6. 实现与验证（2026-12-28）
 
-> 本节由实现阶段追加，记录最终落地方案与上文“建议架构”的差异，避免文档与代码不一致。
+| 项目 | 当前行为 |
+|---|---|
+| LRC 账号 | 默认入口 `/ws/account`。浏览器作为临时控制端登录，不出现在设备列表。网页只持久保存随机设备 ID 和用户手动选择的设备模式 |
+| WebRTC | [浏览器](../crates/lrc-web/web/rtc.js)与[被控端助手](../apps/lrc-webrtc/)使用有序可靠 DataChannel。双方交换候选地址，使用 STUN 发现公网映射 |
+| 本机密码 | `/ws` 连接固定 TCP 上游，浏览器计算 HMAC。yanfa2 保留独立的 `lrc-host-web`，监听 `127.0.0.1:7810` |
+| 画面 | 两种模式共用 v1 块传输。网页用内嵌的 fzstd 0.1.1（MIT）处理四种无损块，也可解码 JPEG 和 RAW |
+| 限制 | 被控端仍为单流，未接 v2 媒体、视频、音频、窗口选择与文件传输。账号模式没有 TCP 回退 |
 
-1. **最终实现采用“薄网关 + 浏览器原生 lrc v1 协议”**，而不是 §3.3 中“Rust 网关作为完整控制端、浏览器说私有协议”的形态。
-   - `crates/lrc-web` 只做静态资源、`/ws` WebSocket ↔ TCP 透明桥、Origin 校验与并发上限；不解析 lrc 协议，也不保存密码。
-   - 浏览器在 WebSocket 内直接完成 `ClientHello(v1)` → HMAC → `ClientCaps` → `VideoFrame` 解码/绘制 → `InputEvent`/`Clipboard`。
-   - 选择原因：host 的 v1 块编码器不按 caps 过滤 LOSSLESS，浏览器端已用内嵌 fzstd 实现 4 种无损模式；
-     这样避免了网关转码，保留逐块无损与“静止零发送”，网关也无需接触设备密码。代价是浏览器协议/解码复杂度上移、
-     暂不支持多观众与账号 Grant；详见 [WEB.md](WEB.md) §2.1。
-2. **实测修正**：Linux host v1 虽然 `ClientCaps` 未声明 CLIPBOARD 位，但会话中仍启动剪贴板监听并收发 `Clipboard(0x37)`；
-   隔离端到端已验证 xclip ↔ 浏览器文本双向同步。
-3. **浏览器 zstd 现状复核**：本机 Chrome 151 仍不支持 `new DecompressionStream("zstd")`（实测抛 Unsupported compression format），
-   因此使用纯 JS fzstd 0.1.1（MIT）内嵌解码，而非 WASM；对 64×64 块足够快，且无跨源隔离要求。
-4. **Linux host Unicode 注入注意点**：`KeyUnicode` 依赖临时 keycode 映射，host 在 keyup 后立即还原映射；
-   浏览器端在 down/up 之间保留 30ms，已实测 Tk Entry 可输入中文。若其他客户端也使用 KeyUnicode，需注意同样时序。
-5. **账号模式仍未接入**：当前 Web 入口使用独立密码模式 `lrc-host-web`（127.0.0.1:7810），与 yanfa2 账号面板的
-   managed host（7800）并存；目录登录/设备列表/Grant 属于后续阶段（[WEB.md](WEB.md) §6）。
-6. **验证**：`cargo test -p lrc-web`（10 项）与隔离 Xvfb + Chrome CDP 端到端（登录/错误密码/画面/鼠标/键盘/Shift/中文/剪贴板/自动重连）
-   均通过；部署态 1920×1080 只读验证 0 解码错误。截图见 `docs/images/web-login.png`、`docs/images/web-desktop-test.png`。
+部署依赖新版面板与同目录的助手、自动 P2P、支持协商的账号目录和支持 STUN 的中继服务。目录代理需放行全部五个 WebRTC 操作及长轮询。Windows 完整解压桌面包后运行根目录的 [`start-lrc-p2p.cmd`](../scripts/start-lrc-p2p.cmd)。启动器优先选择物理网卡，可能使 LRC 流量绕过 VPN。浏览器独立选路。接口清单、VPN 限制和运维步骤见 [Web 使用文档](WEB.md)。
+
+[隔离测试](../scripts/verify-web-rtc.py) 使用 Chrome、本机临时 HTTPS 目录、测试账号与 Xvfb 被控端，覆盖浏览器直连、协商失败和连接中断后回退网关、无助手时的 UDP 中继。该脚本模拟面板调度，核对画面、输入和授权回收。尚未在真实 Windows 电脑和两端实际 VPN 环境验证。此前的账号模式测试还验证了设备列表、重新选机、被控端结束及退出登录。
+
+此前的密码模式隔离测试验证了鼠标、键盘、中文输入、X11 与浏览器双向文本剪贴板及自动重连。Linux 被控端注入 `KeyUnicode` 时使用临时键位映射，网页在按下与抬起之间保留 30 ms。历史数据和复测命令见 [Web 使用文档](WEB.md)。

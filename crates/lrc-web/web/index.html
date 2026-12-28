@@ -5,59 +5,103 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="dark">
   <title>lrc Web 远程桌面</title>
-  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/style.css">
+  <link rel="icon" href="./favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./style.css">
 </head>
 <body>
   <div id="app">
     <section id="loginView" class="view login-view">
       <div class="login-card">
         <div class="brand">
-          <img class="brand-logo" src="/favicon.svg" alt="">
+          <img class="brand-logo" src="./favicon.svg" alt="">
           <div>
             <h1 id="loginTitle">lrc Web 远程桌面</h1>
-            <p class="subtitle">浏览器直连 lrc 被控端 · 零安装</p>
+            <p id="loginSubtitle" class="subtitle">通过浏览器连接远程桌面</p>
           </div>
         </div>
-        <form id="loginForm" autocomplete="off">
-          <label for="password">被控端密码</label>
+        <div id="loginModes" class="login-modes" role="group" aria-label="连接方式" hidden>
+          <button id="accountMode" type="button" aria-pressed="true">LRC 账号</button>
+          <button id="localMode" type="button" aria-pressed="false">本机密码</button>
+        </div>
+        <form id="loginForm" autocomplete="off" method="post" hidden>
+          <label id="accountLabel" for="account" hidden>LRC 账号</label>
+          <input id="account" type="text" placeholder="输入 LRC 账号" autocomplete="username" autocapitalize="none" spellcheck="false" required disabled hidden>
+          <label id="passwordLabel" for="password">被控端密码</label>
           <div class="password-row">
-            <input id="password" name="password" type="password" autocomplete="current-password" placeholder="输入 lrc-host 共享密码" required>
+            <input id="password" type="password" autocomplete="current-password" placeholder="输入 lrc-host 共享密码" required>
             <button type="button" id="togglePassword" class="ghost small">显示</button>
           </div>
           <button type="submit" id="connectBtn" class="primary">连接远程桌面</button>
           <p id="loginError" class="error" role="alert" hidden></p>
         </form>
-        <ul class="login-hints">
+        <p id="accountHint" class="login-hints" hidden>账号密码将经此网关提交给 LRC，请仅在可信网关登录。</p>
+        <ul id="localHints" class="login-hints" hidden>
           <li>画面走 lrc 原生块协议：静止零发送，文字块无损。</li>
           <li>密码只在浏览器内参与 HMAC 握手，网关不保存密码。</li>
           <li>默认仅监听 127.0.0.1；远程访问请用 SSH 隧道或 HTTPS。</li>
         </ul>
-        <div class="login-foot">lrc-web <span id="versionLabel"></span></div>
+        <div class="login-foot">
+          <label class="device-mode">设备模式
+            <select id="deviceMode" aria-label="设备模式">
+              <option id="autoDevice" value="auto">自动</option>
+              <option value="phone">手机</option>
+              <option value="tablet">平板</option>
+              <option value="mr">MR 头显</option>
+              <option value="desktop">电脑</option>
+            </select>
+          </label>
+          <span id="versionLabel"></span>
+        </div>
+      </div>
+    </section>
+
+    <section id="devicesView" class="view login-view" aria-labelledby="devicesTitle" hidden>
+      <div class="login-card devices-card">
+        <header class="device-heading">
+          <img class="brand-logo" src="./favicon.svg" alt="">
+          <div>
+            <h1 id="devicesTitle">我的电脑</h1>
+            <p id="signedInAs" class="subtitle"></p>
+          </div>
+          <button type="button" id="logoutBtn" class="toolbar-btn">退出登录</button>
+        </header>
+        <div class="device-summary">
+          <span id="deviceCount"></span>
+          <button type="button" id="refreshBtn" class="toolbar-btn">刷新</button>
+        </div>
+        <p id="deviceMessage" role="status" hidden></p>
+        <ul id="deviceList" class="device-list"></ul>
+        <p id="emptyDevices" hidden>还没有其他电脑。请在目标电脑的 LRC 面板登录同一账号并开启被控。</p>
       </div>
     </section>
 
     <section id="remoteView" class="view remote-view" hidden>
       <header class="toolbar">
         <div class="toolbar-left">
-          <img class="brand-logo small" src="/favicon.svg" alt="">
+          <img class="brand-logo small" src="./favicon.svg" alt="">
           <span id="sessionTitle" class="session-title">lrc Web 远程桌面</span>
           <span id="statusPill" class="status-pill" data-tone="idle"><i></i><span id="statusText">未连接</span></span>
         </div>
         <div class="toolbar-right">
-          <select id="displaySelect" class="toolbar-select" title="切换显示器" hidden></select>
-          <button id="clipboardSend" class="toolbar-btn" title="把本机剪贴板发送到远端（然后在远端按 Ctrl+V）">发送剪贴板</button>
-          <button id="clipboardGet" class="toolbar-btn" title="把远端剪贴板复制到本机">取回剪贴板</button>
+          <button id="zoomBtn" type="button" class="toolbar-btn" aria-pressed="false" aria-label="放大画面" title="放大画面，也可双指捏合" hidden>放大</button>
+          <button id="keyboardBtn" type="button" class="toolbar-btn" title="打开远程键盘，点击画面收起" hidden>键盘</button>
+          <button id="toolsBtn" type="button" class="toolbar-btn" aria-controls="toolsPanel" aria-expanded="false">更多</button>
+          <div id="toolsPanel" class="secondary-tools">
+            <select id="displaySelect" class="toolbar-select" title="切换显示器" aria-label="切换显示器" hidden></select>
+            <button id="clipboardSend" class="toolbar-btn" title="把本机剪贴板发送到远端（然后在远端按 Ctrl+V）">发送剪贴板</button>
+            <button id="clipboardGet" class="toolbar-btn" title="把远端剪贴板复制到本机">取回剪贴板</button>
+          </div>
           <button id="fullscreenBtn" class="toolbar-btn" title="全屏">全屏</button>
           <button id="disconnectBtn" class="toolbar-btn danger" title="断开远程桌面">断开</button>
         </div>
       </header>
       <main id="stage" class="stage">
+        <button type="button" id="toolsShade" aria-label="收起更多操作" hidden></button>
         <div id="viewport" class="viewport">
-          <canvas id="screen" width="1280" height="720"></canvas>
+          <canvas id="screen" width="1280" height="720" tabindex="-1" aria-label="远程桌面画面"></canvas>
           <canvas id="cursorLayer" width="1280" height="720"></canvas>
-          <textarea id="imeInput" class="ime-input" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="远程键盘输入"></textarea>
         </div>
+        <textarea id="imeInput" class="ime-input" tabindex="-1" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="远程键盘输入"></textarea>
         <div id="overlay" class="overlay" hidden>
           <div class="overlay-card">
             <div id="overlaySpinner" class="spinner" hidden></div>
@@ -72,8 +116,10 @@
         <div id="toast" class="toast" hidden></div>
       </main>
       <footer class="statusbar">
-        <span id="statsFps">0 FPS</span>
+        <button id="statsPath" type="button" aria-live="polite" hidden></button>
         <span id="statsRtt">RTT —</span>
+        <span id="statsFps" title="实际收到的画面帧率，静止时不发送画面">0 FPS</span>
+        <span id="statsTarget" title="向被控端请求的帧率上限" hidden></span>
         <span id="statsMode">块模式</span>
         <span id="statsBytes">0 B</span>
         <span id="statsCodec">JPEG 0 · 无损 0 · RAW 0</span>
@@ -81,6 +127,6 @@
       </footer>
     </section>
   </div>
-  <script type="module" src="/app.js"></script>
+  <script type="module" src="./app.js"></script>
 </body>
 </html>

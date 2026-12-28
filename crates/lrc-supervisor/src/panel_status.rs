@@ -1,6 +1,4 @@
 //! Shared status text for the native personal-device panels.
-use lrc_directory::display_name;
-
 use crate::personal::PersonalSnapshot;
 
 pub struct PanelStatus {
@@ -27,10 +25,7 @@ impl PanelStatus {
             format!("正在被 {name} 控制")
         } else if let Some(session) = recovering {
             let name = snapshot
-                .devices
-                .iter()
-                .find(|d| d.id == session.controller_id)
-                .map(|d| display_name(&d.id, &d.name, &snapshot.devices))
+                .controller_name(&session.controller_id)
                 .unwrap_or_else(|| "对方".into());
             format!("等待 {name} 重新连接")
         } else if snapshot.host_ready {
@@ -77,6 +72,7 @@ impl PanelStatus {
 pub fn path_name(path: &str) -> &str {
     match path {
         "direct_udp" => "UDP 直连",
+        "webrtc" => "WebRTC 直连",
         "relay_udp" => "UDP 中继",
         "tcp" | "direct_tcp" => "TCP 直连",
         "tunnel" | "tunnel_tcp" | "ssh" | "ssh_tunnel" => "SSH 隧道",
@@ -100,7 +96,7 @@ mod tests {
 
     #[test]
     fn recovering_incoming_session_can_be_ended_before_it_reports_a_path() {
-        let snapshot = PersonalSnapshot {
+        let mut snapshot = PersonalSnapshot {
             device_id: "local".into(),
             allow: true,
             sessions: vec![Session {
@@ -116,5 +112,10 @@ mod tests {
         assert_eq!(status.local, "等待 对方 重新连接");
         assert_eq!(status.paths, "传输路径　尚无活动会话");
         assert!(status.end_incoming);
+        snapshot.sessions[0].controller_id = "web-0123456789abcdef0123456789abcdef".into();
+        assert_eq!(
+            PanelStatus::new(&snapshot, None).local,
+            "等待 Web 浏览器 重新连接"
+        );
     }
 }

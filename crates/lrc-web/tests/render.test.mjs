@@ -12,11 +12,11 @@ const context = {
   drawImage: (image, x, y) => draws.push([image.name, x, y]),
 };
 function element() {
-  return { style: {}, dataset: {}, focus: noop, addEventListener: noop, getContext: () => context };
+  return { style: {}, dataset: {}, focus: noop, setAttribute: noop, addEventListener: noop, getContext: () => context };
 }
 globalThis.window = { addEventListener: noop };
 globalThis.document = { addEventListener: noop, getElementById: element, createElement: element };
-globalThis.location = { protocol: "http:", host: "localhost" };
+globalThis.location = new URL("http://localhost/");
 globalThis.fetch = async () => ({ ok: false });
 globalThis.requestAnimationFrame = noop;
 globalThis.ImageData = class {};
@@ -66,6 +66,41 @@ test("新帧更新其他块时保留异步 JPEG，更新同一区域时只绘制
   assert.equal(draws.length, 2);
 });
 
+test("连续更新 300 次同一块只启动 8 个并发解码，等候期间只保留最新任务且 ACK 不丢", async () => {
+  const queue = () => window.__lrcWeb.snapshot().jpegQueue;
+  receive(auth);
+  for (let i = 1; i <= 300; i++) receive(video(i, 0));
+  assert.equal(acks.length, 300);
+  assert.equal(pending.length, 8);
+  assert.deepEqual(queue(), { active: 8, pending: 1 });
+  await finish(0, "stale");
+  assert.equal(pending.length, 9);
+  assert.deepEqual(queue(), { active: 8, pending: 0 });
+  await finish(8, "latest");
+  for (let i = 1; i < 8; i++) await finish(i, "stale");
+  assert.deepEqual(queue(), { active: 0, pending: 0 });
+  assert.deepEqual(draws, [["latest", 0, 0]]);
+});
+
+test("RAW 覆盖、FULL 重绘和断开会清除对应的排队 JPEG", async () => {
+  const waiting = () => window.__lrcWeb.snapshot().jpegQueue.pending;
+  receive(auth);
+  for (let i = 1; i <= 8; i++) receive(video(i, 0));
+  receive(video(9, 0), video(9, 1));
+  assert.equal(waiting(), 2);
+  receive(video(10, 0, 0, CODEC.RAW));
+  assert.equal(waiting(), 1);
+  receive(video(11, 0, FRAME_FLAG.FULL, CODEC.RAW));
+  assert.equal(waiting(), 0);
+  receive(video(12, 1));
+  assert.equal(waiting(), 1);
+  window.__lrcWeb.disconnect();
+  assert.equal(waiting(), 0);
+  for (let i = 0; i < 8; i++) await finish(i, "old");
+  assert.equal(pending.length, 8);
+  assert.equal(draws.length, 0);
+});
+
 test("FULL 首片作废旧画面，同序号分片保留，断开后不再绘制", async () => {
   receive(auth, video(1, 0), video(2, 1, FRAME_FLAG.FULL));
   await finish(0, "old");
@@ -111,6 +146,17 @@ test("分片和粘包只按完成的 payload 计数，保留原始接收流量",
   parser.reset();
   assert.equal(parser.totalBytes, 0);
   assert.equal(parser.payloadBytes, 0);
+});
+
+test("大帧跨多个 WebRTC 分片，下一帧的长度头跨界仍可解析", () => {
+  const payload = Uint8Array.from({ length: 2 ** 20 - 6 }, (_, i) => i % 251);
+  const bytes = Buffer.concat([frameMessage(payload), pack(auth)]);
+  const received = [];
+  const parser = new FrameParser(frame => received.push(frame));
+  for (let i = 0; i < bytes.length; i += 16384) parser.feed(bytes.subarray(i, i + 16384));
+  assert.deepEqual(received, [payload, Uint8Array.from(auth)]);
+  assert.equal(parser.payloadBytes, payload.length + auth.length);
+  assert.throws(() => parser.feed(Uint8Array.from(u32(32 * 1024 * 1024 + 1))), /超长/);
 });
 
 test("ACK 从成功 AuthResult 开始逐条确认，重连后独立计数", () => {

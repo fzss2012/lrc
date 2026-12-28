@@ -1,0 +1,265 @@
+package main
+
+import (
+	"context"
+	"io"
+	"log"
+	"net"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/pion/ice/v4"
+	"github.com/pion/logging"
+	"github.com/pion/sdp/v3"
+	"github.com/pion/webrtc/v4"
+)
+
+func validOffer(raw string) bool {
+	var offer sdp.SessionDescription
+	if len(raw) > 16384 || offer.Unmarshal([]byte(raw)) != nil || len(offer.MediaDescriptions) != 1 {
+		return false
+	}
+	media := offer.MediaDescriptions[0]
+	m := media.MediaName
+	if m.Media != "application" || strings.Join(m.Protos, "/") != "UDP/DTLS/SCTP" ||
+		len(m.Formats) != 1 || m.Formats[0] != "webrtc-datachannel" {
+		return false
+	}
+	candidates := 0
+	for _, a := range media.Attributes {
+		if a.Key != "candidate" {
+			continue
+		}
+		c, err := ice.UnmarshalCandidate(a.Value)
+		candidates++
+		if err != nil || candidates > 64 || c.Type() == ice.CandidateTypeRelay {
+			return false
+		}
+	}
+	return true
+}
+
+func newConnection(stun string) (*webrtc.PeerConnection, error) {
+	var s webrtc.SettingEngine
+	// Never log SDP, candidate addresses or credentials from malformed offers.
+	s.LoggerFactory = &logging.DefaultLoggerFactory{Writer: io.Discard}
+	s.SetICEMulticastDNSMode(ice.MulticastDNSModeQueryOnly)
+	s.SetSTUNGatherTimeout(900 * time.Millisecond)
+	s.SetICETimeouts(3*time.Second, 3*time.Second, time.Second)
+	s.SetSCTPMaxMessageSize(chunkSize)
+	configureNetwork(&s, stun)
+	var cfg webrtc.Configuration
+	if stun != "" {
+		cfg.ICEServers = []webrtc.ICEServer{{URLs: []string{stun}}}
+	}
+	return webrtc.NewAPI(webrtc.WithSettingEngine(s)).NewPeerConnection(cfg)
+}
+
+func answer(ctx context.Context, pc *webrtc.PeerConnection, offer string) string {
+	if !validOffer(offer) {
+		return ""
+	}
+	if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: offer}); err != nil {
+		return ""
+	}
+	local, err := pc.CreateAnswer(nil)
+	if err != nil {
+		return ""
+	}
+	gathered := webrtc.GatheringCompletePromise(pc)
+	if err := pc.SetLocalDescription(local); err != nil {
+		return ""
+	}
+	select {
+	case <-ctx.Done():
+		return ""
+	case <-gathered:
+	case <-time.After(1100 * time.Millisecond):
+	}
+	if desc := pc.LocalDescription(); desc != nil && strings.Contains(desc.SDP, "a=candidate:") {
+		return desc.SDP
+	}
+	return ""
+}
+
+// Never block the Pion read loop on local TCP. It also dispatches OnClose.
+// Use a per-session bound of 64 * 16 KiB and cancel rather than silently
+// dropping bytes from the middle of a length-prefixed message.
+type browserStream struct {
+	ctx           context.Context
+	packets       chan []byte
+	current       []byte
+	authenticated atomic.Bool
+}
+
+func (in *browserStream) Read(out []byte) (int, error) {
+	if in.ctx.Err() != nil {
+		return 0, in.ctx.Err()
+	}
+	if len(in.current) == 0 {
+		select {
+		case <-in.ctx.Done():
+			return 0, in.ctx.Err()
+		case in.current = <-in.packets:
+		}
+	}
+	n := copy(out, in.current)
+	in.current = in.current[n:]
+	return n, nil
+}
+
+func (in *browserStream) push(msg webrtc.DataChannelMessage) bool {
+	if msg.IsString || len(msg.Data) == 0 || len(msg.Data) > chunkSize || !in.authenticated.Load() || in.ctx.Err() != nil {
+		return false
+	}
+	select {
+	case in.packets <- msg.Data:
+		return true
+	default:
+		return false
+	}
+}
+
+func (in *browserStream) listen(pc *webrtc.PeerConnection, cancel context.CancelFunc) <-chan *webrtc.DataChannel {
+	ready := make(chan *webrtc.DataChannel, 1)
+	var claimedChannel atomic.Bool
+	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+		if state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed {
+			cancel()
+		}
+	})
+	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
+		if !claimedChannel.CompareAndSwap(false, true) || dc.Label() != "lrc-v1" || !dc.Ordered() ||
+			dc.MaxRetransmits() != nil || dc.MaxPacketLifeTime() != nil {
+			cancel()
+			return
+		}
+		dc.OnError(func(error) { cancel() })
+		dc.OnClose(cancel)
+		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
+			if !in.push(msg) {
+				cancel()
+			}
+		})
+		dc.OnOpen(func() { ready <- dc })
+	})
+	return ready
+}
+
+func (p *peer) serve(parent context.Context, r request) {
+	ctx, cancel := context.WithCancel(parent)
+	pc, err := newConnection(p.STUN)
+	if err != nil {
+		cancel()
+		_, _ = p.post(parent, "rtcanswer", url.Values{"session": {r.Session}, "answer": {""}})
+		return
+	}
+	defer pc.Close()
+	defer cancel()
+	input := &browserStream{ctx: ctx, packets: make(chan []byte, 64)}
+	ready := input.listen(pc, cancel)
+	sdpAnswer := answer(ctx, pc, r.Offer)
+	if _, err = p.post(parent, "rtcanswer", url.Values{"session": {r.Session}, "answer": {sdpAnswer}}); err != nil || sdpAnswer == "" {
+		log.Print("WebRTC offer rejected or answer unavailable")
+		return
+	}
+	var dc *webrtc.DataChannel
+	select {
+	case dc = <-ready:
+	case <-ctx.Done():
+		return
+	case <-time.After(5 * time.Second):
+		log.Print("WebRTC direct ICE/DTLS timed out")
+		return
+	}
+	pair, err := pc.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
+	if err != nil || pair == nil || pair.Local.Typ == webrtc.ICECandidateTypeRelay || pair.Remote.Typ == webrtc.ICECandidateTypeRelay {
+		return
+	}
+	log.Printf("WebRTC direct ICE %s / %s", pair.Local.Typ, pair.Remote.Typ)
+	secret, err := p.post(ctx, "rtcclaim", url.Values{"session": {r.Session}})
+	if err != nil || !hexString(secret, 64) || ctx.Err() != nil {
+		log.Print("WebRTC claim expired or cancelled")
+		return
+	}
+	dialer := net.Dialer{Timeout: time.Second}
+	host, err := dialer.DialContext(ctx, "tcp", p.Local)
+	if err != nil {
+		log.Print("WebRTC local managed host unavailable")
+		return
+	}
+	defer host.Close()
+	stop := context.AfterFunc(ctx, func() { host.Close() })
+	defer stop()
+	status, err := authenticate(host, r.Session, secret)
+	if err != nil {
+		log.Print("WebRTC managed host did not authenticate")
+		return
+	}
+	input.authenticated.Store(true)
+	if dc.SendText(status) != nil || dc.Send(frame([]byte{4, 1, 0})) != nil {
+		return
+	}
+	log.Print("WebRTC managed session connected")
+	go func() {
+		defer cancel()
+		forwardControls(host, input)
+	}()
+	sendDesktop(ctx, dc, host)
+	log.Print("WebRTC managed session ended")
+}
+
+// Split the length-prefixed stream for SCTP. Limit queued data so the TCP
+// sender sees backpressure instead of accumulating stale video in the helper.
+func sendDesktop(ctx context.Context, dc *webrtc.DataChannel, host net.Conn) {
+	low := make(chan struct{}, 1)
+	dc.SetBufferedAmountLowThreshold(256 << 10)
+	dc.OnBufferedAmountLow(func() {
+		select {
+		case low <- struct{}{}:
+		default:
+		}
+	})
+	buf := make([]byte, chunkSize)
+	for ctx.Err() == nil {
+		// v1 sends pings every second even when the picture is static.
+		if host.SetReadDeadline(time.Now().Add(12*time.Second)) != nil {
+			return
+		}
+		n, err := readSize(host, maxPayload)
+		if err != nil {
+			return
+		}
+		le.PutUint32(buf, uint32(n))
+		offset := 4
+		for n > 0 {
+			for dc.BufferedAmount() >= 512<<10 {
+				select {
+				case <-ctx.Done():
+					return
+				case <-low:
+				case <-time.After(5 * time.Second):
+					return
+				}
+			}
+			size := min(n, chunkSize-offset)
+			if _, err := io.ReadFull(host, buf[offset:offset+size]); err != nil {
+				return
+			}
+			if dc.Send(buf[:offset+size]) != nil {
+				return
+			}
+			if offset == 4 && buf[4] == 7 { // Allow SessionEnded to arrive before closing SCTP.
+				deadline := time.Now().Add(time.Second)
+				for dc.BufferedAmount() > 0 && ctx.Err() == nil && time.Now().Before(deadline) {
+					time.Sleep(10 * time.Millisecond)
+				}
+				return
+			}
+			n -= size
+			offset = 0
+		}
+	}
+}

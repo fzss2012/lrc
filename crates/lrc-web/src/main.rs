@@ -1,14 +1,10 @@
-//! lrc-web：为 lrc-host 提供浏览器入口的轻量网关。
-//!
-//! 网关只做三件事：
-//! 1. 提供内嵌的 Web 前端静态文件；
-//! 2. 把 `/ws` 的 WebSocket 二进制消息与 lrc-host 的 TCP 连接双向转发；
-//! 3. 默认只监听 127.0.0.1，并校验 WebSocket Origin 与 Host 同源。
-//!
-//! lrc 协议的握手/鉴权/帧解码/输入编码全部在浏览器端完成（`web/lrc.js`、`web/app.js`）。
+//! 独立密码走 /ws 到固定 TCP 被控端。账号模式走 /ws/account，
+//! 网关负责目录授权与 WebRTC 信令，无法直连时接管 v1 UDP 会话。
 
+mod account;
 mod assets;
 mod http;
+mod managed;
 mod proxy;
 mod ws;
 
@@ -38,6 +34,7 @@ lrc-web — lrc Web 端远程桌面网关
 
 选项:
   --host <IP:PORT>       lrc-host 的 TCP 地址，默认 127.0.0.1:7800
+  --directory <HTTPS>    账号目录地址，默认与桌面端一致
   --listen <IP:PORT>     Web 入口监听地址，默认 127.0.0.1:8088
   --title <TEXT>         浏览器页面标题，默认 “lrc Web 远程桌面”
   --allow-origin <URL>   额外允许的 WebSocket Origin（可重复）；默认只允许与 Host 同源
@@ -46,12 +43,13 @@ lrc-web — lrc Web 端远程桌面网关
 
 安全提示:
   默认只监听本机回环地址。远程访问请通过 SSH 隧道或 HTTPS 反向代理，不要直接把
-  明文 HTTP 端口暴露到公网；登录密码即 lrc-host 的共享密码。
+  明文 HTTP 端口暴露到公网。账号登录仅允许回环或已配置的同源 HTTPS 入口。
 ";
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct Config {
     host: String,
+    directory: lrc_directory::DirectoryClient,
     listen: SocketAddr,
     title: String,
     allow_origins: Vec<String>,
@@ -60,6 +58,7 @@ struct Config {
 
 fn parse_args(argv: &[String]) -> Result<Option<Config>, String> {
     let mut host = DEFAULT_HOST.to_string();
+    let mut directory = lrc_directory::DirectoryClient::default();
     let mut listen = DEFAULT_LISTEN.to_string();
     let mut title = DEFAULT_TITLE.to_string();
     let mut allow_origins = Vec::new();
@@ -83,6 +82,10 @@ fn parse_args(argv: &[String]) -> Result<Option<Config>, String> {
         match name {
             "-h" | "--help" => return Ok(None),
             "--host" => host = value("--host")?,
+            "--directory" => {
+                directory = lrc_directory::DirectoryClient::new(&value("--directory")?)
+                    .map_err(|_| "--directory 需要 HTTPS 目录地址")?;
+            }
             "--listen" => listen = value("--listen")?,
             "--title" => title = value("--title")?,
             "--allow-origin" => allow_origins.push(value("--allow-origin")?),
@@ -110,6 +113,7 @@ fn parse_args(argv: &[String]) -> Result<Option<Config>, String> {
     }
     Ok(Some(Config {
         host,
+        directory,
         listen,
         title,
         allow_origins,
@@ -220,11 +224,12 @@ fn handle_connection(
     match path.as_str() {
         "/healthz" => http::respond_text(&mut stream, 200, "OK", "ok\n", head_only),
         "/api/info" => {
-            let body = format!(
-                "{{\"title\":\"{}\",\"version\":\"{}\",\"protocol\":\"lrc-v1-block\"}}\n",
-                json_escape(&config.title),
-                json_escape(VERSION)
-            );
+            let body = serde_json::json!({
+                "title": config.title, "version": VERSION, "protocol": "lrc-v1-block",
+                "accountEnabled": account_enabled(&request, config, stream.peer_addr()?),
+                "rtcStun": config.directory.rtc_stun(),
+            })
+            .to_string();
             http::respond(
                 &mut stream,
                 200,
@@ -235,7 +240,7 @@ fn handle_connection(
                 head_only,
             )
         }
-        "/ws" => {
+        "/ws" | "/ws/account" => {
             if method != "GET" {
                 return http::respond_text(
                     &mut stream,
@@ -302,6 +307,21 @@ fn handle_websocket(
             false,
         );
     };
+    if request.path() == "/ws/account" {
+        if !account_enabled(&request, config, stream.peer_addr()?)
+            || !same_origin(&request, &config.allow_origins)
+        {
+            return http::respond_text(
+                &mut stream,
+                403,
+                "Forbidden",
+                "需要可信的同源账号入口",
+                false,
+            );
+        }
+        ws::write_handshake(&mut stream, &key)?;
+        return account::serve(stream, request.leftover, &config.directory);
+    }
     let tcp = match connect_host(&config.host) {
         Ok(tcp) => tcp,
         Err(error) => {
@@ -376,20 +396,50 @@ fn connect_host(host: &str) -> io::Result<TcpStream> {
     Err(last.unwrap_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "连接超时")))
 }
 
-fn json_escape(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
+// 账号登录需要经过网关提交到 HTTPS 目录。拒绝公开明文入口和跨源请求，
+// 也不信任任意转发头。反向代理须保留 Host 并在服务端明确列出 HTTPS 来源。
+fn local_authority(value: &str) -> bool {
+    if let Ok(addr) = value.parse::<SocketAddr>() {
+        return addr.ip().is_loopback();
     }
-    out
+    matches!(value, "127.0.0.1" | "localhost" | "[::1]")
+        || value
+            .strip_prefix("localhost:")
+            .is_some_and(|p| p.parse::<u16>().is_ok())
+}
+
+fn trusted_https(host: &str, origins: &[String]) -> bool {
+    let expected = format!("https://{host}");
+    origins
+        .iter()
+        .any(|url| url.trim_end_matches('/').eq_ignore_ascii_case(&expected))
+}
+
+fn account_enabled(request: &http::Request, config: &Config, peer: SocketAddr) -> bool {
+    let Some(host) = request.header("host") else {
+        return false;
+    };
+    (peer.ip().is_loopback() && local_authority(&host.to_ascii_lowercase()))
+        || trusted_https(host, &config.allow_origins)
+}
+
+fn same_origin(request: &http::Request, origins: &[String]) -> bool {
+    let (Some(host), Some(origin)) = (request.header("host"), request.header("origin")) else {
+        return false;
+    };
+    if request
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("origin"))
+        .count()
+        != 2
+    {
+        return false;
+    }
+    origin.eq_ignore_ascii_case(&format!("https://{host}"))
+        || (local_authority(&host.to_ascii_lowercase())
+            && !trusted_https(host, origins)
+            && origin.eq_ignore_ascii_case(&format!("http://{host}")))
 }
 
 #[cfg(test)]
@@ -439,7 +489,49 @@ mod tests {
     }
 
     #[test]
-    fn escapes_json_strings() {
-        assert_eq!(json_escape("a\"b\\c\n"), "a\\\"b\\\\c\\n");
+    fn account_requires_trusted_same_origin() {
+        let cfg = parse_args(&args(&["--allow-origin", "https://remote.example"]))
+            .unwrap()
+            .unwrap();
+        let accepted = |host: &str, origin: &str, ip: &str| {
+            let raw =
+                format!("GET /ws/account HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n\r\n");
+            let req = http::parse_head(raw.as_bytes(), vec![]).unwrap();
+            account_enabled(&req, &cfg, ip.parse().unwrap())
+                && same_origin(&req, &cfg.allow_origins)
+        };
+        assert!(accepted(
+            "127.0.0.1:8088",
+            "http://127.0.0.1:8088",
+            "127.0.0.1:1"
+        ));
+        assert!(accepted("[::1]:8088", "http://[::1]:8088", "[::1]:1"));
+        assert!(accepted(
+            "remote.example",
+            "https://remote.example",
+            "127.0.0.1:1"
+        ));
+        assert!(!accepted(
+            "remote.example",
+            "http://remote.example",
+            "127.0.0.1:1"
+        ));
+        assert!(!accepted(
+            "unknown.example",
+            "https://unknown.example",
+            "127.0.0.1:1"
+        ));
+        assert!(!accepted(
+            "localhost:8088",
+            "http://localhost:8088",
+            "10.0.0.1:1"
+        ));
+        assert!(!accepted(
+            "localhost:8088",
+            "https://remote.example",
+            "127.0.0.1:1"
+        ));
+        assert!(!accepted("localhost:8088", "null", "127.0.0.1:1"));
+        assert!(parse_args(&args(&["--directory", "http://directory.example"])).is_err());
     }
 }

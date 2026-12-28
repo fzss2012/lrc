@@ -8,6 +8,32 @@ use crate::{account, link, Conn};
 use lrc_udp::UdpConn;
 use std::net::{SocketAddr, TcpListener};
 
+/// Mirror changes from the UDP reader to local stats and the panel. There is
+/// only one active session on each inherited host pipe.
+#[derive(Default)]
+pub struct PathStatus(std::sync::atomic::AtomicBool);
+
+impl PathStatus {
+    pub fn observe(&self, stats: &lrc_udp::UdpStats) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Some(path) = stats.reprobe_path {
+            let direct = path == link::PATH_DIRECT_UDP;
+            if self.0.load(Relaxed) != direct {
+                self.0.store(direct, Relaxed);
+                event(&format!("path {path}"));
+            }
+        }
+    }
+
+    pub fn current(&self, initial: &'static str) -> &'static str {
+        if self.0.load(std::sync::atomic::Ordering::Relaxed) {
+            link::PATH_DIRECT_UDP
+        } else {
+            initial
+        }
+    }
+}
+
 pub trait ManagedSession: Send + Sync {
     fn end_by_user(&self);
 }
@@ -215,10 +241,9 @@ pub fn managed_links(
                 _ => continue,
             };
             let path = mode.kind();
-            let destination = match mode {
-                lrc_udp::PeerMode::Direct => peer,
-                _ => relay,
-            };
+            // Preserve the signal-provided candidate for authenticated retries.
+            // An explicit relay-only host must never contact the peer directly.
+            let destination = if punch_timeout.is_zero() { relay } else { peer };
             let Ok(conn) = UdpConn::new(host.take_socket(), destination, mode) else {
                 continue;
             };

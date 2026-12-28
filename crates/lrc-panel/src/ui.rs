@@ -697,10 +697,7 @@ fn refresh(hwnd: HWND) {
             .find(|s| s.target_id == snapshot.device_id && s.phase == "recovering")
         {
             let name = snapshot
-                .devices
-                .iter()
-                .find(|d| d.id == session.controller_id)
-                .map(|d| display_name(&d.id, &d.name, &snapshot.devices))
+                .controller_name(&session.controller_id)
                 .unwrap_or_else(|| "对方".into());
             format!("等待{name}重新连接")
         } else if snapshot.host_ready {

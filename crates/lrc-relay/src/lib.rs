@@ -32,8 +32,14 @@
 //! 收到对端包后再补发探测，供尚在等待的对端确认直连；`punch()` 超时则返回 `PunchResult::Failed`，
 //! 调用方改用 relay 模式。
 //!
+//! Linux 与 Windows 端点可以设置 `LRC_UDP_INTERFACE=signal`，
+//! 让该会话的 UDP 探测和数据使用信令路由的出口网卡。也可指定网卡名称
+//! （Windows 网络连接别名）或 `index:数字`。未设置或 `off` 时沿用系统路由。
+//! 仅影响 IPv4 会话 socket。配置失败或信令无响应时回退到系统路由。
+//!
 //! 由 windows-gfx 实现。
 
+mod egress;
 pub mod server;
 
 use std::fmt;
@@ -382,21 +388,23 @@ impl HostSession {
         }
         .encode();
         let mut buf = vec![0u8; 2048];
-        for _ in 0..REGISTER_TRIES {
-            sock.send_to(&pkt, relay)
+        let mut signal = egress::Signaling::new(&sock, relay);
+        for attempt in 0..REGISTER_TRIES {
+            let timeout = signal
+                .send(&pkt, attempt)
                 .map_err(|e| RelayError::Io(format!("send REGISTER: {e}")))?;
-            let deadline = Instant::now() + REGISTER_TIMEOUT;
+            let deadline = Instant::now() + timeout;
             while Instant::now() < deadline {
-                if let Some((msg, _from)) = recv_msg(&sock, &mut buf)? {
-                    if let RelayMsg::RegisterOk { room: r, tag } = msg {
-                        if r == room {
-                            return Ok(Self {
-                                sock,
-                                relay,
-                                room,
-                                tag,
-                            });
-                        }
+                if let Some((RelayMsg::RegisterOk { room: r, tag }, from)) =
+                    recv_msg(&sock, &mut buf)?
+                {
+                    if from == relay && r == room {
+                        return Ok(Self {
+                            sock,
+                            relay,
+                            room,
+                            tag,
+                        });
                     }
                 }
             }
@@ -482,12 +490,13 @@ impl HostSession {
             }
             // 只窥探、不取走：relay 转发来的数据必须留给随后的 UdpConn。
             match self.sock.peek_from(&mut head) {
-                Ok((n, _)) if n > 0 && head[0] == T_RELAY_IN => {
+                Ok((n, from)) if from == self.relay && n > 0 && head[0] == T_RELAY_IN => {
                     return Ok(PeerWait::RelayData);
                 }
                 // 其它都是控制包（PEER_WANTS 等）：取走并处理
                 Ok((n, _)) if n > 0 => match recv_msg(&self.sock, &mut buf)? {
-                    Some((RelayMsg::PeerWants { room, client }, _from)) if room == self.room => {
+                    Some((RelayMsg::PeerWants { room, client }, from))
+                        if from == self.relay && room == self.room => {
                         return Ok(PeerWait::Peer(client));
                     }
                     Some(_) => {}
@@ -537,15 +546,20 @@ impl ClientSession {
         let sock = bind_socket(bind)?;
         let pkt = RelayMsg::Connect { room }.encode();
         let mut buf = vec![0u8; 2048];
-        for _ in 0..REGISTER_TRIES {
+        let mut signal = egress::Signaling::new(&sock, relay);
+        for attempt in 0..REGISTER_TRIES {
             if Instant::now() >= until {
                 break;
             }
-            sock.send_to(&pkt, relay)
+            let timeout = signal
+                .send(&pkt, attempt)
                 .map_err(|e| RelayError::Io(format!("send CONNECT: {e}")))?;
-            let deadline = until.min(Instant::now() + REGISTER_TIMEOUT);
+            let deadline = until.min(Instant::now() + timeout);
             while Instant::now() < deadline {
-                if let Some((msg, _from)) = recv_msg(&sock, &mut buf)? {
+                if let Some((msg, from)) = recv_msg(&sock, &mut buf)? {
+                    if from != relay {
+                        continue;
+                    }
                     match msg {
                         RelayMsg::ConnectOk {
                             room: r,

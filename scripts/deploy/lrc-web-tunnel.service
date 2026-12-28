@@ -1,0 +1,13 @@
+[Unit]
+Description=LRC Web portal tunnel (VPS loopback 39090 to local 8088)
+Wants=network-online.target lrc-web.service
+After=network-online.target lrc-web.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ssh -NT -F %h/.ssh/lrc-ssh-config -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ExitOnForwardFailure=yes -R 127.0.0.1:39090:127.0.0.1:8088 lrc-vps
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

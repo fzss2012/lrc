@@ -44,7 +44,7 @@
 | `lrc-bench` | 离线带宽基准（真实桌面帧 + 五种场景） |
 | `lrc-video` | （M2）NVENC 视频通道 |
 | `lrc-panel-linux` | Linux（X11）图形控制面板（对应 Windows `lrc-panel`）：进程内跑监督器，管理被控端/远程视口 |
-| `lrc-web` | Web 端远程桌面网关：内嵌浏览器前端 + WebSocket↔lrc-host 二进制桥（见 `docs/WEB.md`） |
+| `lrc-web` | [浏览器远程桌面](docs/WEB.md)，支持 LRC 账号选设备与本机共享密码两种入口 |
 
 线格式与行为契约见 [spec/PROTOCOL.md](spec/PROTOCOL.md)，能力协商见 [spec/CAPABILITIES.md](spec/CAPABILITIES.md)，
 工程规范见 [spec/DEVELOPMENT-GUIDE.md](spec/DEVELOPMENT-GUIDE.md)，长期路线见 [docs/PLATFORM-ROADMAP.md](docs/PLATFORM-ROADMAP.md)，
@@ -52,7 +52,7 @@
 **Linux（X11）被控端/控制端/图形控制面板见 `docs/LINUX.md`**（面板见其中「控制面板（lrc-panel-linux）」一节），
 **yanfa2 运维见 `docs/YANFA2.md`**，
 **VPS 部署（lrc-relay）见 `docs/VPS-DEPLOY.md`**（含本次腾讯云部署的真实记录与排障清单），
-**Web 端远程桌面见 `docs/WEB.md`**（浏览器直连 lrc-host，含 yanfa2 部署、安全边界与限制；技术调研见 `docs/WEB-REMOTE-SURVEY.md`）。
+[Web 使用与部署](docs/WEB.md) 包含两种登录方式、yanfa2 部署与信任边界。另见 [Web 技术调研](docs/WEB-REMOTE-SURVEY.md)。
 
 ## 快速开始
 
@@ -86,20 +86,16 @@ target/release/lrc-panel-linux
 
 ### Web 端（浏览器远程桌面）
 
-浏览器打开即用，不需要安装主控端。独立密码模式 host + `lrc-web` 网关（默认只监听回环）：
+目标电脑先在 LRC 面板登录并开启「允许本机被控」。在运行网关的机器上执行
 
 ```bash
-cargo build --release -p lrc-linux --bin lrc-host-linux
-cargo build --release -p lrc-web
-# 被控端（示例：X11 :1，仅推 DP-1，仅 TCP；密码也可用 LRC_PASSWORD 环境变量）
-./target/release/lrc-host-linux --listen 127.0.0.1:7810 --display :1 --monitor DP-1 --video off --p2p off --password 请换成强密码
-# 网关（另开终端）
-./target/release/lrc-web --host 127.0.0.1:7810 --listen 127.0.0.1:8088
-# 浏览器打开 http://127.0.0.1:8088/
+cargo build --release --locked -p lrc-web
+./target/release/lrc-web --listen 127.0.0.1:8088 --host 127.0.0.1:7810
 ```
 
-功能：v1 块模式（无损/JPEG/RAW 逐块解码、静止零发送）、光标、键鼠/滚轮/触摸、中文 IME（KeyUnicode）、文本剪贴板、多屏切换、全屏、断线自动重连。
-限制：仅密码模式与 v1 块模式，暂不支持账号目录、v2 视频/音频与文件传输；远程访问请走 SSH 隧道或 HTTPS 反代。详见 [docs/WEB.md](docs/WEB.md)。
+打开 <http://127.0.0.1:8088/>，默认选「LRC 账号」。登录同一账号，在「我的电脑」中选择可用设备。网关经 HTTPS 访问账号目录。目标面板旁安装 [WebRTC 助手](apps/lrc-webrtc/README.md) 并启用自动 P2P 后，浏览器优先直连目标。直连失败时由网关先尝试 UDP 直连，最后才走 UDP 中继。仅在可信网关登录，网关会接收登录密码。
+
+「本机密码」连接 `--host` 指定的独立密码模式被控端，示例用 `7810`。使用账号时无需启动此被控端。两种方式都使用 v1 块画面，支持键鼠、中文输入、文本剪贴板和多屏切换，暂不支持视频编码、音频或文件传输。远程访问网关请用 SSH 转发或明确配置的同源 HTTPS。网关到被控端的媒体仍为明文，详见 [Web 部署与限制](docs/WEB.md)。
 
 ## 验收脚本
 

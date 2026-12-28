@@ -52,6 +52,34 @@ pub fn verify(
         .is_ok()
 }
 
+/// Arm background UDP checks only after the managed handshake succeeds.
+/// Keys are direction-specific, scoped to this signed session and both nonces.
+pub fn enable_reprobe(
+    reader: &crate::link::LinkReader,
+    secret: &str,
+    role: Role,
+    client: ClientHello,
+    server: ServerHello,
+    route: SessionRoute,
+) {
+    let crate::link::LinkReader::Udp(conn) = reader else { return };
+    if route != SessionRoute::RelayUdp {
+        return;
+    }
+    conn.confirm_peer();
+    let key = |direction: Role| -> [u8; 32] {
+        let mut mac = transcript(secret, direction, client, server, route);
+        mac.update(b"LRC/session/path-check/v1");
+        mac.finalize().into_bytes().into()
+    };
+    let host = key(Role::Host);
+    let controller = key(Role::Controller);
+    match role {
+        Role::Host => conn.enable_reprobe(host, controller),
+        Role::Controller => conn.enable_reprobe(controller, host),
+    }
+}
+
 pub fn parse_id(text: &str) -> Option<[u8; 16]> {
     if text.len() != 32 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;

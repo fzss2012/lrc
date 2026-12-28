@@ -807,6 +807,9 @@ impl Shared {
     }
 
     pub fn set_udp_stats(&self, stats: UdpStats) {
+        if let Some(path) = stats.reprobe_path {
+            self.set_link_path(path);
+        }
         *lock_or_recover(&self.udp) = Some(stats);
     }
 

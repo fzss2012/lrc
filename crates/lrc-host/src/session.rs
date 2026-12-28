@@ -138,6 +138,7 @@ pub(crate) struct Shared {
     /// 最近一次收到 ack 的时刻（会话内毫秒）
     last_ack_ms: AtomicU64,
     /// UDP 路径的 RTT（毫秒 ×10，避免浮点原子；TCP 路径恒 0）
+    path_status: lrc_transport::managed::PathStatus,
     udp_rtt_x10: AtomicU32,
     /// UDP 路径的丢包（千分比）
     udp_loss_permille: AtomicU32,
@@ -201,6 +202,7 @@ impl Shared {
             last_sent_seq: AtomicU32::new(0),
             rtt_ms: AtomicU32::new(0),
             last_ack_ms: AtomicU64::new(0),
+            path_status: Default::default(),
             udp_rtt_x10: AtomicU32::new(0),
             udp_loss_permille: AtomicU32::new(0),
             request_full: AtomicBool::new(false),
@@ -369,6 +371,7 @@ impl Shared {
 
     /// 接收线程把 UDP 链路的 RTT/丢包发布出来（TCP 路径不会调用）。
     fn set_udp_stats(&self, st: UdpStats) {
+        self.path_status.observe(&st);
         let rtt = if st.rtt_ms.is_finite() && st.rtt_ms > 0.0 {
             (st.rtt_ms * 10.0).min(60_000.0) as u32
         } else {
@@ -1976,6 +1979,9 @@ fn await_auth(
         return Err(Reject::BadPassword);
     }
     reader.confirm_udp_peer();
+    if let Some(key) = secret {
+        account::enable_reprobe(reader, key, Role::Host, client, server, route);
+    }
     auth::note_auth_success();
     Ok(())
 }
@@ -3337,7 +3343,7 @@ fn capture_loop(
 
         let video_now = pipeline.as_ref().map(|p| p.counters()).unwrap_or_default();
         let path_line = stats::PathLine {
-            path,
+            path: shared.path_status.current(path),
             rtt_ms: shared.udp_rtt_ms(),
             loss_permille: shared.udp_loss_permille(),
             integrity: integrity.label(),
@@ -4444,7 +4450,7 @@ fn capture_loop(
         );
     }
     let final_path = stats::PathLine {
-        path,
+        path: shared.path_status.current(path),
         rtt_ms: shared.udp_rtt_ms(),
         loss_permille: shared.udp_loss_permille(),
         integrity: integrity.label(),

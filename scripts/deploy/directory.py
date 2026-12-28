@@ -6,11 +6,13 @@ import getpass
 import hashlib
 import hmac
 import ipaddress
+import json
 import os
 from pathlib import Path
 import re
 import secrets
 import sqlite3
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qsl, quote
@@ -18,6 +20,11 @@ from urllib.parse import parse_qsl, quote
 
 WINDOW = 30
 MAX_BODY = 16_384
+RTC_WAIT = 18
+RTC_ANSWER = 2.8
+RTC_WINDOW = 9
+RTC_LIMIT = 128
+RTC_ACTIONS = {"rtcwait", "rtcoffer", "rtcanswer", "rtcclaim", "rtcfallback"}
 TRANSPORT_PATHS = {"direct_udp", "relay_udp", "tcp", "ssh_tunnel"}
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS account (
@@ -37,6 +44,10 @@ CREATE TABLE IF NOT EXISTS session (
     FOREIGN KEY (owner, controller) REFERENCES device(owner, id),
     FOREIGN KEY (owner, target) REFERENCES device(owner, id)
 );
+CREATE TABLE IF NOT EXISTS rtc (
+    session_id TEXT PRIMARY KEY REFERENCES session(id) ON DELETE CASCADE,
+    state TEXT NOT NULL, deadline INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value BLOB NOT NULL);
 """
 
@@ -49,6 +60,11 @@ class Refusal(Exception):
 
 def row(*values):
     return "\t".join(quote(str(value), safe="") for value in values)
+
+
+def is_web_controller(device_id):
+    # Reserved by lrc-web. Device names are user-editable and may be identical.
+    return re.fullmatch(r"web-[0-9a-f]{32}", device_id) is not None
 
 
 def validate_name(value):
@@ -86,11 +102,63 @@ def usable_endpoint(address, signal):
         return ""
 
 
+class RtcSignals:
+    """SDP lives only in the two pending HTTP requests. Never wait with SQLite locked."""
+
+    def __init__(self):
+        self.changed = threading.Condition()
+        self.polls = {}    # authenticated target token hash -> (session, SDP offer)
+        self.answers = {}  # session -> SDP answer, or empty for declined/cancelled
+
+    def wait(self, target):
+        with self.changed:
+            if target in self.polls or len(self.polls) >= RTC_LIMIT:
+                raise Refusal(409, "已有等待中的直连请求或等待队列已满")
+            self.polls[target] = None
+            self.changed.notify_all()
+            try:
+                self.changed.wait_for(lambda: self.polls[target] is not None, RTC_WAIT)
+            finally:
+                offer = self.polls.pop(target)
+            return offer
+
+    def offer(self, target, sid, sdp):
+        with self.changed:
+            # Cover the brief gap between consecutive long polls.
+            if not self.changed.wait_for(lambda: self.polls.get(target, False) is None, 0.2):
+                return ""
+            if len(self.answers) >= RTC_LIMIT:
+                return ""
+            self.answers[sid] = None
+            self.polls[target] = (sid, sdp)
+            self.changed.notify_all()
+            try:
+                self.changed.wait_for(lambda: self.answers[sid] is not None, RTC_ANSWER)
+            finally:
+                answer = self.answers.pop(sid)
+            return answer or ""
+
+    def answer(self, sid, sdp):
+        with self.changed:
+            if sid not in self.answers or self.answers[sid] is not None:
+                return False
+            self.answers[sid] = sdp
+            self.changed.notify_all()
+            return True
+
+
+def validate_sdp(value):
+    if len(value.encode()) > 12_288 or "\0" in value:
+        raise Refusal(400, "直连协商数据无效")
+    return value
+
+
 class Directory:
     def __init__(self, path, signal, clock=time.time):
         self.path = path
         self.signal = signal
         self.clock = clock
+        self.rtc = RtcSignals()
         with self.connection() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
@@ -120,18 +188,36 @@ class Directory:
                 salt=excluded.salt, verifier=excluded.verifier""", (name, salt, digest))
             db.execute("UPDATE device SET token_hash=NULL, online=0 WHERE owner=?", (name,))
             db.execute("DELETE FROM session WHERE owner=?", (name,))
+            self.prune_web_logins(db, name, int(self.clock()))
 
     @staticmethod
     def stop_sessions(db, owner, device_id):
         db.execute("DELETE FROM session WHERE owner=? AND (target=? OR controller=?)",
                    (owner, device_id, device_id))
 
+    def prune_web_logins(self, db, owner, now):
+        # Web logins use device rows for authentication and the session foreign key.
+        # An issued grant may still be in use after a directory outage. Only the
+        # target's heartbeat can confirm whether that transport survived.
+        stale = db.execute("""SELECT id FROM device AS d
+            WHERE owner=? AND id GLOB 'web-*' AND (online=0 OR last_seen<=?)
+            AND NOT EXISTS (SELECT 1 FROM session AS s WHERE s.owner=d.owner
+                AND (s.controller=d.id OR s.target=d.id)
+                AND (s.issued=1 OR s.deadline IS NULL OR s.deadline>?))""",
+                           (owner, now - WINDOW, now)).fetchall()
+        for device in stale:
+            if is_web_controller(device["id"]):
+                self.stop_sessions(db, owner, device["id"])
+                db.execute("DELETE FROM device WHERE owner=? AND id=?", (owner, device["id"]))
+
     def revoke(self, owner, device_id):
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             self.stop_sessions(db, owner, device_id)
-            return db.execute("UPDATE device SET token_hash=NULL, online=0 WHERE owner=? AND id=?",
-                              (owner, device_id)).rowcount == 1
+            changed = db.execute("UPDATE device SET token_hash=NULL, online=0 WHERE owner=? AND id=?",
+                                 (owner, device_id)).rowcount
+            self.prune_web_logins(db, owner, int(self.clock()))
+            return changed == 1
 
     def login(self, db, fields, now):
         owner = validate_name(fields["account"])
@@ -150,6 +236,7 @@ class Directory:
         db.execute("BEGIN IMMEDIATE")
         if not db.execute("SELECT 1 FROM account WHERE name=? AND verifier=?", (owner, digest)).fetchone():
             raise Refusal(401, "账号或密码错误")
+        self.prune_web_logins(db, owner, now)
         token = secrets.token_hex(32)
         token_hash = hashlib.sha256(token.encode()).digest()
         existing = db.execute("SELECT room FROM device WHERE owner=? AND id=?", (owner, device_id)).fetchone()
@@ -183,6 +270,8 @@ class Directory:
             AND (deadline IS NULL OR deadline>?)""", (owner, now)).fetchall()
         busy = {s["target"] for s in sessions}
         for d in db.execute("SELECT * FROM device WHERE owner=? ORDER BY name,id", (owner,)):
+            if is_web_controller(d["id"]):
+                continue
             lines.append(row("device", d["id"], d["name"], self.status(d, d["id"] in busy, now),
                              d["last_seen"], d["room"]))
         for s in sessions:
@@ -195,6 +284,8 @@ class Directory:
         allow, ready = fields["allow"], fields["ready"]
         if allow not in ("0", "1") or ready not in ("0", "1"):
             raise Refusal(400, "无效的设备状态")
+        if is_web_controller(identity) and (allow != "0" or ready != "0"):
+            raise Refusal(403, "浏览器仅可作为控制端")
         db.execute("""UPDATE device SET online=1, last_seen=?, allow=?, ready=?, tcp=?, tunnel=?
             WHERE owner=? AND id=?""", (now, allow, ready, usable_endpoint(fields.get("tcp"), self.signal),
             usable_endpoint(fields.get("tunnel"), self.signal), owner, identity))
@@ -202,8 +293,8 @@ class Directory:
             db.execute("DELETE FROM session WHERE owner=? AND target=?", (owner, identity))
         else:
             active = fields.get("active_session", "")
-            path = fields.get("active_path", "")
-            if active and path in TRANSPORT_PATHS:
+            path = self.active_path(db, active, fields.get("active_path", ""))
+            if active and path:
                 # The authenticated target can attest that a transport stayed live
                 # through a directory outage after its grant lookup. Cancellation
                 # deletes the record and a newer allocation replaces an expired one.
@@ -215,10 +306,24 @@ class Directory:
             db.execute("""UPDATE session SET phase='recovering', deadline=? WHERE owner=? AND target=?
                 AND phase='active' AND id!=?""", (deadline, owner, identity, active))
             db.execute("DELETE FROM session WHERE owner=? AND target=? AND deadline<=?", (owner, identity, now))
+        self.prune_web_logins(db, owner, now)
         return self.snapshot(db, owner, identity, now)
 
+    @staticmethod
+    def active_path(db, sid, path):
+        # The WebRTC helper terminates the DataChannel on the target and speaks
+        # managed TCP to its own host. Ignore late TCP reports after fallback.
+        if path in ("tcp", "webrtc"):
+            rtc = db.execute("SELECT state FROM rtc WHERE session_id=?", (sid,)).fetchone()
+            if rtc:
+                return "webrtc" if rtc["state"] == "claimed" else None
+        return path if path in TRANSPORT_PATHS else None
+
+    def session_secret(self, sid):
+        return hmac.new(self.key, sid.encode(), hashlib.sha256).hexdigest()
+
     def grant(self, session, target, now):
-        secret = hmac.new(self.key, session["id"].encode(), hashlib.sha256).hexdigest()
+        secret = self.session_secret(session["id"])
         ttl = session["deadline"] - now if session["deadline"] is not None else WINDOW
         return row(session["id"], secret, session["controller"], target["id"], target["name"],
                    self.signal, target["room"], target["tcp"], target["tunnel"], ttl)
@@ -226,7 +331,7 @@ class Directory:
     def allocate(self, db, actor, target_id, now):
         owner = actor["owner"]
         target = db.execute("SELECT * FROM device WHERE owner=? AND id=?", (owner, target_id)).fetchone()
-        if not target or target_id == actor["id"]:
+        if not target or target_id == actor["id"] or is_web_controller(target_id):
             raise Refusal(404, "目标设备不可用")
         db.execute("DELETE FROM session WHERE owner=? AND target=? AND deadline<=?", (owner, target_id, now))
         busy = db.execute("SELECT 1 FROM session WHERE owner=? AND target=?", (owner, target_id)).fetchone()
@@ -239,16 +344,96 @@ class Directory:
             VALUES (?,?,?,?,'pending',?)""", (sid, owner, actor["id"], target_id, now + WINDOW))
         return self.grant(db.execute("SELECT * FROM session WHERE id=?", (sid,)).fetchone(), target, now)
 
-    def dispatch(self, action, fields):
-        now = int(self.clock())
+    @contextlib.contextmanager
+    def authenticated(self, token_hash):
         with self.connection() as db:
-            if action == "login":
-                return self.login(db, fields, now)
             db.execute("BEGIN IMMEDIATE")
-            token_hash = hashlib.sha256(fields["token"].encode()).digest()
             actor = db.execute("SELECT * FROM device WHERE token_hash=?", (token_hash,)).fetchone()
             if not actor:
                 raise Refusal(401, "本机登录已失效")
+            yield db, actor, int(self.clock())
+
+    @contextlib.contextmanager
+    def rtc_session(self, token_hash, sid, controller, fallback=False):
+        with self.authenticated(token_hash) as (db, actor, now):
+            session = db.execute("""SELECT s.*, r.state AS rtc_state, r.deadline AS rtc_deadline
+                FROM session AS s LEFT JOIN rtc AS r ON s.id=r.session_id
+                WHERE s.owner=? AND s.id=?""", (actor["owner"], sid)).fetchone()
+            if not session or (session["deadline"] is not None and session["deadline"] <= now):
+                raise Refusal(410, "会话已结束或授权已到期")
+            if (not is_web_controller(session["controller"]) or
+                    actor["id"] != session["controller" if controller else "target"]):
+                raise Refusal(403, "无权操作此直连会话")
+            if not fallback:
+                if not controller and self.status(actor, False, now) != "available":
+                    raise Refusal(409, "被控设备未就绪")
+                if session["phase"] != "pending" or session["issued"]:
+                    raise Refusal(409, "会话已在使用中")
+                if session["rtc_deadline"] is not None and session["rtc_deadline"] <= now:
+                    raise Refusal(410, "直连协商已过期")
+            yield db, session, now
+
+    def rtc_signal(self, action, token_hash, fields):
+        if action == "rtcwait":
+            with self.authenticated(token_hash) as (_, actor, now):
+                if is_web_controller(actor["id"]) or self.status(actor, False, now) != "available":
+                    raise Refusal(409, "未开启被控或设备未就绪")
+            offer = self.rtc.wait(token_hash)
+            if not offer:
+                return ""
+            sid, sdp = offer
+            # Recheck the token and consent after every potentially blocking wait.
+            with self.rtc_session(token_hash, sid, False) as (_, session, _):
+                if session["rtc_state"] != "offering":
+                    return ""
+                return json.dumps({"session": sid, "offer": sdp})
+
+        sid = fields["session"]
+        controller = action in ("rtcoffer", "rtcfallback")
+        with self.rtc_session(token_hash, sid, controller, action == "rtcfallback") as (db, session, now):
+            state = session["rtc_state"]
+            if action == "rtcfallback":
+                # Serialize against claim. A fallback is final even if the host
+                # is still reporting the previous transport as active.
+                db.execute("""INSERT INTO rtc VALUES(?, 'fallback', ?)
+                    ON CONFLICT(session_id) DO UPDATE SET state='fallback'""", (sid, now))
+                self.rtc.answer(sid, "")
+                # The managed host accepts one connection at a time. Its UDP
+                # worker can still answer probes before it can accept a hello.
+                return "draining" if session["phase"] == "active" and session["path"] == "webrtc" else ""
+            if action == "rtcclaim" and state == "answered":
+                # Only give the local helper the secret. The managed host must
+                # still fetch 'incoming' and complete its normal mutual proof.
+                db.execute("UPDATE rtc SET state='claimed' WHERE session_id=?", (sid,))
+                return self.session_secret(sid)
+            if action == "rtcanswer" and state == "offering":
+                if self.rtc.answer(sid, validate_sdp(fields["answer"])):
+                    return ""
+            if action != "rtcoffer" or state is not None:
+                raise Refusal(409, "直连协商状态无效")
+            target = db.execute("SELECT * FROM device WHERE owner=? AND id=?",
+                                (session["owner"], session["target"])).fetchone()
+            if self.status(target, False, now) != "available":
+                raise Refusal(409, "被控设备未就绪")
+            offer = validate_sdp(fields["offer"])
+            db.execute("INSERT INTO rtc VALUES(?, 'offering', ?)", (sid, now + RTC_WINDOW))
+
+        answer = self.rtc.offer(target["token_hash"], sid, offer) if offer else ""
+        with self.rtc_session(token_hash, sid, True) as (db, session, _):
+            if session["rtc_state"] != "offering":
+                return ""
+            db.execute("UPDATE rtc SET state=? WHERE session_id=?",
+                       ("answered" if answer else "fallback", sid))
+            return answer
+
+    def dispatch(self, action, fields):
+        if action == "login":
+            with self.connection() as db:
+                return self.login(db, fields, int(self.clock()))
+        token_hash = hashlib.sha256(fields["token"].encode()).digest()
+        if action in RTC_ACTIONS:
+            return self.rtc_signal(action, token_hash, fields)
+        with self.authenticated(token_hash) as (db, actor, now):
             owner, identity = actor["owner"], actor["id"]
             if action == "heartbeat":
                 return self.heartbeat(db, actor, fields, now)
@@ -260,6 +445,7 @@ class Directory:
                 db.execute("UPDATE device SET online=0,last_seen=? WHERE owner=? AND id=?", (now, owner, identity))
                 if action == "logout":
                     db.execute("UPDATE device SET token_hash=NULL WHERE owner=? AND id=?", (owner, identity))
+                self.prune_web_logins(db, owner, now)
             elif action == "allocate":
                 return self.allocate(db, actor, fields["target"], now)
             elif action in ("incoming", "active", "disconnected", "end"):
@@ -280,10 +466,11 @@ class Directory:
                     db.execute("UPDATE session SET issued=1 WHERE id=?", (sid,))
                     return self.grant(session, actor, now)
                 elif action == "active":
-                    if not actor["allow"] or not session["issued"] or fields["path"] not in TRANSPORT_PATHS:
+                    path = self.active_path(db, sid, fields["path"])
+                    if not actor["allow"] or not session["issued"] or not path:
                         raise Refusal(409, "画面传输不可用")
                     db.execute("UPDATE session SET phase='active',path=?,deadline=NULL WHERE id=?",
-                               (fields["path"], sid))
+                               (path, sid))
                 elif action == "disconnected":
                     db.execute("""UPDATE session SET phase='recovering', deadline=?
                         WHERE id=? AND phase='active'""", (now + WINDOW, sid))

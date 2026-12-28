@@ -444,7 +444,7 @@ export function decodeWindowList(payload) {
   return windows;
 }
 
-/// 把 WebSocket 二进制流切回 lrc 的长度前缀消息。
+/// WebSocket 和 WebRTC 共用长度前缀；整帧可能跨很多个 16 KiB 数据通道分片。
 export class FrameParser {
   constructor(onMessage, maxPayload = 32 * 1024 * 1024) {
     this.onMessage = onMessage;
@@ -453,38 +453,37 @@ export class FrameParser {
   }
   feed(chunk) {
     this.totalBytes += chunk.length;
-    if (this.buffer.length === 0) {
-      this.buffer = chunk;
-    } else {
-      const merged = new Uint8Array(this.buffer.length + chunk.length);
-      merged.set(this.buffer);
-      merged.set(chunk, this.buffer.length);
-      this.buffer = merged;
-    }
     let offset = 0;
-    while (this.buffer.length - offset >= 4) {
-      const length =
-        (this.buffer[offset] |
-          (this.buffer[offset + 1] << 8) |
-          (this.buffer[offset + 2] << 16) |
-          (this.buffer[offset + 3] << 24)) >>>
-        0;
-      if (length > this.maxPayload) {
-        throw new Error(`收到超长 lrc 消息：${length} 字节`);
+    while (offset < chunk.length) {
+      if (!this.payload) {
+        const count = Math.min(4 - this.used, chunk.length - offset);
+        this.header.set(chunk.subarray(offset, offset + count), this.used);
+        this.used += count;
+        offset += count;
+        if (this.used < 4) return;
+        const length = new DataView(this.header.buffer).getUint32(0, true);
+        if (length > this.maxPayload) throw new Error(`收到超长 lrc 消息：${length} 字节`);
+        // 按帧分配，避免收到每块分片时复制之前的全部画面数据。
+        this.payload = new Uint8Array(length);
+        this.used = 0;
       }
-      if (this.buffer.length - offset < 4 + length) break;
-      const payload = this.buffer.slice(offset + 4, offset + 4 + length);
-      offset += 4 + length;
-      // 同一 WebSocket 消息可能包含多条 lrc 消息，ACK 只确认当前已解出的 payload。
-      this.payloadBytes += length;
+      const payload = this.payload;
+      const count = Math.min(payload.length - this.used, chunk.length - offset);
+      payload.set(chunk.subarray(offset, offset + count), this.used);
+      this.used += count;
+      offset += count;
+      if (this.used < payload.length) return;
+      this.payload = null;
+      this.used = 0;
+      // ACK 只确认当前已解出的 payload。
+      this.payloadBytes += payload.length;
       this.onMessage(payload);
-    }
-    if (offset > 0) {
-      this.buffer = this.buffer.slice(offset);
     }
   }
   reset() {
-    this.buffer = new Uint8Array(0);
+    this.header = new Uint8Array(4);
+    this.payload = null;
+    this.used = 0;
     this.totalBytes = 0;
     this.payloadBytes = 0;
   }

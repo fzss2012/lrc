@@ -1,67 +1,115 @@
-# lrc Web 端远程桌面（lrc-web）
+# LRC 浏览器远程桌面
 
-> 状态：2026-12-17。本文描述 **Web 端远程桌面** 的实现、使用、部署与验收；
-> 浏览器接入技术选型与外部方案对比见 [WEB-REMOTE-SURVEY.md](WEB-REMOTE-SURVEY.md)。
-> 协议本身未改动，仍以 [spec/PROTOCOL.md](../spec/PROTOCOL.md) 与 [spec/CAPABILITIES.md](../spec/CAPABILITIES.md) 为准。
+外网访问时，登录[门户](https://118.24.79.47/portal)，在「公司」分组选择「LRC Web 远程桌面」，或[直接打开 LRC Web](https://118.24.79.47/lrc/)。门户登录后仍需使用下列一种方式连接。在运行 `lrc-web` 的电脑上也可打开 <http://127.0.0.1:8088/>。新部署见第 2 节。
 
-![登录页](images/web-login.png)
+| 连接方式 | 何时使用 | 认证与链路 |
+|---|---|---|
+| **LRC 账号**（默认） | 从「我的电脑」选择同一账号下允许被控的电脑 | 网关申请短期授权，依次尝试 WebRTC 浏览器直连、网关 UDP 直连、UDP 中继 |
+| **本机密码** | 连接网关管理员指定的独立被控端 | `/ws` → 固定 TCP 上游 `--host`，浏览器用共享密码完成 HMAC 握手 |
 
-![浏览器远程桌面（隔离测试）](images/web-desktop-test.png)
+**账号密码会发送给当前 Web 网关。** 只在可信网关登录。账号入口限回环或明确配置的同源 HTTPS。WebRTC 直连时，浏览器与被控端助手之间的画面和输入由 DTLS 加密。若自动回退，网关到被控端的 UDP 流量为明文。部署前请阅读第 4 节的信任边界。
 
-## 1. 一页结论
+## 1. 登录和连接
 
-- 打开浏览器即可远控 lrc 被控端，无需安装客户端；复用现有 `lrc-host`，不改 host 协议。
-- 新增一个轻量 Rust 网关 `lrc-web`：托管内嵌前端，并把 `/ws` 的 WebSocket 二进制消息与
-  `lrc-host` 的 TCP 连接透明互转。它**不解析 lrc 协议、不保存密码**，只做同源校验与并发上限。
-- 浏览器端直接说 **lrc v1 块模式协议**：`ClientHello(version=1)` → HMAC 鉴权 → `ClientCaps`
-  → `VideoFrame` 逐块解码绘制 → `InputEvent` 回传。静止时 host 仍保持“零变化零发送”。
-- 画面保真：浏览器同时支持 LOSSLESS（zstd + 左预测 / 原样 / palette8 / palette4）、JPEG、RAW，
-  文字/UI 块保持无损；不使用整帧重编码，不把文本压成 JPEG。
-- 安全默认：网关与独立被控端都只监听 `127.0.0.1`；WebSocket 默认只接受与 Host 同源的 Origin；
-  密码只在浏览器内参与 HMAC，不经网关、不落日志。远程访问请走 SSH 隧道或 HTTPS 反向代理。
+1. 在目标电脑的 LRC 面板登录并开启「允许本机被控」，保持面板运行。
+2. 浏览器选择「LRC 账号」，使用同一账号登录。在「我的电脑」中选择状态为「可连接」的设备。列表自动刷新，也可以点「刷新」。
+3. 连接后点击状态栏中的链路名称查看传输路径或回退原因。若提示未收到应答，先检查目标电脑上的助手和信令。若已收到应答但直连未建立，再检查两端的 UDP 和 VPN 分流。点「断开」返回设备列表，可以再次连接或切换目标。被控端主动结束会话时也返回列表。
+4. 在设备列表点「退出登录」。账号 WebSocket 断开或登录失效后需要重新登录。
 
-## 2. 架构
+| 状态栏 | 画面、键鼠和剪贴板的传输路径 |
+|---|---|
+| WebRTC 浏览器直连 | 浏览器直接连接目标电脑上的 `lrc-webrtc`。网关继续处理账号和会话管理 |
+| 网关 UDP 直连 | 浏览器通过 WebSocket 连接网关，网关与目标电脑通过 UDP 直连 |
+| UDP 中继 | 浏览器通过 WebSocket 连接网关，网关和目标电脑经 `lrc-relay` 转发数据 |
 
-```text
-浏览器（lrc-web 内嵌前端）
-  app.js / lrc.js / keymap.js / zstd.js(fzstd)
-    │  HTTP：/、/app.js、/style.css、/api/info、/healthz
-    │  WebSocket：/ws（二进制 = lrc v1 帧，4 字节 LE 长度前缀 + payload）
-    ▼
-lrc-web（Rust，127.0.0.1:8088）
-  ├─ 内嵌静态资源（include_bytes!）
-  ├─ RFC 6455 WebSocket 服务端 + 同源 Origin 校验 + CSP
-  └─ WebSocket ↔ TCP 透明二进制桥（/ws → lrc-host）
-    ▼  TCP（127.0.0.1:7810，长度前缀 lrc v1 帧）
-lrc-host-web（独立密码模式 lrc-host-linux）
-  采集 X11 桌面 → 64×64 块哈希差分 → LOSSLESS/JPEG/RAW → 发送
-  接收 InputEvent / Clipboard / Ping / VideoAck → XTEST / XFixes 回放
+浏览器只能发起控制，不会出现在「我的电脑」中。换浏览器、清除网站数据或使用隐私窗口后重新登录，也不会留下离线的「Web 浏览器」记录。实际电脑离线时仍会保留在列表里。
+
+### 设备模式与输入
+
+登录页底部的「设备模式」默认显示识别结果。网页结合浏览器提供的设备标识、平台、触摸能力和屏幕尺寸推断当前控制端类型。浏览器的桌面模式或隐私保护可能隐藏这些信息。识别有误时可以手动选模式，当前浏览器会记住选择，选回「自动」即可清除。旋转、分屏和调整窗口大小只影响布局。
+
+| 控制端 | 操作与布局 |
+|---|---|
+| 手机 | 轻点左击，单指滑动拖拽，长按半秒右击。双指可缩放、平移或滚动。横屏时隐藏底部统计栏 |
+| 平板 | 轻点左击，单指滑动拖拽，长按半秒右击，双指滑动滚动。外接鼠标和触控笔保持直接操作 |
+| MR 头显 | PICO 等头显优先使用更大的按钮和指向高亮，手柄点击画面不会自动拉起输入法 |
+| 电脑 | 保留鼠标、实体键盘和输入法。即使缩小窗口也不会因此改成手机输入模式 |
+
+**手机查看细节**时，在目标位置双指张开或捏合，可在完整画面和 5 倍之间缩放。也可点工具栏的「放大」直接放大到 2 倍。放大后双指同向滑动可平移画面，点工具栏的倍率即可还原。还原后双指同向滑动可滚动远端页面。缩放只影响本机显示，仅观看时也可使用。
+
+手机、平板和 MR 输入文字时，先点远端的输入位置，再点工具栏的「键盘」。点回画面可收起软键盘，手机和平板收起键盘的第一次触摸不会点击远端。外接实体键盘仍可直接使用。只读会话不显示「键盘」按钮。窄窗口的显示器切换和剪贴板操作在「更多」内。
+
+连接独立密码模式的被控端时选择「本机密码」，输入该被控端的共享密码。这里的“本机”指网关配置的上游。密码模式支持网络中断后自动重连，鉴权失败时返回登录页。账号授权和共享密码不能互换。
+
+## 2. 启动网关
+
+Linux 上的账号目录客户端需要 `curl` 和受信任的系统 CA。使用发行版内置的目录时，在仓库根目录执行
+
+```bash
+cargo build --release --locked -p lrc-web
+./target/release/lrc-web --listen 127.0.0.1:8088 --host 127.0.0.1:7810
 ```
 
-### 2.1 为什么是“薄网关 + 浏览器原生协议”
+使用账号连接时无需运行本地被控端。自建目录可追加 `--directory https://directory.example.org`，填写目标电脑使用的 HTTPS 目录地址，可含端口，不附加路径、`/v1` 或结尾斜杠。
 
-调研报告曾把“Rust 网关作为完整 lrc 控制端、浏览器说简化私有协议”列为候选方案；实现阶段经过对比，
-MVP 选择了更薄的一层：
+如需同时使用「本机密码」，在目标 Linux X11 桌面的另一个 Bash 终端启动独立被控端。下面的命令从终端隐藏输入共享密码，使用当前 `DISPLAY`。
 
-| 维度 | 薄网关 + 浏览器原生 v1（本实现） | Rust 网关完整客户端 + 浏览器私有协议 |
+```bash
+cargo build --release --locked -p lrc-linux --bin lrc-host-linux
+(
+  read -rs -p '共享密码 ' LRC_PASSWORD
+  printf '\n'
+  test -n "$LRC_PASSWORD" || exit 1
+  export LRC_PASSWORD
+  exec ./target/release/lrc-host-linux --listen 127.0.0.1:7810 \
+    --display "$DISPLAY" --video off --p2p off
+)
+```
+
+| 参数 | 默认值 | 用途 |
 |---|---|---|
-| 保真 | 直接保留 host 的逐块无损/JPEG 分流，文字无损 | 网关解块后需再编码，无损文字需额外 PNG/无损通道 |
-| 延迟 | 无转码，WebSocket 只透传 | 多一次解码/编码；整帧 JPEG 在高分辨率下更重 |
-| 密码 | 只在浏览器内参与 HMAC，网关不接触 | 网关持有设备密码或目录凭据 |
-| 网关复杂度 | HTTP/WS + TCP 桥，无协议状态机 | 需复用 proto/codec/transport 并实现会话与重编码 |
-| 浏览器复杂度 | 需要 JS 协议/块解码与 fzstd | 浏览器更简单 |
-| 多观众/账号目录 | 暂不支持（host 单流） | 后续可扩展 |
+| `--listen` | `127.0.0.1:8088` | HTTP 与 WebSocket 入口 |
+| `--directory` | 与桌面端相同的发行版配置 | 账号模式使用的 HTTPS 目录 |
+| `--host` | `127.0.0.1:7800` | 仅供密码模式连接的 TCP 上游。yanfa2 指定 `7810`，避免与账号面板的 `7800` 混用 |
+| `--allow-origin` | 空 | 可重复。反向代理部署账号入口时列出浏览器访问的完整 HTTPS 来源 |
+| `--max-sessions` | `4` | 两个入口共用的 WebSocket 并发上限，范围 1–64。登录后停留在设备列表也占用一个名额 |
+| `--title` | `lrc Web 远程桌面` | 自定义页面标题 |
 
-关键事实：**host 的 v1 块编码器不按 `ClientCaps.codec_mask` 过滤 LOSSLESS**，只声明 JPEG+RAW 仍会收到
-zstd 无损块（见 [lrc-codec](../crates/lrc-codec/src/lib.rs)）。因此浏览器端实现了全部 4 种 LOSSLESS 模式；
-`zstd.js` 使用纯 JS 的 fzstd（MIT，约 24 KB，内嵌，无网络依赖），不依赖浏览器 `DecompressionStream("zstd")`。
+`GET /healthz` 返回 `ok`，只表示网关可响应请求。`GET /api/info` 返回标题、版本、协议、`accountEnabled` 和浏览器使用的 `rtcStun`。若 `--directory` 与编译时的默认目录不同，`rtcStun` 为空，浏览器仍可尝试局域网直连。
 
-### 2.2 协议映射
+### 启用 WebRTC 浏览器直连
+
+1. **账号目录**。更新[目录服务](../scripts/deploy/directory.py)。若反向代理按路径设置白名单，在保留原有账号接口的同时，允许向 `/v1/rtcwait`、`/v1/rtcoffer`、`/v1/rtcanswer`、`/v1/rtcclaim` 和 `/v1/rtcfallback` 发送 POST。让这五个接口使用同一目录进程，协商数据只保存在内存中。`rtcwait` 长轮询最长 18 秒，代理读取超时应大于 18 秒。
+2. **网关和信令服务**。更新 `lrc-web` 和 [`lrc-relay`](../crates/lrc-relay/src/server.rs)。默认的 `118.24.79.47:7801/UDP` 同时提供 STUN 地址发现、LRC 信令和 UDP 中继。浏览器和助手还需能通过 UDP 互访。WebRTC 未配置 TURN。
+3. **被控电脑**。将 [`lrc-webrtc`](../apps/lrc-webrtc/) 与新版面板放在同一目录，保持 `p2p=auto` 并允许本机被控。面板在受管被控端的 TCP 监听就绪后自动启动助手。助手通过 `127.0.0.1` 连接该端口，无需向公网开放。Windows 用户在托盘退出旧版 LRC，完整解压新版桌面包后运行包根目录的 [`start-lrc-p2p.cmd`](../scripts/start-lrc-p2p.cmd)。
+4. **浏览器**。使用支持 `RTCPeerConnection` 和有序可靠 DataChannel 的浏览器，刷新页面后重新选择电脑。浏览器不支持 WebRTC、助手缺失或协商超时时，网关会继续尝试 UDP 链路。
+
+目录接口的 Nginx 配置见[线上白名单片段](../scripts/deploy/lrc-directory-locations.conf)。Linux 从源码构建助手时，在仓库根目录用 Go 1.24 或更新版本执行 `(cd apps/lrc-webrtc && go build -o ../../target/release/lrc-webrtc .)`。安装时将该文件复制到实际运行的面板所在目录。
+
+## 3. 架构与协议
+
+```text
+账号信令    浏览器 ── /ws/account ── lrc-web ── HTTPS ── 账号目录 ── HTTPS ── 被控端面板和助手
+首选传输    浏览器 ── WebRTC DataChannel ── lrc-webrtc ── 回环 TCP ── 受管被控端
+回退传输    浏览器 ── /ws/account ── lrc-web ── UDP 直连或中继 ── 受管被控端
+本机密码    浏览器 ── /ws ── lrc-web ── TCP ── 独立密码模式被控端
+```
+
+### 3.1 握手与会话
+
+- **账号**。一条 WebSocket 对应一次目录登录。网关以「Web 浏览器」身份登录，约每 8 秒向目录发一次心跳。选机后，网关按设备 ID 申请授权，核对控制端与目标。直连期间保持这条 WebSocket，供心跳、断开和退出使用。
+- **浏览器直连**。浏览器与助手经网关和目录交换 SDP，由 ICE 选择可用的直连地址。DataChannel 建立后，助手向目录领取本次会话密钥，与本机受管被控端完成 `SessionHello` 和双向身份验证。被控端仍通过面板核实授权。
+- **回退**。WebRTC 建立失败或持续断开时，只要授权仍有效，网关就在同一会话内重新握手。网关按目录指定的 IPv4 信令地址和房间尝试 UDP 打洞，失败后使用 UDP 中继。它忽略设备自行上报的 TCP 和 SSH 地址。回退后重新选机才会再次尝试浏览器直连。
+- **本机密码**。网关在 `/ws` 和指定 TCP 连接之间透传二进制数据。网页发送 `ClientHello(version=1)`，用共享密码与双方随机数计算 HMAC-SHA256。受管被控端需要目录授权，只接受账号握手。
+
+账号目录将 `web-` 加 32 位小写十六进制数的 ID 视为临时控制端。登录期间目录保留认证和会话关联所需的记录，设备列表不返回这些记录。退出登录时目录立即回收临时记录。若网关异常退出，目录在同一账号后续登录或心跳时回收超过 30 秒未更新且没有有效授权的记录。已发给被控端的授权会保留到被控端确认会话状态或会话结束。旧版遗留的离线记录也随登录或心跳清理。部署此修复需更新[账号目录服务](../scripts/deploy/directory.py)。
+
+### 3.2 画面与输入
+
+所有路径在鉴权后共用带 4 字节小端长度前缀的 v1 消息和浏览器绘制逻辑。WebRTC 助手按最多 16 KiB 分片传输，助手和网关均不转码。浏览器用内嵌的纯 JS fzstd 解码无损块，使用 Canvas 逐块显示，静止时无需重复发送画面。心跳与保活仍会产生流量。
 
 | 环节 | 实现 |
 |---|---|
-| 版本 | `ClientHello.version = 1`，强制 v1；不进入 v2 framing/MediaCaps |
-| 鉴权 | `HMAC-SHA256(password UTF-8, nonce_c[16] || nonce_s[16])`；安全上下文用 WebCrypto，明文 HTTP 下回退纯 JS SHA-256/HMAC |
 | 能力 | `ClientCaps` 声明 `MULTI_DISPLAY \| KEYBOARD \| IME \| CLIPBOARD \| FRAME_RATE_HINT`；不声明 `VIDEO_*` / `AUDIO_OPUS` / `WINDOW_MODE` |
 | 画面 | `VideoFrame(0x10)` 按 `seq` 归并分片。增量只替换同一 `idx` 的异步 JPEG 任务。整帧首片、换视口、换网格或断线时作废旧任务 |
 | 块解码 | LOSSLESS mode 0–3（zstd + 左预测/原样/palette8/palette4）、JPEG（跳过 5 字节块头）、RAW（BGRA） |
@@ -71,141 +119,107 @@ zstd 无损块（见 [lrc-codec](../crates/lrc-codec/src/lib.rs)）。因此浏�
 | 多屏 | `DisplayList` 填充下拉框；`SelectDisplay` 切换并按目标尺寸重建画布 |
 | 流控/保活 | 每个 VideoFrame 回 `VideoAck`，从成功的 `AuthResult` 起逐条累计完整 payload，排除 4 字节长度前缀。状态栏仍显示原始接收字节。每秒 `Ping`，异常或缺帧时发 `RequestFull` |
 | 只读 | HostCaps 带 `VIEW_ONLY` 时禁用键鼠并提示 |
-| 重连 | 意外断开后 1s/2s/4s/8s/15s 自动重连；密码错/被拒则回登录页显示原因 |
 
-> 说明：Linux host 的 `--ime-guard auto` 默认在会话期间把 IBus 引擎切到 ASCII、断开时还原；这是 host 既有行为。
-> KeyUnicode 在 Linux host 上用“临时 keycode 映射”注入；若按下/抬起紧挨着发送，应用可能在映射已还原后
-> 才处理 KeyPress 而看到 NoSymbol。浏览器端在按下/抬起间保留 30ms，已用 Tk Entry 实测可输入中文。
+点击画面后键盘事件发往远端。工具栏提供切换显示器、全屏和文本剪贴板操作。剪贴板需要浏览器权限、安全上下文和被控端支持。部分系统快捷键由浏览器或操作系统截获。Web 端暂不支持 v2 媒体、H.264/HEVC、音频、单窗口选择、相对鼠标及文件传输。每个被控端仍是单会话。
 
-## 3. 快速使用
+### 3.3 VPN 环境与会话内切换
 
-### 3.1 本机手动启动
+`LRC_UDP_INTERFACE` 控制网关和被控电脑上 LRC 进程的 UDP 出口。**浏览器的 WebRTC 出口由浏览器、操作系统和 VPN 策略决定**，网页无法指定网卡。该变量不会改写系统路由表、其他应用代理、DNS 或 HTTPS 目录配置。选择物理网卡可能让 LRC 流量绕过 VPN，对端可以看到实际出口地址。
 
-```bash
-# 1) 构建（Linux 被控端 + Web 网关）
-cargo build --release -p lrc-linux --bin lrc-host-linux
-cargo build --release -p lrc-web
+| 配置 | 作用 |
+|---|---|
+| 未设置 `LRC_UDP_INTERFACE` 或值为 `off` | 原生 UDP 采用系统路由，助手使用默认 ICE 候选 |
+| `signal` | 采用系统到信令服务器的路由网卡，该网卡可能是 VPN |
+| 网卡名或 `index:数字` | 指定 Linux 网卡名、Windows 网络连接别名或接口索引 |
 
-# 2) 启动一个独立密码模式的被控端（示例：X11 :1，仅推 DP-1，仅 TCP）
-DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority \
-  ./target/release/lrc-host-linux \
-  --listen 127.0.0.1:7810 --display :1 --monitor DP-1 \
-  --video off --p2p off --password 请换成强密码
-# 也可用环境变量 LRC_PASSWORD 提供密码（lrc-host-linux 已支持，账号模式会忽略它）
+WebRTC 助手在选定网卡上收集 ICE 候选，尝试固定 IPv4 UDP 出口。找不到可用网卡时采用默认候选。若选中的 VPN 网卡阻止直连，助手不会自动改试另一张物理网卡。即使选择物理网卡，VPN 的强制隧道、防火墙或 NAT 限制仍可能使直连失败。
 
-# 3) 启动 Web 网关
-./target/release/lrc-web --host 127.0.0.1:7810 --listen 127.0.0.1:8088
-```
+网关和被控端的原生 UDP 信令、打洞和数据共用各自的套接字。若指定接口无法使用、首轮信令发送失败或 1 秒内无回复，端点会通过系统路由重试。
 
-浏览器打开 <http://127.0.0.1:8088/>，输入被控端共享密码即可。
+- **Linux** 可在启动命令前添加 `LRC_UDP_INTERFACE=signal`。本机的网关和面板通过各自的 systemd 用户服务配置 `80-lrc-p2p.conf` 启用此设置。面板启动的子进程会继承它。
+- **Windows** 的 `start-lrc-p2p.cmd` 优先使用有 IPv4 默认路由的活动物理网卡。若未找到，则采用信令网卡。多网卡时可在 PowerShell 中执行 `$env:LRC_UDP_INTERFACE='Wi-Fi'` 后运行 `.\lrc-panel.exe`，需填实际网卡名。启动器不会写全局环境变量，也不会更改现有开机启动设置。
+- **网关 UDP 链路切换**。初始打洞限时 2 秒。退回中继后，支持此功能的账号端点会在完成双向身份验证后通过中继协商，再向原信令返回的对端发送带会话认证的探测。双方均有收包且连续两次挑战应答成功后，各自切为网关 UDP 直连。保留原序号、ACK、画布与会话。直连期间每 4 秒经中继保活。若持续约 1.75 秒未能验证直连，恢复中继并继续探测。强制中继、旧版端点和独立密码模式不会在会话中升级。公网地址或端口发生变化时需要重新连接。
+- **帧率和解码** Web 中继目标从 20 FPS 开始。往返延迟达到 250 毫秒、心跳超时或数据积压时连续两次降一档。延迟不超过 150 毫秒且队列稳定五次后升一档。各档为 8、12、16、20 FPS。直连和本机 TCP 的目标上限为 60 FPS，实际受主机配置和画面变化量限制。浏览器最多同时解码 8 个 JPEG 块，同一位置尚未开始的解码只保留最新一份。
 
-### 3.2 网关参数
+状态栏显示实际链路、往返延迟、实测帧率和目标帧率。网关日志记载 WebRTC 建立或回退、网关 UDP 链路变化及其每 10 秒的网络统计。看到「UDP 中继」时可以继续操作。
 
-```text
-lrc-web --host <IP:PORT> [--listen <IP:PORT>] [--title <标题>]
-        [--allow-origin <URL>]... [--max-sessions <N>]
-```
+## 4. 访问和信任边界
 
-| 参数 | 默认 | 说明 |
+- **回环**。默认入口使用 `127.0.0.1`。账号模式检查对端地址、`Host` 和同源 `Origin`。页面还要求浏览器安全上下文。普通局域网 HTTP 地址不开放账号登录。
+- **HTTPS 反向代理**。让代理终止 TLS 并支持 WebSocket 升级，保留浏览器原始 `Host`（含非默认端口）和 `Origin`。网关追加例如 `--allow-origin https://remote.example.org`，账号 WebSocket 仍要求同源。保持代理到网关的链路私有，限制外部直接访问网关端口。`--allow-origin` 不提供 TLS，也不会检查代理证书。对密码入口，此参数会额外放行所列来源。
+- **账号凭据**。网页把账号密码交给网关，网关在内存中短暂使用它向 HTTPS 目录登录。目录令牌和会话密钥不发给页面。面板通过标准输入将被控端令牌交给助手。协商时浏览器、网关、目录与助手会接触包含网络地址的 SDP。前端在 `localStorage` 中保存随机生成的浏览器设备 ID 和用户手动选择的设备模式。退出或 WebSocket 断开时网关尝试向目录注销。同一浏览器配置下多标签页共用设备 ID，重复登录可能使之前的会话失效。
+- **共享密码**。本机密码模式由浏览器计算认证应答，协议中不传共享密码。意外断线时页面使用内存中的密码重连。仍需信任提供网页脚本的网关。
+- **画面与输入**。WebRTC 的 DTLS 加密终止于目标电脑上的助手，助手到本机被控端走明文回环 TCP。回退后，HTTPS/WSS 或 SSH 转发只保护浏览器到网关这一段。网关到被控端的 UDP 直连、UDP 中继及密码模式 TCP 均传输明文 v1 消息。这一段应使用可信网络或另加保护。不要将明文 HTTP 或裸被控端端口直接暴露到公网。
+
+## 5. yanfa2 部署
+
+| 用户服务 | 本机地址 | 职责 |
 |---|---|---|
-| `--host` | `127.0.0.1:7800` | 上游 lrc-host 的 TCP 地址；本机部署示例用 `127.0.0.1:7810` |
-| `--listen` | `127.0.0.1:8088` | Web 入口监听地址；非回环会打印安全警告 |
-| `--title` | `lrc Web 远程桌面` | 登录页/工具栏标题，经 `/api/info` 下发给前端 |
-| `--allow-origin` | 空（仅同源） | 额外允许的 WebSocket Origin，可重复；用于反向代理改 Origin 的场景 |
-| `--max-sessions` | `4` | 同时 WebSocket 会话上限（1..=64）；lrc-host 自身仍是单流 |
-| `-h, --help` | — | 帮助 |
+| `lrc-web.service` | `127.0.0.1:8088` | 提供两个入口，账号模式直接请求目录 |
+| `lrc-host-web.service` | `127.0.0.1:7810` | 「本机密码」使用的 X11 被控端，显示 `:1` 的 `DP-1`，视频和 P2P 关闭 |
+| `lrc-web-tunnel.service` | VPS 回环 `127.0.0.1:39090` | 用 SSH 反向转发到 yanfa2 的 `127.0.0.1:8088`，断线后自动重连 |
 
-其他路由：`GET /healthz` 返回 `ok`；`GET /api/info` 返回标题/版本；其余路径为内嵌静态资源。
+公网入口依赖 yanfa2 在线。VPS 的 HTTPS 站点 `ip-minio` 引入 [Nginx 路由](../scripts/deploy/lrc-web-portal.nginx.conf)，对整个 `/lrc/` 应用 `portal-auth.inc`。认证后剥掉路径前缀、门户 Cookie 和 Authorization，再把 HTTP 和 WebSocket 转发到隧道。`/lrc` 会跳到带尾斜线的 `/lrc/`，页面资源、信息接口和两种 WebSocket 都相对于该目录解析。门户卡片由 VPS 的 `/usr/local/bin/dsh-portal-refresh` 在生成选择页时添加。
 
-### 3.3 操作方式
+yanfa2 的 [网关配置](../scripts/deploy/lrc-web-portal.conf) 安装在 `~/.config/systemd/user/lrc-web.service.d/90-portal.conf`，允许同源入口 `https://118.24.79.47`。[隧道服务](../scripts/deploy/lrc-web-tunnel.service) 使用 `~/.ssh/lrc-ssh-config` 中的 `lrc-vps`。无需开放公网 8088、7810 或 39090 端口。
 
-- **点击画面**后键盘才进入远端；点击工具栏按钮不会抢走隐藏输入框焦点（`mousedown` 阻止默认聚焦）。
-- **键盘**：字母/数字/方向键/功能键/小键盘/修饰键按物理位置映射；`Shift+1` 等组合键、`Backspace`、`Enter` 等均已实测。
-  中文/emoji 等通过输入法组合或移动端虚拟键盘输入（`KeyUnicode`）。
-- **鼠标/触摸**：左/中/右键、拖动、滚轮；单指触摸等同鼠标左键。
-- **剪贴板**：远端复制后，浏览器在权限允许时自动同步并提示；也可点“取回剪贴板”。本机内容发远端：点“发送剪贴板”
-  或在远端按 `Ctrl+V` 之前先发送（浏览器阻止了默认粘贴，不会直接把本地文本贴进远端）。
-- **多屏**：右上角下拉框切换 host 上报的显示输出（Linux 的列表包含整张 X root 与物理显示器，编号以 host 为准）。
-- **全屏**：工具栏“全屏”切换浏览器全屏；状态栏显示 FPS、RTT、码率、JPEG/无损/RAW 计数与分辨率。
-- **断开**：点击“断开”返回登录页；若被控端重启或网络中断，页面会自动重连并显示进度。
+账号面板按需拉起的 `lrc-host-linux.real` 保持原有配置。`~/.config/lrc/web.env` 的 `LRC_PASSWORD` 只用于 `lrc-host-web`，文件权限保持 600。更改该配置后重启 `lrc-host-web.service`。只升级网关时重启 `lrc-web.service` 即可，已有 Web 会话会断开。
 
-## 4. yanfa2 部署（2026-12-17）
+Windows 上可通过已有 SSH 配置转发网关，然后打开 <http://127.0.0.1:8088/>。
 
-本机已部署为两个用户级 systemd 服务，独立于账号面板的 managed host（端口 7800）：
-
-| 组件 | 单元 | 监听 | 说明 |
-|---|---|---|---|
-| 独立被控端 | `lrc-host-web.service` | `127.0.0.1:7810` | 新二进制 `~/lrc/bin/lrc-host-web`；`DISPLAY=:1`、`XAUTHORITY=/run/user/1000/gdm/Xauthority`、`--monitor DP-1`、`--video off`、`--p2p off` |
-| Web 网关 | `lrc-web.service` | `127.0.0.1:8088` | `~/lrc/bin/lrc-web --host 127.0.0.1:7810 --listen 127.0.0.1:8088` |
-
-- **登录密码**：`~/.config/lrc/web.env` 中的 `LRC_PASSWORD`（权限 600），与账号目录和旧面板的密码分开设置。
-  修改后执行 `systemctl --user restart lrc-host-web.service`。
-- **访问入口**：本机浏览器打开 <http://127.0.0.1:8088/>。从 Windows 开发机访问时通过既有 SSH 隧道：
-
-  ```powershell
-  ssh -F "$env:USERPROFILE\.ssh\lrc-ssh-config" -N -L 8088:127.0.0.1:8088 yanfa2
-  # 然后在本机浏览器打开 http://127.0.0.1:8088/
-  ```
-
-- **常用运维命令**：
-
-  ```bash
-  systemctl --user status lrc-host-web.service lrc-web.service
-  systemctl --user restart lrc-host-web.service lrc-web.service
-  journalctl --user -u lrc-host-web -u lrc-web -f
-  curl -sS http://127.0.0.1:8088/healthz
-  ss -ltnp | grep -E ":(7810|8088)\b"
-  ```
-
-- **升级二进制**：在源码树构建后 `install -m 0755 target/release/lrc-web ~/lrc/bin/lrc-web`，
-  `install -m 0755 target/release/lrc-host-linux ~/lrc/bin/lrc-host-web`，再重启两个服务。
-  面板使用的 `~/lrc/bin/lrc-host-linux.real`、`lrc-panel-linux` 与 `~/.config/lrc/config.txt` 均未改动。
-- **回滚**：`systemctl --user disable --now lrc-web.service lrc-host-web.service` 即可关闭 Web 入口；
-  不影响原有面板/账号远控。
-
-### 4.1 为什么没有直接连 7800 的 managed host
-
-yanfa2 的账号模式面板按需拉起 `--managed` host，它只接受带目录授权的 `SessionHello` 与监督器注入的
-一次性 secret，不接受密码模式 `ClientHello`。Web 首期不接目录授权，因此另起一个**独立密码模式**的
-`lrc-host-web`（7810）供浏览器使用，和面板的账号远控互不冲突。后续接入账号目录/Grant 的路线见 §6。
-
-## 5. 安全边界
-
-1. **默认仅回环**：`lrc-host-web` 与 `lrc-web` 都只绑定 `127.0.0.1`。不要把 8088 明文 HTTP 直接暴露公网。
-2. **远程访问**：用 SSH 端口转发（推荐，见 §4）或在网关前放 HTTPS 反向代理（WSS）。反向代理若改写 Host/Origin，
-   用 `--allow-origin https://your.domain` 显式放行；不要用 `--allow-origin *`（不支持通配）。
-3. **同源校验**：`/ws` 默认只接受 `Origin` 与 `Host` 同源的浏览器请求；非浏览器客户端无 Origin 时放行。
-4. **密码**：只存在浏览器内存与 `web.env`；WebSocket 上只传 HMAC 挑战应答，不传明文密码。网关日志不记录密码。
-5. **响应头**：静态资源带 `Content-Security-Policy`（仅 self、无内联脚本）、`X-Content-Type-Options`、
-   `Referrer-Policy`、`X-Frame-Options: DENY`；静态响应 `Cache-Control: no-store`。
-6. **媒体加密**：lrc v1 TCP 媒体本身不加密（协议现状），因此网关↔host 必须留在本机/受信网络；跨公网请走 SSH 隧道/WireGuard/HTTPS 反代。
-7. **浏览器权限**：剪贴板 API 需要安全上下文（`localhost` 或 HTTPS）和用户手势；`http://局域网IP` 下会自动使用纯 JS HMAC 回退，
-   但剪贴板可能被浏览器拒绝。
-
-## 6. 已知限制与后续路线
-
-- **只支持 v1 块模式**：不接 v2 媒体/补丁/CC/FEC，不支持 H.264/HEVC 视频、音频、窗口模式 UI、文件传输、相对鼠标。
-  优势是保真、简单、静止零发送；运动画面帧率受块模式与 TCP 限制（与 lrc v1 一致，默认 30fps）。
-- **只支持密码模式**：账号目录登录/设备列表/Grant 尚未接入；需要独立 `lrc-host-web`。后续可在网关侧接
-  `lrc-directory` 的 `allocate/incoming` 与 `SessionHello`，复用现有 `lrc-transport::account`。
-- **host 单流**：同时只服务一个浏览器会话；网关 `--max-sessions` 只限制排队，不改变 host 单流语义。
-- **快捷键**：浏览器/OS 保留的快捷键（如 `Ctrl+W`、`Alt+Tab`、部分 `Meta` 组合）无法完全拦截；未启用 Keyboard Lock。
-- **中文输入**：依赖 IME 提交事件 + KeyUnicode 节奏；长文本输入比原生客户端稍慢（每字符约 50ms）。
-- **显示输出列表**：Linux host 把整张 X root 作为 #0 并附带物理显示器；下拉框编号即 host 的 `DisplayList.index`。
-- **性能数据**：本机隔离测试 1280×800 全无损、真实桌面 1920×1080 初始帧 493 JPEG + 236 无损、0 解码错误；
-  尚未做跨网络/弱网/多浏览器矩阵与 60fps 视频场景评测。
-- **下一步**：账号 Grant 接入 → v2/WebCodecs H.264（视频时走块兜底）→ WebTransport/WebRTC → 移动端触控与虚拟按键优化。
-
-## 7. 验证记录（2026-12-17）
-
-### 7.1 单元测试
-
-```bash
-cargo test -p lrc-web
-# 10 passed：HTTP 解析/Origin、WebSocket 握手/掩码/分片/控制帧、CLI 参数、JSON 转义
+```powershell
+ssh -F "$env:USERPROFILE\.ssh\lrc-ssh-config" -N -L 8088:127.0.0.1:8088 yanfa2
 ```
 
-### 7.2 隔离端到端（Xvfb :99 + Tkinter 输入探针 + 无头 Chrome 151 CDP）
+在 yanfa2 检查状态
+
+```bash
+systemctl --user is-active lrc-web.service lrc-host-web.service lrc-web-tunnel.service
+curl -fsS http://127.0.0.1:8088/healthz
+curl -fsS http://127.0.0.1:8088/api/info
+ssh -F ~/.ssh/lrc-ssh-config lrc-vps 'curl -fsS -H "Host: 118.24.79.47" http://127.0.0.1:39090/api/info'
+journalctl --user -u lrc-web -u lrc-host-web -u lrc-web-tunnel -n 30
+```
+
+## 6. 验证记录
+
+```bash
+cargo test --locked -p lrc-web
+node --test crates/lrc-web/tests/*.test.mjs
+python3 -B scripts/deploy/test_directory.py
+(cd apps/lrc-webrtc && go test ./...)
+```
+
+### WebRTC 与网关回退，2026-12-28
+
+[隔离验证脚本](../scripts/verify-web-rtc.py) 在 Linux 上启动临时 HTTPS 目录、测试账号、Chrome、独立 Xvfb 桌面和真实受管被控端。脚本模拟面板调度，检查浏览器直连、协商失败后回退网关 UDP 直连、直连中断后复用授权重连，以及无助手时使用 UDP 中继。它核对画面像素、鼠标坐标、数据传输路径和会话清理。尚未在真实 Windows 电脑和两端实际 VPN 环境验证。
+
+先安装 Chrome、Node.js 的 Playwright、OpenSSL、Xvfb、`xsetroot` 和 `xdotool`，按第 2 节构建助手，再在仓库根目录执行
+
+```bash
+cargo build --release --locked -p lrc-web -p lrc-relay -p lrc-linux --bin lrc-web --bin lrc-relay --bin lrc-host-linux
+python3 -B scripts/verify-web-rtc.py
+```
+
+要同时检查公网 STUN 和助手的信令网卡，执行 `LRC_TEST_STUN=stun:118.24.79.47:7801 python3 -B scripts/verify-web-rtc.py`。此时浏览器和助手会向公网 STUN 发送地址发现请求，测试账号、信令目录及桌面仍在本机。
+
+### 门户上线，2026-12-26
+
+已在浏览器从门户打开 `/lrc/`，确认两种登录方式可切换，静态资源及 `/lrc/api/info` 返回 200。账号入口 `/lrc/ws/account` 升级为 101，浏览器收到了网关对超长模拟账号的校验提示。未登录门户时页面、资源、接口和 WebSocket 跳转到门户登录页，跨来源 WebSocket 返回 403。通过 VPS 回环隧道测试 `/ws` 收到了 v1、1920×1080 的 `ServerHello`，随后断开。本次未使用真实账号或共享密码，未操作真实桌面。
+
+### 6.1 账号模式，2026-12-25
+
+[账号登录页](images/web-account-login.png)
+
+隔离环境使用 Chrome、临时 HTTPS 目录与测试账号、本机 `lrc-relay`、Xvfb 和真实 `lrc-host-linux --managed`。登录、列出设备、UDP 直连与强制中继、首帧和重绘、主动断开、再次连接、被控端结束及退出登录均通过。直连测试还在隔离桌面的输入框中确认了鼠标点击和键盘输入，核对了从浏览器发到 X11 的 72,000 字节剪贴板文本。测试未使用生产账号、Windows 真机或公网。
+
+本机更新后，Chrome 打开 8088 默认进入账号登录页。检查了 7810 的 `ServerHello`（1920×1080，v1），未向真实桌面提交密码或发送键鼠事件。跨来源账号握手返回 HTTP 403。
+
+在隔离环境中先阻断两端直连，再放开直连并阻断中继数据，最后恢复中继并再次阻断直连。三段实际画面像素和鼠标坐标均匹配，Web 与主机报告的链路一致，目标帧率依次为 20、60、20。全过程只有一次授权、一条 WebSocket，未重连。Windows 版本经 GNU 工具链交叉编译，尚未用 Windows 真机和两端实际 VPN 验证。
+
+### 6.2 本机密码模式，2026-12-17
+
+历史画面见 [密码登录页](images/web-login.png) 与 [隔离测试桌面](images/web-desktop-test.png)。当时的登录页早于账号入口。
 
 环境：真实 `lrc-host-linux`（1280×800，`--video off --p2p off`）+ `lrc-web` + Chrome 151（1440×900 视口）。
 
@@ -223,38 +237,26 @@ cargo test -p lrc-web
 | 主机重启后自动重连 | 通过（浏览器自动恢复 connected 并重新出画） |
 | 控制台错误/警告 | 无（修复重复 Close 帧后） |
 
-### 7.3 部署态只读验证（真实 display :1，1920×1080）
+### 6.3 本机密码模式部署态只读验证，2026-12-17（真实 display :1，1920×1080）
 
 - `systemctl --user is-active lrc-host-web.service lrc-web.service` → 两个 `active`。
 - `http://127.0.0.1:8088/` 登录成功；HostCaps features=0x163（窗口/多屏/键鼠/IME/帧率提示）；
   首屏 729 块（JPEG 493 + 无损 236）、0 解码错误、Canvas 采样 2070 个非黑点/201 种颜色。
 - 验证后已主动断开，未向真实桌面注入任何键鼠输入。
 
-## 8. 排障
+## 7. 排障
 
-| 现象 | 可能原因 | 处理 |
-|---|---|---|
-| 打开页面但点连接提示“无法连接被控端或网关” | 网关未启动、host 未监听、端口不一致 | `systemctl --user status lrc-web lrc-host-web`；`curl http://127.0.0.1:8088/healthz`；确认 `--host` 指向 7810 |
-| 提示“密码错误” | 误用了面板旧密码或账号密码 | 读取 `~/.config/lrc/web.env` 中的 `LRC_PASSWORD`，或修改后重启 lrc-host-web |
-| 502 / 连接立即关闭 | lrc-host 采集失败（X11 认证）或端口被占 | `journalctl --user -u lrc-host-web -n 50`；确认 `DISPLAY=:1`、`XAUTHORITY`、`--monitor DP-1` 存在 |
-| 画面全黑 | host 采集失败/显示切换中/浏览器解码异常 | 看状态栏“错误 N”；点击断开重连；检查 host 日志 |
-| 键盘没反应 | 焦点不在画面上（先点画面）或被 `VIEW_ONLY` 限制 | 点击远程画面；看状态栏是否显示“仅观看” |
-| 剪贴板按钮无效 | 非安全上下文或无权限 | 用 `http://127.0.0.1:8088/` 或 HTTPS；允许浏览器剪贴板权限 |
-| 页面 503 | 并发 WebSocket 会话达到 `--max-sessions` | 关闭其他标签页或调大上限（host 仍单流） |
-| 与账号面板冲突 | 面板 managed host 占用了 7800 | Web 使用独立 7810，不冲突；不要把 `--host` 指向 managed host |
-
-## 9. 相关文件
-
-| 路径 | 内容 |
+| 现象 | 检查项 |
 |---|---|
-| `crates/lrc-web/` | 网关 Rust 代码、内嵌前端与 fzstd 许可 |
-| `crates/lrc-web/src/main.rs` | CLI、HTTP 路由、Origin 校验、会话计数、`/ws` 处理 |
-| `crates/lrc-web/src/ws.rs` | RFC 6455 WebSocket 服务端实现与测试 |
-| `crates/lrc-web/src/proxy.rs` | WebSocket ↔ TCP 二进制桥 |
-| `crates/lrc-web/src/http.rs` | 请求解析、响应、Origin 规则 |
-| `crates/lrc-web/web/app.js` | 前端 UI、画面/光标、键鼠/IME/剪贴板、重连、统计 |
-| `crates/lrc-web/web/lrc.js` | lrc v1 协议编解码、HMAC/SHA-256 回退、帧解析 |
-| `crates/lrc-web/web/keymap.js` | `KeyboardEvent.code` → PC set1 scancode 表 |
-| `crates/lrc-web/web/zstd.js` | 内嵌 fzstd 0.1.1（MIT，许可见 `web/licenses/fzstd-LICENSE.txt`） |
-| `docs/WEB-REMOTE-SURVEY.md` | Web 端远控技术调研与选型 |
-| `docs/images/web-*.png` | 登录页与隔离测试截图 |
+| 只看见本机密码 | 检查 `/api/info` 中的 `accountEnabled`、浏览器安全上下文、网关版本和反向代理的 Host/Origin |
+| 账号登录失败 | 检查目标和网关是否使用同一个 HTTPS 目录、证书是否受信、Linux 网关能否调用 `curl` |
+| 设备未出现或不可选 | 确认目标面板登录同一账号、允许被控并保持在线，确认没有其他会话占用，然后刷新列表 |
+| 总是显示「网关 UDP 直连」或「UDP 中继」 | 确认目标面板已启动 `lrc-webrtc`、目录代理放行五个协商接口，检查浏览器 WebRTC 权限、STUN 可达性和两端 VPN 策略。网关日志中的「P2P 探测超时」指网关与被控端的原生 UDP 打洞超时 |
+| 账号可登录但连不上设备 | 检查网关和目标访问 UDP 信令与中继的能力。账号模式没有 TCP 回退，更改 `--host` 对它无效 |
+| 本机密码错误或 HTTP 502 | 检查独立被控端状态、共享密码配置及 `--host` 地址。不要向该入口输入账号密码 |
+| 键盘没反应 | 点击画面使其获得焦点，确认会话没有标为只读 |
+| HTTP 503 | 检查两种入口占用的 WebSocket 总数，退出闲置页面 |
+
+## 8. 实现参考
+
+[账号控制与心跳](../crates/lrc-web/src/account.rs) · [受管连接与授权](../crates/lrc-web/src/managed.rs) · [密码模式 TCP 桥](../crates/lrc-web/src/proxy.rs) · [浏览器交互与绘制](../crates/lrc-web/web/app.js) · [协议](../spec/PROTOCOL.md) · [技术调研](WEB-REMOTE-SURVEY.md)

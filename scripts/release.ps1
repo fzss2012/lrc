@@ -94,6 +94,17 @@ foreach ($bin in $desktopBins) {
 }
 if ($missing.Count -gt 0) { Say ("  跳过不存在的产物：" + ($missing -join ', ')) 'Yellow' }
 
+# The optional WebRTC helper is built separately from Cargo, see apps/lrc-webrtc.
+$rtc = Join-Path $root 'target\release\lrc-webrtc.exe'
+$rtcLicenses = Join-Path $root 'target\release\lrc-webrtc-LICENSES.txt'
+if ((Test-Path -LiteralPath $rtc) -and (Test-Path -LiteralPath $rtcLicenses)) {
+    Copy-Item -LiteralPath $rtc, $rtcLicenses -Destination $winDir
+} else {
+    Say '  未找到完整的 WebRTC 助手和许可证。浏览器连接此版本时将使用网关 UDP。' 'Yellow'
+    [void]$skipped.Add('WebRTC 助手（见 apps/lrc-webrtc/README.md）')
+}
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'start-lrc-p2p.cmd') -Destination $winDir
+
 # 文档/说明随包分发（自用部署要看的）
 foreach ($doc in @('README.md', 'RELEASES.md', 'docs\USAGE.md', 'docs\SPEC-PERSONAL-REMOTE.md', 'spec\PROTOCOL.md', 'spec\CAPABILITIES.md')) {
     $src = Join-Path $root $doc

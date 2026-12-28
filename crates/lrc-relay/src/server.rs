@@ -84,6 +84,8 @@ pub struct Server {
     pub relayed_bytes: u64,
     pub relayed_pkts: u64,
     last_stats: Instant,
+    stun_window: Instant,
+    stun_replies: u32,
 }
 
 impl Server {
@@ -101,6 +103,8 @@ impl Server {
             relayed_bytes: 0,
             relayed_pkts: 0,
             last_stats: Instant::now(),
+            stun_window: Instant::now(),
+            stun_replies: 0,
         })
     }
 
@@ -134,6 +138,21 @@ impl Server {
     }
 
     fn handle(&mut self, buf: &[u8], from: SocketAddr) {
+        // STUN Binding and the existing room protocol share the public UDP port.
+        // No registration, state allocation or room keepalive for ICE discovery.
+        if buf.first() == Some(&0) {
+            if self.stun_window.elapsed() >= Duration::from_secs(1) {
+                self.stun_window = Instant::now();
+                self.stun_replies = 0;
+            }
+            if self.stun_replies < 128 {
+                if let Some(reply) = binding_reply(buf, from) {
+                    self.stun_replies += 1;
+                    let _ = self.sock.send_to(&reply, from);
+                }
+            }
+            return;
+        }
         if buf.len() == 1 && buf[0] == crate::PUNCH_BYTE {
             // 打洞探测包：relay 不参与，直接忽略
             return;
@@ -358,6 +377,36 @@ impl Server {
     }
 }
 
+// IPv4 STUN Binding (RFC 8489). Respond only to plain discovery requests.
+// In particular, never answer authenticated ICE connectivity checks here.
+fn binding_reply(buf: &[u8], from: SocketAddr) -> Option<[u8; 32]> {
+    const COOKIE: u32 = 0x2112_a442;
+    let SocketAddr::V4(v4) = from else { return None };
+    if !(20..=512).contains(&buf.len())
+        || buf[..2] != [0, 1]
+        || buf[4..8] != COOKIE.to_be_bytes()
+        || u16::from_be_bytes([buf[2], buf[3]]) as usize != buf.len() - 20
+    {
+        return None;
+    }
+    let mut attrs = &buf[20..];
+    while !attrs.is_empty() {
+        let [a, b, hi, lo] = *attrs.first_chunk::<4>()?;
+        if !matches!(u16::from_be_bytes([a, b]), 0x8022 | 0x8028 | 0x8027) {
+            return None;
+        }
+        let len = u16::from_be_bytes([hi, lo]) as usize;
+        attrs = attrs.get(4 + len.next_multiple_of(4)..)?;
+    }
+    let mut reply = [0u8; 32];
+    reply[..4].copy_from_slice(&[1, 1, 0, 12]);
+    reply[4..20].copy_from_slice(&buf[4..20]);
+    reply[20..26].copy_from_slice(&[0, 0x20, 0, 8, 0, 1]);
+    reply[26..28].copy_from_slice(&(v4.port() ^ 0x2112).to_be_bytes());
+    reply[28..].copy_from_slice(&(u32::from(*v4.ip()) ^ COOKIE).to_be_bytes());
+    Some(reply)
+}
+
 fn read_room_u32(buf: &[u8]) -> Option<Room> {
     let s = buf.get(1..5)?;
     Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
@@ -383,18 +432,35 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
 
+    #[test]
+    fn stun_discovery_returns_only_the_observed_source() {
+        let mut request = [0u8; 20];
+        request[1] = 1;
+        request[4..8].copy_from_slice(&0x2112_a442u32.to_be_bytes());
+        request[8..].fill(42);
+        let peer = "192.0.2.1:32853".parse().unwrap();
+        let reply = binding_reply(&request, peer).unwrap();
+        assert_eq!(&reply[4..20], &request[4..20]);
+        assert_eq!(&reply[26..], &[0xa1, 0x47, 0xe1, 0x12, 0xa6, 0x43]);
+        for n in 0..20 {
+            assert!(binding_reply(&request[..n], peer).is_none());
+        }
+        request[3] = 4;
+        assert!(binding_reply(&request, peer).is_none());
+        let mut check = request.to_vec();
+        check.extend_from_slice(&[0, 6, 0, 0]);
+        assert!(binding_reply(&check, peer).is_none());
+    }
+
     /// 收包直到拿到 RELAY_IN（中间可能有 PEER_WANTS/探测包等干扰）。
     fn recv_relay_in(sock: &UdpSocket, timeout: Duration) -> Option<Vec<u8>> {
         let deadline = Instant::now() + timeout;
         let mut buf = [0u8; 2048];
         while Instant::now() < deadline {
-            match sock.recv_from(&mut buf) {
-                Ok((n, _)) => {
-                    if let Ok(RelayMsg::RelayIn { payload, .. }) = RelayMsg::decode(&buf[..n]) {
-                        return Some(payload);
-                    }
+            if let Ok((n, _)) = sock.recv_from(&mut buf) {
+                if let Ok(RelayMsg::RelayIn { payload, .. }) = RelayMsg::decode(&buf[..n]) {
+                    return Some(payload);
                 }
-                Err(_) => {}
             }
         }
         None

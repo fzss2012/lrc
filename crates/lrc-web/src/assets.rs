@@ -19,6 +19,26 @@ pub fn get(path: &str) -> Option<Asset> {
             body: include_bytes!("../web/app.js"),
             content_type: "text/javascript; charset=utf-8",
         },
+        "/session.js" => Asset {
+            body: include_bytes!("../web/session.js"),
+            content_type: "text/javascript; charset=utf-8",
+        },
+        "/rtc.js" => Asset {
+            body: include_bytes!("../web/rtc.js"),
+            content_type: "text/javascript; charset=utf-8",
+        },
+        "/device.js" => Asset {
+            body: include_bytes!("../web/device.js"),
+            content_type: "text/javascript; charset=utf-8",
+        },
+        "/touch.js" => Asset {
+            body: include_bytes!("../web/touch.js"),
+            content_type: "text/javascript; charset=utf-8",
+        },
+        "/zoom.js" => Asset {
+            body: include_bytes!("../web/zoom.js"),
+            content_type: "text/javascript; charset=utf-8",
+        },
         "/lrc.js" => Asset {
             body: include_bytes!("../web/lrc.js"),
             content_type: "text/javascript; charset=utf-8",

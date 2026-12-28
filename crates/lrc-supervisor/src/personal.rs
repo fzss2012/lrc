@@ -39,6 +39,18 @@ pub struct PersonalSnapshot {
     pub error: Option<String>,
 }
 
+impl PersonalSnapshot {
+    pub fn controller_name(&self, id: &str) -> Option<String> {
+        if lrc_directory::is_web_controller(id) {
+            return Some("Web 浏览器".into());
+        }
+        self.devices
+            .iter()
+            .find(|d| d.id == id)
+            .map(|d| lrc_directory::display_name(id, &d.name, &self.devices))
+    }
+}
+
 type Event = Box<dyn FnOnce(&mut PersonalDaemon) + Send>;
 type NetworkJob = Box<dyn FnOnce(&DirectoryClient) -> Event + Send>;
 type Reply<T> = mpsc::Sender<Result<T, String>>;
@@ -130,6 +142,8 @@ pub struct PersonalDaemon {
     udp_ready: bool,
     tcp_ready: bool,
     host_retry: Instant,
+    rtc: Option<Child>,
+    rtc_retry: Instant,
     tunnel: Option<Child>,
     tunnel_generation: u64,
     tunnel_retry: Instant,
@@ -231,6 +245,8 @@ impl PersonalDaemon {
                 udp_ready: false,
                 tcp_ready: false,
                 host_retry: now,
+                rtc: None,
+                rtc_retry: now,
                 tunnel: None,
                 tunnel_generation: 0,
                 tunnel_retry: now,
@@ -667,6 +683,13 @@ impl PersonalDaemon {
             .into_iter()
             .filter(|s| !self.ending.contains(&s.id))
             .collect();
+        if self.state.incoming_path.as_deref() == Some("tcp")
+            && self.state.sessions.iter().any(|s| {
+                Some(&s.id) == self.active_id.as_ref() && s.path == "webrtc"
+            })
+        {
+            self.state.incoming_path = Some("webrtc".into());
+        }
         self.state.updated_at = snapshot.updated_at;
         self.state.directory_fresh = true;
         self.state.revision += 1;
@@ -822,10 +845,7 @@ impl PersonalDaemon {
         };
         let name = self
             .state
-            .devices
-            .iter()
-            .find(|d| d.id == *controller)
-            .map(|d| d.name.clone())
+            .controller_name(controller)
             .unwrap_or_else(|| controller.clone());
         self.state.incoming_name = Some(name);
         self.state.incoming_path = Some(path.to_string());
@@ -888,6 +908,13 @@ impl PersonalDaemon {
             }
             (Some("lookup"), Some(id), None, None) => self.lookup(id.to_owned()),
             (Some("connected"), Some(id), Some(path), None) => self.connected(id, path),
+            (Some("path"), Some(path @ ("direct_udp" | "relay_udp")), None, None)
+                if self.active_id.is_some()
+                    && matches!(self.state.incoming_path.as_deref(), Some("direct_udp" | "relay_udp")) =>
+            {
+                self.state.incoming_path = Some(path.to_owned());
+                self.changed();
+            }
             (Some("disconnected"), Some(id), None, None) => self.disconnected(id),
             _ => {}
         }
@@ -906,6 +933,7 @@ impl PersonalDaemon {
             }
         }
         if exited(&mut self.host) {
+            stop(&mut self.rtc);
             if let Some(id) = self.active_id.clone() {
                 self.disconnected(&id);
             }
@@ -922,6 +950,17 @@ impl PersonalDaemon {
                 self.state.error = Some(format!("启动画面服务失败：{e}"));
             }
             self.host_retry = now + RETRY;
+        }
+        if exited(&mut self.rtc) {
+            self.rtc_retry = now + RETRY;
+        }
+        // The bridge is optional. Older installs and explicit relay/off policies
+        // keep their original behavior; a failed bridge never disables the host.
+        if self.tcp_ready && self.cfg.p2p == "auto" && self.rtc.is_none() && now >= self.rtc_retry {
+            self.rtc_retry = now + Duration::from_secs(15);
+            if let Err(e) = self.spawn_rtc() {
+                log::warn!("WebRTC 助手启动失败：{e}");
+            }
         }
         if exited(&mut self.tunnel) {
             self.tunnel_generation += 1;
@@ -940,6 +979,36 @@ impl PersonalDaemon {
             }
             self.tunnel_retry = now + RETRY;
         }
+    }
+
+    fn spawn_rtc(&mut self) -> Result<(), String> {
+        let exe = std::env::current_exe()
+            .map_err(|e| e.to_string())?
+            .with_file_name(format!("lrc-webrtc{}", std::env::consts::EXE_SUFFIX));
+        if !exe.is_file() {
+            return Ok(());
+        }
+        let config = serde_json::json!({
+            "directory": DEFAULT_ENDPOINT,
+            "token": self.token().ok_or("请先登录")?,
+            "local": self.cfg.host_addr(),
+            "stun": DirectoryClient::default().rtc_stun(),
+        });
+        let mut command = Command::new(exe);
+        command
+            .env_remove("LRC_PASSWORD")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null());
+        let mut child = self.spawn_background(&mut command)?;
+        // Keep stdin open for the lifetime of this login. The helper exits on
+        // EOF even when the panel is killed without running its shutdown code.
+        if let Err(e) = writeln!(child.stdin.as_mut().expect("piped stdin"), "{config}") {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e.to_string());
+        }
+        self.rtc = Some(child);
+        Ok(())
     }
 
     fn spawn_host(&mut self) -> Result<(), String> {
@@ -1025,6 +1094,8 @@ impl PersonalDaemon {
             std::thread::sleep(Duration::from_millis(10));
         }
         stop(&mut self.host);
+        stop(&mut self.rtc);
+        self.rtc_retry = Instant::now();
         self.clear_admission();
         self.tcp_ready = false;
         self.udp_ready = false;

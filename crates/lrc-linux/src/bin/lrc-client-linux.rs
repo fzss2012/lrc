@@ -642,6 +642,9 @@ impl Shared {
     }
 
     fn set_udp_stats(&self, stats: UdpStats) {
+        if let Some(path) = stats.reprobe_path {
+            self.set_path(path);
+        }
         self.udp_rtt_x10
             .store((f64::from(stats.rtt_ms) * 10.0) as u64, Ordering::Relaxed);
         self.udp_loss
@@ -1208,6 +1211,9 @@ fn handshake(
             )))
         }
         Err(e) => return Err(e),
+    }
+    if cfg.session_id.is_some() && cfg.p2p == P2pMode::Auto {
+        account::enable_reprobe(&reader, &cfg.password, Role::Controller, hello, server, route);
     }
     log::info!("认证通过");
 

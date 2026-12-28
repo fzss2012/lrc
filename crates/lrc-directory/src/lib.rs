@@ -82,6 +82,12 @@ pub struct Device {
     pub room: u32,
 }
 
+/// The gateway reserves this exact ID format for controller-only Web logins.
+pub fn is_web_controller(id: &str) -> bool {
+    id.strip_prefix("web-")
+        .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
 pub fn display_name(id: &str, name: &str, devices: &[Device]) -> String {
     let mut others = devices
         .iter()
@@ -227,6 +233,8 @@ impl Snapshot {
         for line in lines {
             let [tag, id, a, b, c, d] = row(line)?;
             match tag.as_str() {
+                // Older directories and local caches included browsers as computers.
+                "device" if is_web_controller(&id) => continue,
                 "device" => result.devices.push(Device {
                     id,
                     name: a,
@@ -281,6 +289,15 @@ impl Default for DirectoryClient {
 }
 
 impl DirectoryClient {
+    /// Custom directories must not publish client addresses to the release STUN service.
+    pub fn rtc_stun(&self) -> String {
+        if self.endpoint == DEFAULT_ENDPOINT {
+            format!("stun:{DEFAULT_SIGNAL}")
+        } else {
+            String::new()
+        }
+    }
+
     pub fn new(endpoint: &str) -> Result<Self> {
         let authority = endpoint
             .strip_prefix("https://")
@@ -361,6 +378,17 @@ impl DirectoryClient {
     }
     pub fn allocate(&self, token: &str, target_id: &str) -> Result<Grant> {
         Grant::decode(&self.request("allocate", &[("token", token), ("target", target_id)])?)
+    }
+    pub fn rtc_offer(&self, token: &str, session_id: &str, offer: &str) -> Result<String> {
+        self.request(
+            "rtcoffer",
+            &[("token", token), ("session", session_id), ("offer", offer)],
+        )
+    }
+    /// Cancel the WebRTC attempt. True when the previous transport is released.
+    pub fn rtc_fallback(&self, token: &str, session_id: &str) -> Result<bool> {
+        self.request("rtcfallback", &[("token", token), ("session", session_id)])
+            .map(|reply| reply != "draining")
     }
     pub fn incoming(&self, token: &str, session_id: &str) -> Result<Grant> {
         Grant::decode(&self.request("incoming", &[("token", token), ("session", session_id)])?)
@@ -459,6 +487,22 @@ mod tests {
         };
         assert_eq!(Snapshot::decode(&s.encode()).unwrap(), s);
         assert!(Snapshot::decode("snapshot\t1\ndevice\tid\t%FG\toffline\t0\t1").is_err());
+    }
+
+    #[test]
+    fn legacy_web_devices_are_omitted_but_session_identity_is_preserved() {
+        let web = "web-0123456789abcdef0123456789abcdef";
+        let snapshot = Snapshot::decode(&format!(
+            "snapshot\t12\ndevice\t{web}\tWeb\toffline\t10\t1\n\
+             device\tweb-office-computer\tWeb\toffline\t10\t2\n\
+             session\ts\t{web}\tweb-office-computer\tactive\tdirect_udp"
+        ))
+        .unwrap();
+        assert_eq!(snapshot.devices.len(), 1);
+        assert_eq!(snapshot.devices[0].id, "web-office-computer");
+        assert_eq!(snapshot.sessions[0].controller_id, web);
+        assert!(!is_web_controller(&format!("{web}0")));
+        assert!(!is_web_controller(&web.replace('a', "z")));
     }
 
     #[test]

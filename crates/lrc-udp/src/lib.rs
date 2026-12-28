@@ -47,6 +47,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub mod media;
+mod reprobe;
 
 /// 单条消息上限（与 TCP 传输层的 MAX_PAYLOAD 对齐）。
 pub const MAX_MESSAGE: usize = 8 * 1024 * 1024;
@@ -195,6 +196,8 @@ impl PeerMode {
 /// 运行期统计（供 --stats 与自适应控制器使用）。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct UdpStats {
+    /// Current path of a managed session that started on the relay.
+    pub reprobe_path: Option<&'static str>,
     pub rtt_ms: f32,
     pub loss_permille: u16,
     /// 发出的分片数（含重传）
@@ -332,6 +335,7 @@ struct Inner {
     socket: UdpSocket,
     peer: SocketAddr,
     mode: PeerMode,
+    probes: Option<reprobe::Probes>,
     conn_id: u32,
 
     // ---- 发送侧 ----
@@ -396,8 +400,12 @@ struct Inner {
 }
 
 impl Inner {
-    fn send_addr(&self) -> SocketAddr {
-        self.mode.send_addr(self.peer)
+    fn live_mode(&self) -> PeerMode {
+        if self.probes.as_ref().is_some_and(|p| p.direct) {
+            PeerMode::Direct
+        } else {
+            self.mode
+        }
     }
 
     /// 把一包按当前模式封好（relay 模式加信封）。
@@ -446,16 +454,20 @@ impl Inner {
     }
 
     fn flush(&mut self) {
-        let addr = self.send_addr();
+        let active = self.live_mode();
+        let addr = active.send_addr(self.peer);
+        // Queued fragments (including retransmissions) retain their relay
+        // envelopes. Choose the wire format at send time, not enqueue time.
+        let skip = if active != self.mode { RELAY_HDR } else { 0 };
         let mut sent = 0usize;
         while let Some(front) = self.out_queue.front() {
             if sent >= FLUSH_BURST {
                 return;
             }
             sent += 1;
-            match self.socket.send_to(front, addr) {
+            match self.socket.send_to(&front[skip..], addr) {
                 Ok(_) => {
-                    self.sent_bytes += front.len() as u64;
+                    self.sent_bytes += (front.len() - skip) as u64;
                     self.out_queue.pop_front();
                     self.last_send_any = Instant::now();
                 }
@@ -469,14 +481,32 @@ impl Inner {
         }
     }
 
+    fn poll_io(&mut self) {
+        self.pump();
+        self.drive();
+    }
+
+    /// 可靠读取和 tick 即使没收到新包也要检查队头超时。混合读取只在到包时推进交付。
+    fn poll_reliable(&mut self) {
+        self.poll_io();
+        if self.deliver_ready(Instant::now()) {
+            // 跳帧后立刻 ACK，释放发送端的在途窗口。
+            self.send_ack(true);
+        }
+    }
+
     /// 抽干 socket（非阻塞），最多 PUMP_BATCH 个包。
     fn pump(&mut self) {
         let mut buf = [0u8; DATA_HDR + MTU_PAYLOAD + RELAY_HDR + 8];
         for _ in 0..PUMP_BATCH {
             match self.socket.recv_from(&mut buf) {
-                Ok((n, _from)) => {
-                    let packet = buf[..n].to_vec();
-                    self.handle_packet(&packet);
+                Ok((n, from)) => {
+                    if let Some(probes) = &mut self.probes {
+                        if !probes.accept(&self.socket, from, &buf[..n], Instant::now()) {
+                            continue;
+                        }
+                    }
+                    self.handle_packet(&buf[..n]);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
                 Err(e) => {
@@ -1009,6 +1039,9 @@ impl Inner {
     /// 驱动重传与保活（不发数据也不会掉线）。
     fn drive(&mut self) {
         let now = Instant::now();
+        if let Some(probes) = &mut self.probes {
+            probes.tick(&self.socket, now);
+        }
         // ACK 腾出窗口后，把 backlog 里的消息放进来
         self.pump_backlog();
 
@@ -1174,6 +1207,7 @@ impl UdpConn {
             socket,
             peer,
             mode,
+            probes: None,
             conn_id,
             next_seq: 0,
             unacked: BTreeMap::new(),
@@ -1291,8 +1325,7 @@ impl UdpConn {
         g.pump_backlog();
         if !g.backlog.is_empty() {
             // 窗口满：顺手抽一下 socket 把 ACK 收进来，避免"只发不收"的调用方把窗口堵死
-            g.pump();
-            g.drive();
+            g.poll_io();
         }
         g.flush();
         Ok(())
@@ -1341,44 +1374,14 @@ impl UdpConn {
     /// - Ok(Some(0x81..=0x84))：out 是一条完整 v2 媒体数据报（含首字节 kind）
     /// - Ok(None)：超时；Err(TimedOut)：连续 DEAD_AFTER 无对端任何包（断线）
     pub fn recv_event(&self, out: &mut Vec<u8>, timeout: Duration) -> io::Result<Option<u8>> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            let (msg, media, dead) = {
-                let mut g = self.lock();
-                g.pump();
-                g.drive();
-                let msg = g.ready.pop_front();
-                // 只有没有控制消息时才取媒体；否则媒体会被 pop 出来丢掉
-                let media = if msg.is_none() {
-                    g.recv_media.pop_front()
-                } else {
-                    None
-                };
-                (msg, media, g.dead)
-            };
-            if let Some(m) = msg {
-                out.clear();
-                out.extend_from_slice(&m.payload);
-                return Ok(Some(0));
+        self.recv_with(out, timeout, |g| {
+            g.poll_io();
+            if let Some(msg) = g.ready.pop_front() {
+                return Some((0, msg.payload));
             }
-            if let Some(m) = media {
-                let kind = m.first().copied().unwrap_or(0);
-                out.clear();
-                out.extend_from_slice(&m);
-                return Ok(Some(kind));
-            }
-            if dead {
-                let secs = dead_after().as_millis() as f64 / 1000.0;
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("udp: 对端 {secs:.1} 秒无响应（NAT 映射可能已过期）"),
-                ));
-            }
-            if Instant::now() >= deadline {
-                return Ok(None);
-            }
-            std::thread::sleep(POLL);
-        }
+            let media = g.recv_media.pop_front()?;
+            Some((media.first().copied().unwrap_or(0), media))
+        })
     }
 
     /// 阻塞最多 timeout 等一条完整消息。
@@ -1388,27 +1391,31 @@ impl UdpConn {
     /// - Err(TimedOut) 连续 DEAD_AFTER（默认 6s，`LRC_UDP_DEAD_MS` 可覆盖）没收到对端任何包（当成断线）
     /// - Err 其它致命 IO 错误
     pub fn recv_timeout(&self, out: &mut Vec<u8>, timeout: Duration) -> io::Result<Option<usize>> {
+        self.recv_with(out, timeout, |g| {
+            g.poll_reliable();
+            let msg = g.ready.pop_front()?;
+            g.last_delivered = Some((msg.conn_id, msg.seq));
+            Some((msg.payload.len(), msg.payload))
+        })
+    }
+
+    /// 锁内只轮询并取出一条消息。锁外复制和等待，已取到的消息优先于死链和超时。
+    fn recv_with<T>(
+        &self,
+        out: &mut Vec<u8>,
+        timeout: Duration,
+        poll: impl Fn(&mut Inner) -> Option<(T, Vec<u8>)>,
+    ) -> io::Result<Option<T>> {
         let deadline = Instant::now() + timeout;
         loop {
             let (msg, dead) = {
                 let mut g = self.lock();
-                g.pump();
-                g.drive();
-                if g.deliver_ready(Instant::now()) {
-                    // 有消息被跳帧丢弃：立刻 ACK 一次，别让发送端在途窗口白占。
-                    g.send_ack(true);
-                }
-                let msg = g.ready.pop_front();
-                if let Some(msg) = &msg {
-                    g.last_delivered = Some((msg.conn_id, msg.seq));
-                }
-                (msg, g.dead)
+                (poll(&mut g), g.dead)
             };
-            if let Some(m) = msg {
-                let n = m.payload.len();
+            if let Some((result, payload)) = msg {
                 out.clear();
-                out.extend_from_slice(&m.payload);
-                return Ok(Some(n));
+                out.extend_from_slice(&payload);
+                return Ok(Some(result));
             }
             if dead {
                 let secs = dead_after().as_millis() as f64 / 1000.0;
@@ -1458,24 +1465,17 @@ impl UdpConn {
     /// 驱动内部状态机（重传/保活/收包）。上层每 10–50 ms 调一次，
     /// 或者用 recv_timeout 内部自动驱动（实现里二选一，但要保证**不发数据也不会掉线**）。
     pub fn tick(&self) -> io::Result<()> {
-        let mut g = self.lock();
-        g.pump();
-        g.drive();
-        if g.deliver_ready(Instant::now()) {
-            g.send_ack(true);
-        }
+        self.lock().poll_reliable();
         Ok(())
     }
 
     pub fn stats(&self) -> UdpStats {
         let g = self.lock();
         let expected = g.recv_frags + g.nack_missing;
-        let loss = if expected == 0 {
-            0
-        } else {
-            ((g.nack_missing.saturating_mul(1000)) / expected).min(1000) as u16
-        };
+        let loss = g.nack_missing.saturating_mul(1000)
+            .checked_div(expected).unwrap_or(0).min(1000) as u16;
         UdpStats {
+            reprobe_path: g.probes.as_ref().map(|_| g.live_mode().kind()),
             rtt_ms: g.srtt_ms,
             loss_permille: loss,
             sent_frags: g.sent_frags,
@@ -1507,8 +1507,19 @@ impl UdpConn {
         self.lock().queue_dropped
     }
 
+    /// Only managed, mutually authenticated relay sessions have keys and
+    /// an eligible peer candidate. Explicit relay-only links omit it.
+    pub fn enable_reprobe(&self, tx: [u8; 32], rx: [u8; 32]) {
+        let mut g = self.lock();
+        if let PeerMode::Relay { relay, dst_tag: 0, .. } = g.mode {
+            if g.confirmed_peer.is_some() && g.peer != relay && g.probes.is_none() {
+                g.probes = Some(reprobe::Probes::new(relay, g.peer, tx, rx));
+            }
+        }
+    }
+
     pub fn mode(&self) -> PeerMode {
-        self.lock().mode
+        self.lock().live_mode()
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -1988,6 +1999,43 @@ mod tests {
 
     /// 假 relay：把 [0x10][dst_tag] 换成 [0x90][src_tag] 后转给对方。
     #[test]
+    fn switching_paths_reframes_queued_and_retried_packets_without_renumbering() {
+        let (relay, peer) = (bind(), bind());
+        let relay_addr = relay.local_addr().unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        let mode = PeerMode::Relay { relay: relay_addr, src_tag: 4, dst_tag: 0 };
+        relay.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        for v2 in [false, true] {
+            let conn = UdpConn::new(bind(), peer_addr, mode).unwrap();
+            conn.set_v2(v2);
+            conn.enable_reprobe([1; 32], [2; 32]);
+            assert!(conn.lock().probes.is_none(), "no migration before authentication");
+            conn.lock().confirmed_peer = Some(123);
+            conn.enable_reprobe([1; 32], [2; 32]);
+            conn.send(b"frame").unwrap();
+            let mut initial = [0; 128];
+            let n = relay.recv(&mut initial).unwrap();
+            assert_eq!(initial[0], RELAY_OUT);
+            let mut g = conn.lock();
+            let queued = g.unacked.values().next().unwrap().frags[0].clone();
+            g.out_queue.push_back(queued.clone());
+            g.probes.as_mut().unwrap().direct = true;
+            g.flush();
+            let mut wire = [0; 128];
+            let received = peer.recv(&mut wire).unwrap();
+            assert_eq!(&wire[..received], &initial[RELAY_HDR..n]);
+            assert_eq!(wire[0], if v2 { CONTROL_KIND } else { TYPE_DATA });
+            g.out_queue.push_back(queued);
+            g.probes.as_mut().unwrap().direct = false;
+            g.flush();
+            let received = relay.recv(&mut wire).unwrap();
+            assert_eq!(&wire[..received], &initial[..n]);
+            assert_eq!(g.unacked.len(), 1);
+        }
+    }
+
+    #[test]
     fn relay_mode_wraps_and_unwraps_envelope() {
         let pa = bind();
         let pb = bind();
@@ -2246,7 +2294,7 @@ mod tests {
         assert!(dead_ms > 0, "12 秒内都没判死链");
         println!("[9 判死] {dead_ms}ms 后返回 TimedOut：{msg}");
         assert!(
-            dead_ms >= 5_500 && dead_ms <= 9_000,
+            (5_500..=9_000).contains(&dead_ms),
             "判死时刻应在 6 秒附近（5.5~9s），实际 {dead_ms}ms"
         );
         assert!(msg.contains("6.0"), "错误信息应写明 6.0 秒，实际: {msg}");
@@ -2316,7 +2364,7 @@ mod tests {
             while !s.load(Ordering::Relaxed) {
                 if let Ok((len, from)) = px.recv_from(&mut buf) {
                     n += 1;
-                    if drop_every > 0 && n % u64::from(drop_every) == 0 {
+                    if n.checked_rem(u64::from(drop_every)) == Some(0) {
                         d.fetch_add(1, Ordering::Relaxed);
                     } else {
                         let dst = if from == a_addr { b_addr } else { a_addr };
@@ -2437,6 +2485,51 @@ mod tests {
 
     fn set_expect(conn: &UdpConn, seq: u32) {
         conn.lock().expect_seq = seq;
+    }
+
+    #[test]
+    fn polling_event_prioritizes_control_and_keeps_peer_unconfirmed() {
+        let conn = recv_side_conn(None);
+        conn.set_v2(true);
+        {
+            let mut g = conn.lock();
+            g.push_media(&[0x81, 9]);
+            g.ready.push_back(ReadyMsg {
+                conn_id: 42,
+                seq: 0,
+                payload: vec![1, 2],
+            });
+        }
+        let mut out = Vec::new();
+        assert_eq!(conn.recv_event(&mut out, Duration::ZERO).unwrap(), Some(0));
+        assert_eq!(out, [1, 2]);
+        assert_eq!(conn.lock().last_delivered, None);
+        assert_eq!(conn.recv_timeout(&mut out, Duration::ZERO).unwrap(), None);
+        assert_eq!(out, [1, 2]);
+        assert_eq!(conn.recv_event(&mut out, Duration::ZERO).unwrap(), Some(0x81));
+        assert_eq!(out, [0x81, 9]);
+    }
+
+    #[test]
+    fn polling_only_tick_and_reliable_receive_expire_stalls_and_ack() {
+        for tick_first in [false, true] {
+            let conn = recv_side_conn(Some(Duration::from_millis(100)));
+            insert_msg(&conn, 1, Instant::now() - Duration::from_millis(200), 2, 2);
+            let mut out = Vec::new();
+            assert_eq!(conn.recv_event(&mut out, Duration::ZERO).unwrap(), None);
+            assert_eq!(conn.stats().acks_sent, 0);
+            if tick_first {
+                conn.tick().unwrap();
+                assert_eq!(conn.stats().acks_sent, 1);
+                assert_eq!(conn.lock().last_delivered, None);
+            }
+            assert_eq!(conn.recv_timeout(&mut out, Duration::ZERO).unwrap(), Some(2));
+            assert_eq!(out, [0, 1]);
+            let g = conn.lock();
+            assert_eq!(g.dropped_stalled, 1);
+            assert_eq!(g.acks_sent, 1);
+            assert_eq!(g.last_delivered, Some((g.conn_id, 1)));
+        }
     }
 
     #[test]

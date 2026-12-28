@@ -808,9 +808,12 @@ struct Shared {
     sent_bytes: AtomicU64,
     /// 客户端请求整帧
     request_full: AtomicBool,
+    /// v1 客户端的帧率上限。未收到提示时沿用本机设置。
+    frame_rate_hint: AtomicU16,
     /// 客户端请求切换显示输出（-1 = 无请求）；采集线程取走后清回 -1
     select_display: AtomicI32,
     /// UDP 链路的 RTT（毫秒 ×10）与丢包（千分比），由读线程发布
+    path_status: lrc_transport::managed::PathStatus,
     udp_rtt_x10: AtomicU32,
     udp_loss_permille: AtomicU32,
     /// 本次会话是否协商开启窗口模式（决定读线程是否接受 SelectWindow）
@@ -850,7 +853,9 @@ impl Shared {
             ack_valid_until_ms: AtomicU64::new(0),
             sent_bytes: AtomicU64::new(0),
             request_full: AtomicBool::new(false),
+            frame_rate_hint: AtomicU16::new(u16::MAX),
             select_display: AtomicI32::new(-1),
+            path_status: Default::default(),
             udp_rtt_x10: AtomicU32::new(0),
             udp_loss_permille: AtomicU32::new(0),
             window_mode: AtomicBool::new(false),
@@ -871,6 +876,12 @@ impl Shared {
 
     fn stop(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
+    }
+
+    fn capture_intervals(&self, block_fps: u32, video_fps: u32) -> (Duration, Duration) {
+        let hint = u32::from(self.frame_rate_hint.load(Ordering::Relaxed));
+        let interval = |cap: u32| Duration::from_secs_f64(1.0 / f64::from(cap.min(hint).max(1)));
+        (interval(block_fps), interval(video_fps))
     }
 
     fn input_enabled(&self, feature: u32) -> bool {
@@ -1136,6 +1147,7 @@ impl Shared {
     }
 
     fn set_udp_stats(&self, st: lrc_udp::UdpStats) {
+        self.path_status.observe(&st);
         let rtt = if st.rtt_ms.is_finite() && st.rtt_ms > 0.0 {
             (st.rtt_ms * 10.0).min(60_000.0) as u32
         } else {
@@ -2729,6 +2741,9 @@ fn await_auth(
         return Err("连接鉴权失败".into());
     }
     reader.confirm_udp_peer();
+    if let Some(key) = secret {
+        account::enable_reprobe(reader, key, Role::Host, hello, server, route);
+    }
     Ok(())
 }
 
@@ -2856,6 +2871,10 @@ fn handle_incoming(payload: &[u8], shared: &Arc<Shared>) {
         Message::VideoAck(ack) => {
             shared.note_ack(ack.seq, ack.recv_bytes);
             log::trace!("ack seq={} recv_bytes={}", ack.seq, ack.recv_bytes);
+        }
+        Message::FrameRate(fr) if shared.proto_version() == 1 => {
+            // PROTOCOL §5.4。允许在中继降档或恢复直连时更新，v2 仍按媒体协商节拍。
+            shared.frame_rate_hint.store(fr.fps.clamp(1, 120), Ordering::Relaxed);
         }
         Message::RequestFull => {
             shared.request_full.store(true, Ordering::Relaxed);
@@ -3879,11 +3898,9 @@ fn capture_loop(
             args.video.label()
         ),
     }
-    let video_interval = Duration::from_secs_f64(1.0 / f64::from(video_fps.max(1)));
     let mut video_gen: u32 = 0;
     let mut last_video_counters = (0u64, 0u64);
     let mut block_traffic = lrc_adapt::BlockTraffic::default();
-    let frame_interval = Duration::from_secs_f64(1.0 / f64::from(args.fps.max(1)));
     let mut next_grab_at = Instant::now();
     let session_start = Instant::now();
 
@@ -4245,7 +4262,7 @@ fn capture_loop(
                     dvaus as f64 / d,
                     total_video_dropped,
                     mode_switch.available(),
-                    path,
+                    shared.path_status.current(path),
                     shared.udp_rtt_ms(),
                     shared.udp_loss_permille(),
                     sec.encode_us_max,
@@ -4319,6 +4336,8 @@ fn capture_loop(
             continue;
         }
 
+        // 块模式和视频模式分别受 --fps 和 --video-max-fps 限制，提示只能降低上限。
+        let (frame_interval, video_interval) = shared.capture_intervals(args.fps, video_fps);
         let scheduled_grab = next_grab_at;
         next_grab_at = next_capture_at(scheduled_grab, now, frame_interval);
 
@@ -4974,7 +4993,7 @@ fn capture_loop(
         total.idle,
         total.dropped,
         total.full_resends,
-        path
+        shared.path_status.current(path)
     );
     if let Some(summary) = shared.v2_summary() {
         log::info!("v2 媒体统计：{summary}");
@@ -5066,6 +5085,37 @@ mod tests {
         let (_client, reader) =
             link::from_tcp(lrc_transport::Conn::from_tcp(client).unwrap()).unwrap();
         (Arc::new(Shared::new(writer)), reader)
+    }
+
+    #[test]
+    fn frame_rate_hints_update_v1_capture_without_exceeding_local_caps() {
+        let (shared, _reader) = text_test_session();
+        let hint = |fps| {
+            handle_incoming(&Message::FrameRate(lrc_proto::FrameRate { fps }).encode(), &shared);
+        };
+        let interval = |fps: u32| Duration::from_secs_f64(1.0 / f64::from(fps));
+        assert_eq!(shared.capture_intervals(30, 60), (interval(30), interval(60)));
+        for fps in [20, 8, 16] {
+            hint(fps);
+            let dt = interval(u32::from(fps));
+            assert_eq!(shared.capture_intervals(30, 60), (dt, dt));
+        }
+        hint(60);
+        assert_eq!(shared.capture_intervals(30, 48), (interval(30), interval(48)));
+        hint(0);
+        assert_eq!(shared.capture_intervals(30, 60), (interval(1), interval(1)));
+        hint(999);
+        assert_eq!(shared.capture_intervals(240, 60), (interval(120), interval(60)));
+    }
+
+    #[test]
+    fn v1_frame_rate_hint_does_not_change_v2_cadence() {
+        let (shared, _reader) = text_test_session();
+        shared.set_proto_version(PROTO_VERSION_V2);
+        let baseline = shared.capture_intervals(60, 144);
+        let msg = Message::FrameRate(lrc_proto::FrameRate { fps: 8 });
+        handle_incoming(&msg.encode(), &shared);
+        assert_eq!(shared.capture_intervals(60, 144), baseline);
     }
 
     #[test]

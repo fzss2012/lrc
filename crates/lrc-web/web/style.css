@@ -1,4 +1,5 @@
 :root {
+  --view-height: 100vh;
   color-scheme: dark;
   --bg: #070a10;
   --panel: #0f141d;
@@ -18,6 +19,10 @@
   --mono: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
 }
 
+@supports (height: 100dvh) {
+  :root { --view-height: 100dvh; }
+}
+
 *, *::before, *::after { box-sizing: border-box; }
 
 [hidden] { display: none !important; }
@@ -33,7 +38,6 @@ html, body {
 }
 
 body {
-  min-height: 100dvh;
   overflow: hidden;
 }
 
@@ -51,12 +55,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   outline-offset: 2px;
 }
 
-#app {
-  min-height: 100dvh;
-}
-
 .view {
-  min-height: 100dvh;
+  height: var(--view-height);
 }
 
 /* ───────────── 登录页 ───────────── */
@@ -65,7 +65,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 28px 18px;
+  padding: max(24px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
+           max(24px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
   background:
     radial-gradient(900px 520px at 15% 0%, rgba(79, 140, 255, 0.18), transparent 62%),
     radial-gradient(760px 520px at 100% 100%, rgba(124, 108, 255, 0.14), transparent 60%),
@@ -74,6 +75,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 }
 
 .login-card {
+  margin-block: auto;
   width: min(460px, 100%);
   padding: 34px 32px 26px;
   border: 1px solid var(--line);
@@ -105,7 +107,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   box-shadow: none;
 }
 
-.brand h1 {
+.brand h1, .device-heading h1 {
   margin: 0 0 4px;
   font-size: 22px;
   font-weight: 650;
@@ -116,6 +118,32 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   margin: 0;
   color: var(--muted);
   font-size: 12.5px;
+}
+
+.login-modes {
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+  margin-bottom: 20px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+
+.login-modes button {
+  flex: 1;
+  border: 0;
+  border-radius: 8px;
+  height: 36px;
+  background: transparent;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.login-modes button[aria-pressed="true"] {
+  color: var(--text);
+  background: #1a2b47;
+  box-shadow: inset 0 0 0 1px rgba(110, 168, 255, 0.25);
 }
 
 #loginForm {
@@ -136,8 +164,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   gap: 8px;
 }
 
-.password-row input {
-  flex: 1;
+#loginForm input {
   min-width: 0;
   height: 44px;
   padding: 0 14px;
@@ -148,11 +175,13 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
-.password-row input::placeholder {
+.password-row input { flex: 1; }
+
+#loginForm input::placeholder {
   color: #64748b;
 }
 
-.password-row input:focus {
+#loginForm input:focus {
   border-color: rgba(110, 168, 255, 0.8);
   box-shadow: 0 0 0 4px rgba(79, 140, 255, 0.14);
   outline: none;
@@ -218,22 +247,103 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 }
 
 .login-hints li::marker { color: rgba(110, 168, 255, 0.75); }
+#accountHint { padding-left: 0; }
 
 .login-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
   margin-top: 16px;
-  text-align: right;
-  color: #64748b;
+  color: var(--muted);
   font-family: var(--mono);
   font-size: 11px;
 }
+
+.device-mode {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font: 12px var(--font);
+}
+
+#deviceMode {
+  min-height: 34px;
+  color: #cbd5e1;
+  background: #141c2a;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  padding-inline: 8px;
+}
+
+/* 账号设备列表 */
+.devices-card { width: min(580px, 100%); }
+.device-heading, .device-summary, .device-list li {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+.device-heading > div, .device-info { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.device-summary {
+  justify-content: space-between;
+  margin: 24px 0 10px;
+  color: var(--muted);
+  font-size: 13px;
+}
+#deviceMessage, #emptyDevices {
+  padding: 14px;
+  color: #b8c6da;
+  border-radius: 10px;
+  background: rgba(110, 168, 255, 0.09);
+  line-height: 1.65;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+#deviceMessage[data-error="true"] {
+  color: #ffadad;
+  background: rgba(255, 123, 123, 0.1);
+}
+.device-list { margin: 0; padding: 0; list-style: none; }
+.device-list li { border-top: 1px solid var(--line); padding: 16px 0; }
+.device-list li:last-child { padding-bottom: 4px; }
+.device-list li::before {
+  content: "";
+  flex: none;
+  width: 24px;
+  height: 16px;
+  border-radius: 4px;
+  border: 2px solid #73859f;
+  box-shadow: 0 8px 0 -6px #73859f;
+}
+.device-status {
+  display: block;
+  margin-top: 5px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.device-status::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+[data-status="available"] .device-status { color: var(--ok); }
+[data-status="preparing"] .device-status, [data-status="busy"] .device-status { color: var(--warn); }
+.device-list button { height: 38px; min-width: 78px; }
+.device-list button:disabled { background: var(--line); color: var(--muted); box-shadow: none; cursor: default; }
 
 /* ───────────── 远程桌面 ───────────── */
 
 .remote-view {
   display: flex;
   flex-direction: column;
-  height: 100dvh;
   min-height: 0;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right)
+           env(safe-area-inset-bottom) env(safe-area-inset-left);
   background: #070a10;
 }
 
@@ -242,6 +352,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 }
 
 .toolbar {
+  position: relative;
   flex: none;
   display: flex;
   align-items: center;
@@ -254,16 +365,24 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   z-index: 5;
 }
 
-.toolbar-left, .toolbar-right {
+.toolbar-left, .toolbar-right, .secondary-tools {
   display: flex;
   align-items: center;
   gap: 10px;
   min-width: 0;
 }
 
-.toolbar-right {
-  justify-content: flex-end;
-  flex-wrap: wrap;
+.toolbar-left { flex: 1; }
+.toolbar-right { flex: none; }
+#toolsBtn { display: none; }
+#toolsShade {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 3;
+  background: rgba(4, 8, 16, .38);
+  border: 0;
 }
 
 .session-title {
@@ -364,7 +483,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   height: 720px;
   max-width: 100%;
   max-height: 100%;
-  border: 1px solid rgba(148, 163, 184, 0.18);
+  outline: 1px solid rgba(148, 163, 184, 0.18);
   border-radius: 6px;
   background: #000;
   box-shadow: 0 24px 70px rgba(0, 0, 0, 0.6);
@@ -417,11 +536,13 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   align-items: center;
   justify-content: center;
   padding: 20px;
+  overflow-y: auto;
   background: rgba(4, 7, 12, 0.68);
   backdrop-filter: blur(6px);
 }
 
 .overlay-card {
+  margin-block: auto;
   width: min(430px, 100%);
   padding: 28px 26px 24px;
   border: 1px solid var(--line);
@@ -447,6 +568,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 
 .overlay-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: center;
   gap: 10px;
   margin-top: 20px;
@@ -504,24 +626,135 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 
 .statusbar::-webkit-scrollbar { display: none; }
 
+#app #statsPath {
+  color: var(--text);
+  font: inherit;
+  font-weight: 600;
+  height: 100%;
+  min-height: 0;
+  background: none;
+  padding: 0;
+  border: 0;
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+  cursor: help;
+}
+#app #statsPath[data-path="webrtc"], #app #statsPath[data-path="direct_udp"] { color: var(--ok); }
+#app #statsPath[data-path="relay_udp"] { color: var(--warn); }
+#statsTarget { color: #aabbd4; }
+
 @keyframes spin { to { transform: rotate(360deg); } }
 @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 
-@media (max-width: 820px) {
-  .toolbar {
-    flex-wrap: wrap;
-    align-items: flex-start;
-    padding: 8px 10px;
-    gap: 8px;
-  }
-  .toolbar-left { flex: 1 1 100%; }
-  .toolbar-right { flex: 1 1 100%; justify-content: flex-start; }
-  .session-title { max-width: 140px; }
-  .toolbar-btn { height: 30px; padding: 0 9px; font-size: 11.5px; }
-  .toolbar-select { max-width: 150px; }
+/* 操作目标按输入设备调整，工具栏是否折叠则取决于可用宽度。 */
+#app[data-device="phone"] { --hit: 44px; --control-font: 14px; }
+[data-device="phone"] .stage { touch-action: none; overflow: clip; }
+[data-device="phone"] .toolbar-btn { min-width: 44px; }
+#app #zoomBtn { min-width: 54px; padding-inline: 6px; font-variant-numeric: tabular-nums; }
+#zoomBtn[aria-pressed="true"] {
+  color: #c6deff;
+  background: #1a2b47;
+  border-color: var(--accent);
+}
+#app[data-device="tablet"] { --hit: 46px; --control-font: 15px; }
+#app[data-device="mr"] { --hit: 52px; --control-font: 16px; }
+#app:not([data-device="desktop"]) :is(button, .toolbar-select, #deviceMode, #loginForm input) {
+  min-height: var(--hit);
+  font-size: var(--control-font);
+  touch-action: manipulation;
+}
+#app:not([data-device="desktop"]) :is(#loginForm input, #deviceMode, .toolbar-select) { font-size: 16px; }
+#app:not([data-device="desktop"]) .stage { padding: 0; }
+#app:not([data-device="desktop"]) .viewport { border-radius: 0; outline: none; }
+#app:not([data-device="desktop"]) .statusbar { font-size: 12px; gap: 14px; }
+[data-device="tablet"] .login-card { width: min(510px, 100%); }
+[data-device="tablet"] .devices-card { width: min(660px, 100%); }
+[data-device="tablet"] .device-list li { padding-block: 18px; }
+[data-device="mr"] .login-card { width: min(530px, 100%); }
+[data-device="mr"] .devices-card { width: min(720px, 100%); }
+[data-device="mr"] :is(.device-list, .session-title) { font-size: 17px; }
+[data-device="mr"] :is(.login-hints, .device-status, .subtitle, #loginForm label, .device-mode) { font-size: 15px; }
+[data-device="mr"] :is(.toolbar-right, .secondary-tools, .login-modes) { gap: 14px; }
+[data-device="mr"] .toolbar-btn { padding-inline: 16px; }
+[data-device="mr"] button:hover:not(:disabled) { outline: 2px solid var(--accent); outline-offset: 2px; }
+[data-device="mr"] .status-pill { height: 32px; font-size: 14px; }
+#app[data-device="mr"] .statusbar { height: 34px; font-size: 14px; }
+
+@media (max-width: 1023px) {
+  .toolbar { padding: 5px 10px; gap: 8px; }
   .stage { padding: 4px; }
-  .statusbar { gap: 12px; padding: 0 10px; font-size: 10.5px; }
-  .login-card { padding: 26px 20px 20px; }
+  .statusbar { gap: 12px; padding: 0 10px; }
+  #toolsBtn { display: block; }
+  #toolsBtn[aria-expanded="true"] { background: #1a2b47; border-color: var(--accent); }
+  .secondary-tools {
+    display: none;
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 8px;
+    width: min(248px, 100% - 16px);
+    max-height: calc(var(--view-height) - 120px);
+    overflow: auto;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding: 10px;
+    border: 1px solid var(--line-strong);
+    border-radius: 14px;
+    background: #0f1622;
+    box-shadow: 0 10px 28px #0008;
+  }
+  #toolsBtn[aria-expanded="true"] + .secondary-tools { display: flex; }
+  .secondary-tools > * { flex: none; max-width: 100%; }
+}
+
+@media (max-width: 600px) {
+  .login-card { padding: 24px 18px 18px; }
+  .brand { gap: 10px; margin-bottom: 20px; }
+  .brand-logo, .device-heading .brand-logo { width: 40px; height: 40px; }
+  .brand h1, .device-heading h1 { font-size: 19px; }
+  .device-heading, .device-list li { gap: 10px; }
+  .toolbar { padding-inline: 6px; }
+  .toolbar-left .brand-logo, .session-title { display: none; }
+  #app .toolbar-right { gap: 6px; }
+  #app .toolbar-btn { padding-inline: 9px; }
+  .status-pill { padding: 0 6px; font-size: 11px; }
+  .overlay { padding: 10px; }
+  .overlay-card { padding: 18px 12px; }
+  .toast { width: max-content; border-radius: 12px; }
+}
+
+@media (max-width: 375px) {
+  .login-view { padding-inline: max(8px, env(safe-area-inset-left)) max(8px, env(safe-area-inset-right)); }
+  .login-card { padding-inline: 12px; }
+  .device-list li::before, .device-heading .brand-logo { display: none; }
+  .status-pill { background: none; border: 0; padding: 0 3px; }
+  #statusText { position: absolute; width: 1px; height: 1px; overflow: hidden; }
+  #app .toolbar-btn { padding-inline: 6px; }
+  .login-foot { margin-top: 8px; }
+  .login-hints { margin-top: 14px; padding-top: 12px; }
+}
+
+@media (max-height: 500px) {
+  .login-view { padding-block: max(10px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-bottom)); }
+  .toolbar { padding-block: 3px; min-height: 0; }
+  .overlay-card { padding-block: 12px; }
+  .overlay-actions { margin-top: 10px; }
+  [data-device="phone"] .statusbar { display: none; }
+}
+
+@media (min-width: 640px) and (max-height: 500px) {
+  [data-device="phone"] .login-card:not(.devices-card) {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    align-items: center;
+    gap: 12px 24px;
+    width: min(780px, 100%);
+    padding: 18px;
+  }
+  [data-device="phone"] #loginForm { grid-column: 2; grid-row: 1 / 5; gap: 8px; }
+  [data-device="phone"] :is(.brand, .login-modes, .login-hints, .login-foot) { margin: 0; }
+  [data-device="phone"] .login-hints { padding-top: 6px; }
+  [data-device="phone"] .brand h1 { font-size: 18px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

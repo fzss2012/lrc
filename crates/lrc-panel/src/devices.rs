@@ -50,6 +50,7 @@ pub fn local_time(unix_seconds: u64) -> String {
 pub fn path_name(path: &str) -> &str {
     match path {
         "direct_udp" => "UDP 直连",
+        "webrtc" => "WebRTC 直连",
         "relay_udp" => "UDP 中继",
         "tcp" | "direct_tcp" => "TCP 直连",
         "tunnel" | "tunnel_tcp" | "ssh" | "ssh_tunnel" => "SSH 隧道",

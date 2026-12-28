@@ -772,6 +772,9 @@ fn handshake(
         )));
     }
     shared.set_remote_size(server.width, server.height);
+    if params.grant.is_some() && params.p2p == P2pMode::Auto {
+        account::enable_reprobe(&reader, &params.password, Role::Controller, hello, server, route);
+    }
     log::info!("认证通过（v{}）", server.version);
 
     let our_caps = local_caps(params.audio);

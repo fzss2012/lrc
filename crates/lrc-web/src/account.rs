@@ -1,0 +1,689 @@
+//! 每条账号 WebSocket 独占一个目录登录。浏览器只收设备摘要和已鉴权的
+//! v1 消息和 WebRTC 协商信息，不接触目录令牌、会话密钥或房间号。
+use std::io;
+use std::net::{Shutdown, TcpStream};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, RecvTimeoutError, SyncSender},
+    Arc,
+};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use lrc_directory::{
+    display_name, DeviceStatus, DirectoryClient, DirectoryError, Grant, Report, Snapshot,
+};
+use lrc_proto::message::{Message as Lrc, MSG_SESSION_ENDED};
+use lrc_transport::link::LinkWriter;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::{managed, ws};
+
+const REFRESH: Duration = Duration::from_secs(8);
+const MIN_REFRESH: Duration = Duration::from_secs(1);
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+enum Command {
+    Login {
+        account: String,
+        password: String,
+        #[serde(rename = "deviceId")]
+        device_id: String,
+    },
+    Refresh {},
+    Connect {
+        target: String,
+        offer: Option<String>,
+    },
+    RtcConnected {
+        attempt: String,
+    },
+    RtcFailed {
+        attempt: String,
+    },
+    Disconnect {},
+    Logout {},
+}
+
+fn parse_command(bytes: &[u8]) -> Option<Command> {
+    if bytes.len() > 16 * 1024 {
+        return None;
+    }
+    serde_json::from_slice(bytes).ok()
+}
+
+fn send(ws: &ws::Writer, value: Value) -> io::Result<()> {
+    ws.send(1, value.to_string().as_bytes())
+}
+
+fn error(ws: &ws::Writer, text: &str, fatal: bool) -> io::Result<()> {
+    send(ws, json!({"type":"error","message":text,"fatal":fatal}))
+}
+
+fn device_list(snapshot: &Snapshot, own_id: &str) -> Value {
+    let list: Vec<_> = snapshot
+        .devices
+        .iter()
+        .filter(|d| d.id != own_id)
+        .map(|d| {
+            let status = match d.status {
+                DeviceStatus::Available => "available",
+                DeviceStatus::Busy => "busy",
+                DeviceStatus::Disabled => "disabled",
+                DeviceStatus::Preparing => "preparing",
+                DeviceStatus::Offline => "offline",
+            };
+            json!({"id":d.id,"name":display_name(&d.id,&d.name,&snapshot.devices),"status":status})
+        })
+        .collect();
+    json!({"type":"devices","devices":list})
+}
+
+// 一个浏览器二进制帧对应一条带小端长度前缀的 v1 消息。链路层自行分帧，
+// 不允许浏览器在身份验证后再次发送握手或更改协议版本。
+fn outbound(data: &[u8]) -> Option<&[u8]> {
+    let len = u32::from_le_bytes(data.get(..4)?.try_into().ok()?) as usize;
+    let payload = &data[4..];
+    if len != payload.len() {
+        return None;
+    }
+    match Lrc::decode(payload).ok()? {
+        Lrc::ClientCaps(_)
+        | Lrc::VideoAck(_)
+        | Lrc::Input(_)
+        | Lrc::RequestFull
+        | Lrc::SelectDisplay(_)
+        | Lrc::SelectWindow(_)
+        | Lrc::FrameRate(_)
+        | Lrc::Clipboard(_)
+        | Lrc::Ping(_)
+        | Lrc::Pong(_)
+        | Lrc::TextCommit(_)
+        | Lrc::WindowKey(_) => Some(payload),
+        _ => None,
+    }
+}
+
+fn frame(payload: &[u8]) -> Vec<u8> {
+    let mut result = Vec::with_capacity(4 + payload.len());
+    result.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    result.extend_from_slice(payload);
+    result
+}
+
+enum Event {
+    Browser(ws::Message),
+    Closed,
+    Snapshot(Instant, Result<Snapshot, DirectoryError>),
+    Answer(String, Result<String, DirectoryError>),
+    Ready(String, Result<managed::Connected, String>),
+    Ended(String),
+}
+
+enum RtcPhase {
+    Offering,
+    Negotiating(Instant),
+    Direct,
+}
+
+struct DirectAttempt {
+    grant: Grant,
+    // WebSocket-local generation, independent of the directory session ID.
+    attempt: String,
+    phase: RtcPhase,
+}
+
+struct Session {
+    id: String,
+    allocated: Instant,
+    rtc: Option<DirectAttempt>,
+    link: Option<LinkWriter>,
+    stop: Arc<AtomicBool>,
+    down: Option<thread::JoinHandle<()>>,
+}
+
+impl Session {
+    fn negotiation_deadline(&self) -> Option<Instant> {
+        match &self.rtc.as_ref()?.phase {
+            RtcPhase::Negotiating(until) => Some(*until),
+            _ => None,
+        }
+    }
+
+    fn current_attempt(&self, attempt: &str) -> bool {
+        self.rtc
+            .as_ref()
+            .is_some_and(|rtc| rtc.attempt == attempt && !matches!(rtc.phase, RtcPhase::Offering))
+    }
+
+    fn connect_gateway(
+        &self,
+        grant: Grant,
+        cancel_rtc: Option<(DirectoryClient, String)>,
+        reply: SyncSender<Event>,
+    ) {
+        let stop = self.stop.clone();
+        thread::spawn(move || {
+            let connect = || {
+                if let Some((client, token)) = cancel_rtc {
+                    // The controller must still own this grant. Never allocate a
+                    // new session automatically after the target has ended it.
+                    let until = Instant::now() + Duration::from_secs(7);
+                    while !stop.load(Ordering::Acquire) {
+                        let released = client
+                            .rtc_fallback(&token, &grant.id)
+                            .map_err(|_| "远端会话已结束或目录不可用，请重新连接".to_owned())?;
+                        if released || Instant::now() >= until {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(350));
+                    }
+                }
+                managed::connect(&grant, &stop)
+            };
+            let result = connect();
+            if !stop.load(Ordering::Acquire) {
+                let _ = reply.send(Event::Ready(grant.id, result));
+            }
+        });
+    }
+
+    fn start(
+        &mut self,
+        connected: managed::Connected,
+        ws: ws::Writer,
+        tx: SyncSender<Event>,
+    ) -> io::Result<()> {
+        let managed::Connected {
+            mut reader,
+            writer,
+            hello,
+            auth,
+            path,
+        } = connected;
+        send(
+            &ws,
+            json!({"type":"connected","width":hello.width,"height":hello.height,
+            "version": hello.version, "rotation":hello.rotation, "path":path}),
+        )?;
+        ws.send_binary(&frame(&auth))?;
+        let done = self.stop.clone();
+        let id = self.id.clone();
+        self.link = Some(writer);
+        self.down = Some(thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut current = path.as_str();
+            log::info!("Web 账号会话已建立 path={current}");
+            let mut report = Instant::now();
+            while !done.load(Ordering::Acquire) {
+                let result = reader.recv_timeout(&mut buf, Duration::from_millis(100));
+                let active = reader.path();
+                if current != active {
+                    log::info!("Web 账号会话链路切换 {current} → {active}");
+                    current = active;
+                    if send(&ws, json!({"type":"path","path":current})).is_err() {
+                        break;
+                    }
+                }
+                if report.elapsed() >= Duration::from_secs(10) {
+                    report = Instant::now();
+                    if let Some(s) = reader.udp_stats() {
+                        log::info!("Web 账号链路 path={current} rtt_ms={:.1} pending={} rx_fragments={} nacks={}",
+                            s.rtt_ms, s.pending, s.recv_frags, s.nacks_sent);
+                    }
+                }
+                match result {
+                    Ok(None) => continue,
+                    Ok(Some(_)) if buf.first() != Some(&MSG_SESSION_ENDED) => {
+                        if ws.send_binary(&frame(&buf)).is_err() {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            log::info!("Web 账号会话结束 path={current}");
+            // 队列满时也要允许 owner 取消并 join 下行线程。
+            let mut event = Event::Ended(id);
+            while !done.load(Ordering::Acquire) {
+                match tx.try_send(event) {
+                    Err(mpsc::TrySendError::Full(e)) => {
+                        event = e;
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    _ => break,
+                }
+            }
+        }));
+        Ok(())
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(link) = self.link.take() {
+            link.shutdown();
+        }
+        if let Some(thread) = self.down.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+struct Account<'a> {
+    client: &'a DirectoryClient,
+    token: String,
+    own_id: String,
+    session: Option<Session>,
+    socket: &'a ws::Writer,
+}
+
+impl Drop for Account<'_> {
+    fn drop(&mut self) {
+        self.session.take();
+        // 目录 logout 同时回收此控制端的会话，浏览器异常退出也走这里。
+        let _ = self.client.logout(&self.token);
+    }
+}
+
+impl Account<'_> {
+    fn fallback(&mut self, reply: SyncSender<Event>) -> io::Result<()> {
+        let Some(session) = self.session.as_mut() else {
+            return Ok(());
+        };
+        let Some(rtc) = session.rtc.take() else {
+            return Ok(());
+        };
+        let cancel = match rtc.phase {
+            RtcPhase::Offering => None,
+            _ => Some((self.client.clone(), self.token.clone())),
+        };
+        send(self.socket, json!({"type":"fallback"}))?;
+        log::info!("WebRTC 未建立或已断开，尝试网关 UDP 直连");
+        session.connect_gateway(rtc.grant, cancel, reply);
+        Ok(())
+    }
+
+    fn finish(&mut self, why: &str) -> io::Result<()> {
+        if let Some(session) = self.session.take() {
+            let id = session.id.clone();
+            drop(session); // 等上一台设备的下行完全停止，再允许切换。
+            let _ = self.client.end(&self.token, &id);
+        }
+        send(self.socket, json!({"type":"ended","message":why}))
+    }
+
+    fn run(&mut self, mut reader: ws::Reader) -> io::Result<()> {
+        let (tx, rx) = mpsc::sync_channel(32);
+        let input = tx.clone();
+        thread::spawn(move || {
+            while let Ok(Some(message)) = reader.read_message() {
+                if matches!(message, ws::Message::Close(_))
+                    || input.send(Event::Browser(message)).is_err()
+                {
+                    break;
+                }
+            }
+            let _ = input.send(Event::Closed);
+        });
+        let mut devices = Snapshot::default();
+        let mut next = Instant::now();
+        let mut last_request = None;
+        let mut outstanding = false;
+        let mut failures = 0;
+        let mut generation = 0u64;
+        loop {
+            if !outstanding && Instant::now() >= next {
+                outstanding = true;
+                let started = Instant::now();
+                last_request = Some(started);
+                next = started + REFRESH;
+                let (client, token, reply) = (self.client.clone(), self.token.clone(), tx.clone());
+                // curl/WinHTTP 可能阻塞，不让心跳暂停鼠标、键盘或视频 ACK。
+                thread::spawn(move || {
+                    let snapshot = client.heartbeat(&token, &Report::default());
+                    let _ = reply.send(Event::Snapshot(started, snapshot));
+                });
+            }
+            let mut wait = if outstanding {
+                REFRESH
+            } else {
+                next.saturating_duration_since(Instant::now())
+            };
+            if let Some(until) = self
+                .session
+                .as_ref()
+                .and_then(Session::negotiation_deadline)
+            {
+                let remaining = until.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    self.fallback(tx.clone())?;
+                    continue;
+                }
+                wait = wait.min(remaining);
+            }
+            let event = match rx.recv_timeout(wait) {
+                Ok(e) => e,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            match event {
+                Event::Closed => break,
+                Event::Browser(ws::Message::Ping(bytes)) => self.socket.send_pong(&bytes)?,
+                Event::Browser(ws::Message::Binary(data)) => {
+                    if let Some(writer) = self.session.as_mut().and_then(|s| s.link.as_mut()) {
+                        let Some(payload) = outbound(&data) else {
+                            return error(self.socket, "无效的控制消息", true);
+                        };
+                        if writer.send(payload).is_err() {
+                            self.finish("与设备的连接已中断")?;
+                            next = Instant::now();
+                        }
+                    }
+                }
+                Event::Browser(ws::Message::Text(raw)) => match parse_command(&raw) {
+                    Some(Command::Refresh {}) => {
+                        if !outstanding {
+                            next = last_request.unwrap_or_else(Instant::now) + MIN_REFRESH;
+                        }
+                    }
+                    Some(Command::Logout {}) => break,
+                    Some(Command::Disconnect {}) => {
+                        if self.session.is_none() {
+                            continue;
+                        }
+                        self.finish("")?;
+                        next = Instant::now();
+                    }
+                    Some(Command::RtcConnected { attempt }) => {
+                        if let Some(session) = self
+                            .session
+                            .as_mut()
+                            .filter(|s| s.current_attempt(&attempt))
+                        {
+                            if let Some(rtc) = &mut session.rtc {
+                                rtc.phase = RtcPhase::Direct;
+                                log::info!("Web 账号会话已建立 path=webrtc");
+                            }
+                        }
+                    }
+                    Some(Command::RtcFailed { attempt }) => {
+                        if self
+                            .session
+                            .as_ref()
+                            .is_some_and(|s| s.current_attempt(&attempt))
+                        {
+                            self.fallback(tx.clone())?;
+                        }
+                    }
+                    Some(Command::Connect { target, offer }) if self.session.is_none() => {
+                        let available = devices.devices.iter().any(|d| {
+                            d.id == target
+                                && d.id != self.own_id
+                                && d.status == DeviceStatus::Available
+                        });
+                        if !available {
+                            error(self.socket, "设备当前不可连接，请刷新列表", false)?;
+                            continue;
+                        }
+                        let grant = match self.client.allocate(&self.token, &target) {
+                            Ok(g) if g.target_id == target && g.controller_id == self.own_id => g,
+                            Ok(_) => return error(self.socket, "会话授权与所选设备不符", true),
+                            Err(DirectoryError::Unauthorized) => {
+                                return error(self.socket, "登录已失效，请重新登录", true)
+                            }
+                            Err(e) => {
+                                error(self.socket, &e.to_string(), false)?;
+                                next = Instant::now();
+                                continue;
+                            }
+                        };
+                        let id = grant.id.clone();
+                        let mut session = Session {
+                            id: id.clone(),
+                            allocated: Instant::now(),
+                            rtc: None,
+                            link: None,
+                            stop: Arc::new(AtomicBool::new(false)),
+                            down: None,
+                        };
+                        let requested = offer.is_some();
+                        if let Some(sdp) = offer.filter(|s| !s.is_empty() && s.len() <= 12 * 1024) {
+                            generation += 1;
+                            session.rtc = Some(DirectAttempt {
+                                grant,
+                                attempt: generation.to_string(),
+                                phase: RtcPhase::Offering,
+                            });
+                            let (client, token, reply) =
+                                (self.client.clone(), self.token.clone(), tx.clone());
+                            thread::spawn(move || {
+                                let result = client.rtc_offer(&token, &id, &sdp);
+                                let _ = reply.send(Event::Answer(id, result));
+                            });
+                        } else {
+                            if requested {
+                                send(self.socket, json!({"type":"fallback"}))?;
+                            }
+                            session.connect_gateway(grant, None, tx.clone());
+                        }
+                        self.session = Some(session);
+                    }
+                    _ => return error(self.socket, "账号操作顺序无效，请重新登录", true),
+                },
+                Event::Browser(_) => (),
+                Event::Answer(id, result) => {
+                    let Some(rtc) = self
+                        .session
+                        .as_mut()
+                        .filter(|s| s.id == id)
+                        .and_then(|s| s.rtc.as_mut())
+                    else {
+                        continue;
+                    };
+                    match result {
+                        Ok(answer) if !answer.is_empty() && answer.len() <= 12 * 1024 => {
+                            rtc.phase =
+                                RtcPhase::Negotiating(Instant::now() + Duration::from_secs(7));
+                            send(
+                                self.socket,
+                                json!({"type":"rtcanswer","answer":answer,"attempt":rtc.attempt}),
+                            )?;
+                        }
+                        Err(DirectoryError::Unauthorized) => {
+                            return error(self.socket, "登录已失效，请重新登录", true)
+                        }
+                        _ => {
+                            log::info!("WebRTC 无应答，目标未就绪、版本不支持或信令不可用");
+                            self.fallback(tx.clone())?;
+                        }
+                    }
+                }
+                Event::Ready(id, result) => {
+                    let Some(session) = self.session.as_mut().filter(|s| s.id == id) else {
+                        continue;
+                    };
+                    match result {
+                        Ok(connected) => {
+                            session.start(connected, self.socket.clone(), tx.clone())?
+                        }
+                        Err(why) => {
+                            self.finish(&why)?;
+                            next = Instant::now();
+                        }
+                    }
+                }
+                Event::Ended(id) => {
+                    if self.session.as_ref().is_some_and(|s| s.id == id) {
+                        self.finish("远端已结束会话或连接中断")?;
+                        next = Instant::now();
+                    }
+                }
+                Event::Snapshot(started, result) => {
+                    outstanding = false;
+                    match result {
+                        Ok(snapshot) => {
+                            failures = 0;
+                            devices = snapshot;
+                            if self.session.as_ref().is_some_and(|s| {
+                                started >= s.allocated
+                                    && !devices
+                                        .sessions
+                                        .iter()
+                                        .any(|v| v.id == s.id && v.controller_id == self.own_id)
+                            }) {
+                                self.finish("会话已结束")?;
+                            }
+                            if self.session.is_none() {
+                                send(self.socket, device_list(&devices, &self.own_id))?;
+                            }
+                        }
+                        Err(DirectoryError::Unauthorized) => {
+                            return error(self.socket, "登录已失效，请重新登录", true)
+                        }
+                        Err(_) => {
+                            failures += 1;
+                            if failures >= 3 || devices.updated_at == 0 {
+                                return error(
+                                    self.socket,
+                                    "暂时无法连接账号目录，请稍后再试",
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                    self.socket.send(9, b"lrc")?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn authenticate(
+    mut reader: ws::Reader,
+    stream: &TcpStream,
+    ws: &ws::Writer,
+    client: &DirectoryClient,
+) -> io::Result<()> {
+    let Some(ws::Message::Text(raw)) = reader.read_message()? else {
+        return error(ws, "请先登录账号", true);
+    };
+    let Some(Command::Login {
+        account,
+        password,
+        device_id,
+    }) = parse_command(&raw)
+    else {
+        return error(ws, "登录信息格式无效", true);
+    };
+    drop(raw);
+    if device_id.len() != 32
+        || !device_id.bytes().all(|c| c.is_ascii_hexdigit())
+        || password.is_empty()
+        || password.len() > 2048
+        || account.trim().is_empty()
+        || account.chars().count() > 128
+    {
+        return error(ws, "账号、密码或浏览器设备标识无效", true);
+    }
+    let own_id = format!("web-{}", device_id.to_ascii_lowercase());
+    let login = client.login(account.trim(), &password, &own_id, "Web 浏览器");
+    drop(password);
+    let login = match login {
+        Ok(login) => login,
+        Err(e) => return error(ws, &e.to_string(), true),
+    };
+    let mut account = Account {
+        client,
+        token: login.token,
+        own_id,
+        session: None,
+        socket: ws,
+    };
+    stream.set_read_timeout(Some(Duration::from_secs(45)))?;
+    log::debug!("Web 账号登录成功");
+    account.run(reader)
+}
+
+pub(crate) fn serve(
+    stream: TcpStream,
+    initial: Vec<u8>,
+    client: &DirectoryClient,
+) -> io::Result<()> {
+    let writer = ws::Writer::new(stream.try_clone()?);
+    let reader = ws::Reader::new(stream.try_clone()?, initial);
+    let result = authenticate(reader, &stream, &writer, client);
+    let _ = writer.send_close(1000, "bye");
+    let _ = stream.shutdown(Shutdown::Both);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lrc_directory::Device;
+
+    #[test]
+    fn devices_exclude_self_and_only_expose_picker_fields() {
+        let make = |id: &str, status| Device {
+            name: "办公室".into(),
+            id: id.into(),
+            status,
+            last_seen: 8422,
+            room: 7331,
+        };
+        let snapshot = Snapshot {
+            devices: vec![
+                make("web-012345", DeviceStatus::Disabled),
+                make("windows-000001", DeviceStatus::Available),
+                make("linux-000002", DeviceStatus::Busy),
+                make("offline-000003", DeviceStatus::Offline),
+                make("disabled-000004", DeviceStatus::Disabled),
+                make("starting-000005", DeviceStatus::Preparing),
+            ],
+            ..Snapshot::default()
+        };
+        let message = device_list(&snapshot, "web-012345");
+        let devices = message["devices"].as_array().unwrap();
+        assert_eq!(devices.len(), 5);
+        assert_ne!(devices[0]["name"], devices[1]["name"]);
+        for (d, status) in
+            devices
+                .iter()
+                .zip(["available", "busy", "offline", "disabled", "preparing"])
+        {
+            assert_eq!(d["status"], status);
+            assert_ne!(d["id"], "web-012345");
+            assert_eq!(d.as_object().unwrap().len(), 3);
+            assert!(d.get("room").is_none());
+        }
+    }
+
+    #[test]
+    fn browser_commands_cannot_select_network_addresses_or_inject_directory_tokens() {
+        assert!(
+            matches!(parse_command(br#"{"type":"connect","target":"desktop-1"}"#),
+            Some(Command::Connect{target, offer: None}) if target=="desktop-1")
+        );
+        assert!(
+            parse_command(br#"{"type":"connect","target":"x","host":"127.0.0.1:80"}"#).is_none()
+        );
+        assert!(parse_command(br#"{"type":"refresh","token":"injected"}"#).is_none());
+        assert!(parse_command(&vec![b'x'; 16 * 1024 + 1]).is_none());
+    }
+
+    #[test]
+    fn v1_bridge_only_forwards_one_framed_controller_message() {
+        let payload = Lrc::RequestFull.encode();
+        let bytes = frame(&payload);
+        assert_eq!(outbound(&bytes), Some(payload.as_slice()));
+        assert!(outbound(&bytes[..3]).is_none());
+        assert!(outbound(&[bytes.clone(), bytes].concat()).is_none());
+        assert!(outbound(&frame(&Lrc::SessionEnded.encode())).is_none());
+        assert!(outbound(&frame(&Lrc::HostProof([0; 32]).encode())).is_none());
+    }
+}

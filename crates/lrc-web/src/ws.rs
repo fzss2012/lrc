@@ -125,11 +125,10 @@ impl Reader {
         Ok(())
     }
 
-    fn take(&mut self, n: usize) -> io::Result<Vec<u8>> {
+    // 读扩展长度时帧首仍是掩码和 payload 的偏移基准。整帧就绪后才推进 pos。
+    fn peek(&mut self, n: usize) -> io::Result<&[u8]> {
         self.ensure(n)?;
-        let out = self.buf[self.pos..self.pos + n].to_vec();
-        self.pos += n;
-        Ok(out)
+        Ok(&self.buf[self.pos..self.pos + n])
     }
 
     /// 读取下一条完整消息；连接正常关闭（EOF）返回 Ok(None)。
@@ -156,11 +155,11 @@ impl Reader {
             let short_len = usize::from(b2 & 0x7f);
             let (payload_len, ext_len) = match short_len {
                 126 => {
-                    let bytes = self.take(4)?;
+                    let bytes = self.peek(4)?;
                     (usize::from(u16::from_be_bytes([bytes[2], bytes[3]])), 2)
                 }
                 127 => {
-                    let bytes = self.take(10)?;
+                    let bytes = self.peek(10)?;
                     let mut raw = [0u8; 8];
                     raw.copy_from_slice(&bytes[2..10]);
                     let len = u64::from_be_bytes(raw);
@@ -369,6 +368,31 @@ mod tests {
         let client = TcpStream::connect(addr).expect("connect");
         let (server, _) = listener.accept().expect("accept");
         (client, server)
+    }
+
+    #[test]
+    fn extended_lengths_preserve_mask_and_next_frame() {
+        let (mut client, server) = pair();
+        let lengths = [125usize, 126, 149, 65535, 65536, 131072];
+        let mut bytes = Vec::new();
+        for n in lengths {
+            bytes.extend(encode_client_frame(1, &vec![b'a'; n], [1, 7, 3, 9], true));
+        }
+        bytes.extend(encode_client_frame(2, b"next", [1, 2, 3, 4], true));
+        let head = bytes.drain(..2).collect();
+        let writer = thread::spawn(move || client.write_all(&bytes).unwrap());
+        let mut reader = Reader::new(server, head);
+        for n in lengths {
+            assert_eq!(
+                reader.read_message().unwrap(),
+                Some(Message::Text(vec![b'a'; n]))
+            );
+        }
+        assert_eq!(
+            reader.read_message().unwrap(),
+            Some(Message::Binary(b"next".to_vec()))
+        );
+        writer.join().unwrap();
     }
 
     #[test]

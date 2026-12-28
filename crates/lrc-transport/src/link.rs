@@ -263,6 +263,7 @@ pub fn connect_udp(
     deadline: Option<std::time::Instant>,
 ) -> Result<(LinkWriter, LinkReader), String> {
     use std::time::Instant;
+    let mut candidate = None;
     let established = match deadline {
         None => lrc_relay::establish(false, relay, room, None, Duration::from_secs(2), punch),
         Some(until) => {
@@ -273,6 +274,7 @@ pub fn connect_udp(
                 until.min(Instant::now() + Duration::from_secs(3)),
             )
             .map_err(|e| e.to_string())?;
+            candidate = Some(client.host_addr());
             let result = client
                 .punch(punch.min(until.saturating_duration_since(Instant::now())))
                 .map_err(|e| e.to_string())?;
@@ -303,7 +305,7 @@ pub fn connect_udp(
     let peer = established.conn_peer();
     let peer_mode = established.mode;
     log::info!("UDP 链路建立：{}（peer={peer}）", peer_mode.kind());
-    let conn = lrc_udp::UdpConn::new(established.socket, peer, peer_mode)
+    let conn = lrc_udp::UdpConn::new(established.socket, candidate.unwrap_or(peer), peer_mode)
         .map_err(|e| format!("UdpConn 初始化失败：{e}"))?;
     Ok(from_udp(conn))
 }
