@@ -1863,6 +1863,12 @@ mod tests {
         });
 
         let got = drain(&b, COUNT as usize, Duration::from_secs(120));
+        // 最后一份 ACK 也可能被代理丢弃。与实际接收线程一样，继续处理重传并回复 ACK。
+        let settle = Instant::now() + Duration::from_secs(30);
+        while a.stats().inflight > 0 && Instant::now() < settle {
+            b.tick().expect("tick b");
+            thread::sleep(Duration::from_millis(1));
+        }
         let drained = sender.join().expect("join sender");
         stop.store(true, Ordering::Relaxed);
         proxy.join().expect("join proxy");
