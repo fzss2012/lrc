@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 const COOKIE: [u8; 4] = 0x2112a442u32.to_be_bytes();
 const MAX_SDP: usize = 12 * 1024;
-const PATHS: usize = 2;
+// The helper can return three distinct mappings on retry. Give each one
+// its own connected socket, never fan a browser datagram out to other peers.
+const PATHS: usize = 3;
 
 pub(crate) struct LocalPath(Arc<AtomicBool>);
 impl LocalPath {
@@ -221,7 +223,7 @@ impl Pending {
                 && answer.ends_with('\n')
                 && std::thread::Builder::new()
                     .name("lrc-local-ice".into())
-                    .spawn(move || c.run(route, &credentials))
+                    .spawn(move || c.run(route, &credentials, i + 1))
                     .is_ok()
             {
                 insert(answer, &line);
@@ -229,7 +231,10 @@ impl Pending {
             }
         }
         if added > 0 {
-            log::info!("WebRTC 本机网卡候选已就绪 count={added}");
+            log::info!(
+                "WebRTC 本机网卡候选已就绪 count={added} peer_mappings={}",
+                peers.len()
+            );
             Some(path)
         } else {
             None
@@ -290,14 +295,73 @@ fn authenticated(msg: &[u8], user: &str, password: &str, response_password: &str
     None
 }
 
+// A browser socket bound to a particular adapter can retain that source
+// address when sending to our 127.0.0.1 listener. On Linux a route to an
+// address owned by this host selects the address itself as its source.
+// UDP connect only queries the route. Do not send a probe to the sender.
+#[cfg(target_os = "linux")]
+fn local_source(from: std::net::SocketAddr) -> bool {
+    let std::net::SocketAddr::V4(addr) = from else {
+        return false;
+    };
+    let ip = addr.ip();
+    if ip.is_loopback() {
+        return true;
+    }
+    if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
+        return false;
+    }
+    UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+        .and_then(|probe| {
+            probe.connect(addr)?;
+            probe.local_addr()
+        })
+        .is_ok_and(|source| source.ip() == from.ip())
+}
+
+// One report per socket. Never include ICE credentials, IPs, ports or SDP.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct ProbeStats {
+    browser_rx: u64,
+    source_rejected: u64,
+    browser_auth_rejected: u64,
+    peer_rx: u64,
+    peer_early: u64,
+    peer_auth_rejected: u64,
+    checks_out: u64,
+    checks_in: u64,
+    replies_out: u64,
+    replies_in: u64,
+    dtls_out: u64,
+    dtls_in: u64,
+    io_errors: u64,
+}
+
 impl Candidate {
     #[cfg(not(target_os = "linux"))]
-    fn run(self, _: Weak<AtomicBool>, _: &Keys) {}
+    fn run(self, _: Weak<AtomicBool>, _: &Keys, _: usize) {}
 
     #[cfg(target_os = "linux")]
-    fn run(self, route: Weak<AtomicBool>, keys: &Keys) {
+    fn run(self, route: Weak<AtomicBool>, keys: &Keys, path: usize) -> ProbeStats {
+        let mut s = ProbeStats::default();
+        self.forward(route, keys, &mut s);
+        log::info!(
+            "WebRTC 本机网卡探测结束 path={path} browser_rx={} source_rejected={} browser_auth_rejected={} \
+             peer_rx={} peer_early={} peer_auth_rejected={} checks_out={} checks_in={} replies_out={} \
+             replies_in={} dtls_out={} dtls_in={} io_errors={}",
+            s.browser_rx, s.source_rejected, s.browser_auth_rejected, s.peer_rx, s.peer_early,
+            s.peer_auth_rejected, s.checks_out, s.checks_in, s.replies_out, s.replies_in,
+            s.dtls_out, s.dtls_in, s.io_errors,
+        );
+        s
+    }
+
+    #[cfg(target_os = "linux")]
+    fn forward(&self, route: Weak<AtomicBool>, keys: &Keys, stats: &mut ProbeStats) {
         use rustix::event::{poll, PollFd, PollFlags, Timespec};
         if self.local.set_nonblocking(true).is_err() || self.outer.set_nonblocking(true).is_err() {
+            stats.io_errors += 1;
             return;
         }
         let wait = Timespec {
@@ -317,6 +381,7 @@ impl Candidate {
             && (established || started.elapsed() < Duration::from_secs(8))
         {
             if poll(&mut fds, Some(&wait)).is_err() {
+                stats.io_errors += 1;
                 break;
             }
             for (i, fd) in fds.iter().enumerate() {
@@ -329,53 +394,85 @@ impl Candidate {
                 if fd.revents().is_empty() {
                     continue;
                 }
-                let Ok((n, from)) = src.recv_from(&mut buf) else {
-                    continue;
+                let (n, from) = match src.recv_from(&mut buf) {
+                    Ok(packet) => packet,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(_) => {
+                        stats.io_errors += 1;
+                        continue;
+                    }
                 };
                 if route.strong_count() == 0 {
                     return;
                 }
                 let data = &buf[..n];
-                if outgoing
-                    && (!from.ip().is_loopback()
-                        || !keys.ports.contains(&from.port())
-                        || client.is_some_and(|addr| addr != from))
-                {
-                    continue;
+                if outgoing {
+                    stats.browser_rx += 1;
+                    if !keys.ports.contains(&from.port()) || client.is_some_and(|addr| addr != from)
+                    {
+                        stats.source_rejected += 1;
+                        continue;
+                    }
+                } else {
+                    stats.peer_rx += 1;
+                    if client.is_none() {
+                        stats.peer_early += 1;
+                        continue;
+                    }
                 }
-                if !outgoing && client.is_none() {
-                    continue;
-                }
-                if data.len() >= 13 && (20..=25).contains(&data[0]) && data[1] == 0xfe {
+                let check = if data.len() >= 13 && (20..=25).contains(&data[0]) && data[1] == 0xfe {
                     if !peer_proven {
                         continue;
                     }
-                    if !established {
-                        established = true;
-                        if let Some(used) = route.upgrade() {
-                            used.store(true, Ordering::Relaxed);
-                        }
-                        log::info!("WebRTC 本机网卡已双向验证，正在传输 DTLS");
-                    }
+                    None
                 } else if outgoing {
                     let Some(request) =
                         authenticated(data, &keys.outbound, &keys.peer, &keys.browser)
                     else {
+                        stats.browser_auth_rejected += 1;
                         continue;
                     };
                     if client.is_none() {
-                        if !request || self.local.connect(from).is_err() {
+                        if !request || !local_source(from) {
+                            stats.source_rejected += 1;
+                            continue;
+                        }
+                        if self.local.connect(from).is_err() {
+                            stats.io_errors += 1;
                             continue;
                         }
                         client = Some(from);
                     }
+                    Some(request)
                 } else {
-                    if authenticated(data, &keys.inbound, &keys.browser, &keys.peer).is_none() {
+                    let Some(request) =
+                        authenticated(data, &keys.inbound, &keys.browser, &keys.peer)
+                    else {
+                        stats.peer_auth_rejected += 1;
                         continue;
-                    }
+                    };
                     peer_proven = true;
+                    Some(request)
+                };
+                if dst.send(data).is_err() {
+                    stats.io_errors += 1;
+                    continue;
                 }
-                let _ = dst.send(data);
+                match (outgoing, check) {
+                    (true, Some(true)) => stats.checks_out += 1,
+                    (true, Some(false)) => stats.replies_out += 1,
+                    (false, Some(true)) => stats.checks_in += 1,
+                    (false, Some(false)) => stats.replies_in += 1,
+                    (true, None) => stats.dtls_out += 1,
+                    (false, None) => stats.dtls_in += 1,
+                }
+                if check.is_none() && !established {
+                    established = true;
+                    if let Some(used) = route.upgrade() {
+                        used.store(true, Ordering::Relaxed);
+                    }
+                    log::info!("WebRTC 本机网卡已双向验证，正在传输 DTLS");
+                }
             }
         }
     }
@@ -385,13 +482,16 @@ impl Candidate {
 mod tests {
     use super::*;
 
-    fn check(user: &str, key: &str) -> Vec<u8> {
+    fn binding(user: Option<&str>, key: &str) -> Vec<u8> {
         let mut msg = vec![0; 20];
+        msg[0] = u8::from(user.is_none());
         msg[1] = 1;
         msg[4..8].copy_from_slice(&COOKIE);
-        msg.extend([0, 6, 0, user.len() as u8]);
-        msg.extend(user.as_bytes());
-        msg.resize(msg.len().next_multiple_of(4), 0);
+        if let Some(user) = user {
+            msg.extend([0, 6, 0, user.len() as u8]);
+            msg.extend(user.as_bytes());
+            msg.resize(msg.len().next_multiple_of(4), 0);
+        }
         let len = (msg.len() + 4) as u16;
         msg[2..4].copy_from_slice(&len.to_be_bytes());
         let mut mac = Hmac::<Sha1>::new_from_slice(key.as_bytes()).unwrap();
@@ -426,13 +526,51 @@ mod tests {
 
     #[test]
     fn local_packets_need_credentials_both_ways_and_expire_with_the_attempt() {
+        exercise(Ipv4Addr::LOCALHOST);
+    }
+
+    #[test]
+    fn browser_can_bind_an_assigned_ipv4_address_and_send_to_loopback() {
+        // Query the default source address without sending anything. All
+        // test datagrams below are exchanged exclusively on this machine.
+        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        if socket.connect("192.0.2.1:9").is_err() {
+            return; // No non-loopback route in this network namespace.
+        }
+        let std::net::SocketAddr::V4(addr) = socket.local_addr().unwrap() else {
+            unreachable!()
+        };
+        if !addr.ip().is_loopback() {
+            assert!(local_source(addr.into()));
+            exercise(*addr.ip());
+        }
+    }
+
+    #[test]
+    fn reject_nonlocal_or_invalid_browser_sources() {
+        for addr in [
+            "0.0.0.0:1234",
+            "192.0.2.1:1234",
+            "224.0.0.1:1234",
+            "255.255.255.255:1234",
+            "[::1]:1234",
+        ] {
+            assert!(!local_source(addr.parse().unwrap()));
+        }
+    }
+
+    fn exercise(browser_ip: Ipv4Addr) {
         let endpoint = || {
             let s = UdpSocket::bind("127.0.0.1:0").unwrap();
             s.set_read_timeout(Some(Duration::from_millis(500)))
                 .unwrap();
             s
         };
-        let (client, peer, local, outer) = (endpoint(), endpoint(), endpoint(), endpoint());
+        let (peer, local, outer) = (endpoint(), endpoint(), endpoint());
+        let client = UdpSocket::bind((browser_ip, 0)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
         outer.connect(peer.local_addr().unwrap()).unwrap();
         peer.connect(outer.local_addr().unwrap()).unwrap();
         client.connect(local.local_addr().unwrap()).unwrap();
@@ -443,12 +581,19 @@ mod tests {
             browser: "b".repeat(24),
             ports: vec![client.local_addr().unwrap().port()],
         };
-        let local_check = check(&keys.outbound, &keys.peer);
-        let peer_check = check(&keys.inbound, &keys.browser);
-        let wrong = check(&keys.outbound, "not-the-key");
-        let bad_user = check("not-the-user", &keys.peer);
+        let local_check = binding(Some(&keys.outbound), &keys.peer);
+        let peer_check = binding(Some(&keys.inbound), &keys.browser);
+        let local_reply = binding(None, &keys.browser);
+        let peer_reply = binding(None, &keys.peer);
+        let wrong = binding(Some(&keys.outbound), "not-the-key");
+        let bad_user = binding(Some("not-the-user"), &keys.peer);
         let mut dtls = [0u8; 13];
         dtls[..3].copy_from_slice(&[23, 0xfe, 0xfd]);
+        // Even a valid check on an unadvertised port must not claim the socket.
+        let other = UdpSocket::bind((browser_ip, 0)).unwrap();
+        other
+            .send_to(&local_check, local.local_addr().unwrap())
+            .unwrap();
         let candidate = Candidate {
             local,
             outer,
@@ -456,7 +601,7 @@ mod tests {
         };
         let owner = LocalPath(Arc::new(AtomicBool::new(false)));
         let route = Arc::downgrade(&owner.0);
-        let worker = std::thread::spawn(move || candidate.run(route, &keys));
+        let worker = std::thread::spawn(move || candidate.run(route, &keys, 1));
         let mut buf = [0; 512];
         for invalid in [&wrong[..], &bad_user, &dtls, &local_check[..18]] {
             client.send(invalid).unwrap();
@@ -469,13 +614,29 @@ mod tests {
         peer.send(&peer_check).unwrap();
         let n = client.recv(&mut buf).unwrap();
         assert_eq!(&buf[..n], &peer_check);
+        peer.send(&peer_reply).unwrap();
+        let n = client.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], &peer_reply);
+        client.send(&local_reply).unwrap();
+        let n = peer.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], &local_reply);
         assert!(!owner.used());
         client.send(b"cleartext").unwrap();
         client.send(&dtls).unwrap();
         let n = peer.recv(&mut buf).unwrap();
         assert_eq!(&buf[..n], &dtls);
+        peer.send(&dtls).unwrap();
+        let n = client.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], &dtls);
         assert!(owner.used());
         drop(owner);
-        worker.join().unwrap();
+        let stats = worker.join().unwrap();
+        assert_eq!(stats.source_rejected, 1);
+        assert_eq!(stats.browser_auth_rejected, 4);
+        assert_eq!(stats.peer_auth_rejected, 1);
+        assert_eq!((stats.checks_out, stats.checks_in), (1, 1));
+        assert_eq!((stats.replies_out, stats.replies_in), (1, 1));
+        assert_eq!((stats.dtls_out, stats.dtls_in), (1, 1));
+        assert_eq!(stats.io_errors, 0);
     }
 }
