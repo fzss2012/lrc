@@ -43,6 +43,7 @@ const els = {
   deviceList: $("deviceList"),
   deviceMessage: $("deviceMessage"),
   emptyDevices: $("emptyDevices"),
+  helperUpdate: $("helperUpdate"),
   password: $("password"),
   togglePassword: $("togglePassword"),
   connectBtn: $("connectBtn"),
@@ -385,7 +386,9 @@ function startRateControl() {
     local_tcp: "网关本机 TCP",
     webrtc: "WebRTC 浏览器直连", direct_udp: "网关 UDP 直连", relay_udp: "UDP 中继", tcp: "本机 TCP",
   }[path];
-  const reason = state.accountSession?.directReason || "";
+  const reason = (state.accountSession?.legacyHelper
+    ? "被控端助手版本较旧，无法调整探测顺序。请更新被控端 LRC。" : "")
+    + (state.accountSession?.directReason || "");
   els.statsPath.title = {
     local_tcp: reason + "网关与被控端在同一台电脑。画面和输入通过网页连接转发到本机，无需 UDP 中继。",
     webrtc: "画面和输入在浏览器与被控电脑之间直接传输。网关只处理账号和信令。",
@@ -1545,6 +1548,8 @@ function renderDevices() {
 }
 
 function showDevices(message = "", error = false) {
+  const needsUpdate = state.accountSession.legacyHelper && state.accountSession.path !== "webrtc";
+  els.helperUpdate.hidden = !needsUpdate || location.origin !== "https://118.24.79.47" || location.pathname !== "/lrc/";
   resetDesktop();
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
   state.accountSession.target = null;
@@ -1570,6 +1575,7 @@ function connectAccountDevice(id) {
   resetDesktop();
   session.target = device;
   session.requested = false;
+  session.legacyHelper = false;
   session.directReason = "当前浏览器或网关未启用 WebRTC。";
   state.phase = "connecting";
   els.sessionTitle.textContent = device.name || device.id;
@@ -1612,8 +1618,9 @@ async function startDirect(session, previousAttempt = null) {
     : { type: "connect", target: session.target.id };
   if (rtc) {
     direct = rtc;
-    if (!retry) session.directReason = "未收到 WebRTC 应答，请检查被控端的 lrc-webrtc 助手和信令连接。";
-    showOverlay(retry ? "正在由浏览器先发起网络探测" : "正在尝试浏览器直连", els.sessionTitle.textContent, { spinner: true });
+    session.directReason = retry ? "首次网络探测超时，重试未收到 WebRTC 应答。"
+      : "未收到 WebRTC 应答，请检查被控端的 lrc-webrtc 助手和信令连接。";
+    showOverlay(retry ? "正在重试浏览器直连" : "正在尝试浏览器直连", els.sessionTitle.textContent, { spinner: true });
     const offer = await rtc.offer();
     if (direct !== rtc) return;
     if (offer) command.offer = offer;
@@ -1690,6 +1697,7 @@ function accountMessage(message) {
       break;
     case "rtcanswer":
       if (state.phase === "connecting" && session.requested && message.attempt) {
+        session.legacyHelper = message.legacyHelper === true;
         session.directReason = "已收到 WebRTC 应答，直连未建立。请检查两端 UDP、VPN 分流及被控端状态。";
         direct?.accept(message.attempt, message.answer);
       }

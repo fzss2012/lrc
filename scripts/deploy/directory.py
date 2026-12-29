@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -22,6 +23,10 @@ WINDOW = 30
 MAX_BODY = 16_384
 RTC_WAIT = 18
 RTC_ANSWER = 2.8
+# The original helper returns to rtcwait 5s after its first answer. The
+# browser can retry at 4.5s. Leave room for the poll and the HTTPS round trip
+# while keeping the combined wait below the gateway's 5s request timeout.
+RTC_REPOLL = 1.5
 # Include answer delivery, ICE checks and gathering a fresh offer on retry.
 # Neither attempt can extend the original session grant.
 RTC_WINDOW = 12
@@ -69,6 +74,14 @@ def is_web_controller(device_id):
     return re.fullmatch(r"web-[0-9a-f]{32}", device_id) is not None
 
 
+def legacy_retry_id(value):
+    # The original helper echoes the session text verbatim in rtcanswer
+    # and rtcclaim, but decodes it to 16 bytes for the managed handshake.
+    # Reserve the distinct uppercase spelling for its second negotiation.
+    # Never case-fold first-round, mixed-case or controller requests.
+    return re.fullmatch(r"[0-9A-F]{32}", value) is not None and value != value.lower()
+
+
 def validate_name(value):
     if not value or value != value.strip() or len(value) > 128 or not value.isprintable():
         raise Refusal(400, "名称须为 1 至 128 个可显示字符")
@@ -110,7 +123,7 @@ class RtcSignals:
     def __init__(self):
         self.changed = threading.Condition()
         self.polls = {}    # authenticated target token hash -> (session, SDP offer)
-        self.answers = {}  # session -> SDP answer, or empty for declined/cancelled
+        self.answers = {}  # session -> (SDP answer, legacy helper), None while pending
 
     def wait(self, target):
         with self.changed:
@@ -129,10 +142,12 @@ class RtcSignals:
             # Cover the brief gap between consecutive long polls.
             # A retry may arrive while the helper closes its first peer.
             if not self.changed.wait_for(lambda: self.polls.get(target, False) is None,
-                                         0.9 if retry else 0.2):
-                return ""
+                                         RTC_REPOLL if retry else 0.2):
+                if retry:
+                    print("WebRTC retry: no waiting helper", file=sys.stderr, flush=True)
+                return "", False
             if len(self.answers) >= RTC_LIMIT:
-                return ""
+                return "", False
             self.answers[sid] = None
             self.polls[target] = (sid, sdp)
             self.changed.notify_all()
@@ -140,13 +155,13 @@ class RtcSignals:
                 self.changed.wait_for(lambda: self.answers[sid] is not None, RTC_ANSWER)
             finally:
                 answer = self.answers.pop(sid)
-            return answer or ""
+            return answer or ("", False)
 
-    def answer(self, sid, sdp):
+    def answer(self, sid, sdp, legacy=False):
         with self.changed:
             if sid not in self.answers or self.answers[sid] is not None:
                 return False
-            self.answers[sid] = sdp
+            self.answers[sid] = (sdp, legacy)
             self.changed.notify_all()
             return True
 
@@ -346,6 +361,9 @@ class Directory:
             raise Refusal(409, {"busy": "设备使用中", "offline": "设备已离线",
                                "disabled": "被控已关闭", "preparing": "设备正在准备"}[status])
         sid = secrets.token_hex(16)
+        # Keep both wire spellings available without changing the binary ID.
+        while is_web_controller(actor["id"]) and sid == sid.upper():
+            sid = secrets.token_hex(16)
         db.execute("""INSERT INTO session (id,owner,controller,target,phase,deadline)
             VALUES (?,?,?,?,'pending',?)""", (sid, owner, actor["id"], target_id, now + WINDOW))
         return self.grant(db.execute("SELECT * FROM session WHERE id=?", (sid,)).fetchone(), target, now)
@@ -389,16 +407,24 @@ class Directory:
                 return ""
             sid, sdp = offer
             # Recheck the token and consent after every potentially blocking wait.
-            with self.rtc_session(token_hash, sid, False) as (_, session, _):
+            with self.rtc_session(token_hash, sid, False) as (db, session, _):
                 if session["rtc_state"] not in ("offering", "retry_offering"):
                     return ""
                 request = {"session": sid, "offer": sdp}
                 if session["rtc_state"] == "retry_offering":
                     request["retry"] = True
+                    if fields.get("can_retry") != "1":
+                        request["session"] = sid.upper()
+                        db.execute("UPDATE rtc SET state='compat_offering' WHERE session_id=?", (sid,))
                 return json.dumps(request)
 
         sid = fields["session"]
         controller = action in ("rtcoffer", "rtcfallback")
+        compat = action in ("rtcanswer", "rtcclaim") and legacy_retry_id(sid)
+        if compat:
+            if fields.get("retry") == "0":
+                raise Refusal(400, "直连重试标识不一致")
+            sid = sid.lower()
         with self.rtc_session(token_hash, sid, controller, action == "rtcfallback") as (db, session, now):
             state = session["rtc_state"]
             if action == "rtcfallback":
@@ -428,16 +454,17 @@ class Directory:
                 return "local_tcp" if use_local else ""
             if fields.get("retry", "0") not in ("0", "1"):
                 raise Refusal(400, "无效的直连重试标识")
-            retry = fields.get("retry") == "1"
-            offering = "retry_offering" if retry else "offering"
-            answered = "retry_answered" if retry else "answered"
+            retry = compat or fields.get("retry") == "1"
+            prefix = "compat_" if compat else "retry_" if retry else ""
+            offering, answered = prefix + "offering", prefix + "answered"
             if action == "rtcclaim" and state == answered:
                 # Only give the local helper the secret. The managed host must
                 # still fetch 'incoming' and complete its normal mutual proof.
                 db.execute("UPDATE rtc SET state='claimed' WHERE session_id=?", (sid,))
                 return self.session_secret(sid)
             if action == "rtcanswer" and state == offering:
-                if self.rtc.answer(sid, validate_sdp(fields["answer"])):
+                legacy = compat and "retry" not in fields
+                if self.rtc.answer(sid, validate_sdp(fields["answer"]), legacy):
                     return ""
             if action != "rtcoffer" or state != ("answered" if retry else None):
                 raise Refusal(409, "直连协商状态无效")
@@ -452,13 +479,20 @@ class Directory:
                 DO UPDATE SET state=excluded.state, deadline=excluded.deadline""",
                        (sid, offering, min(now + RTC_WINDOW, session["deadline"])))
 
-        answer = self.rtc.offer(target["token_hash"], sid, offer, retry) if offer else ""
+        answer, legacy = self.rtc.offer(target["token_hash"], sid, offer, retry) if offer else ("", False)
         with self.rtc_session(token_hash, sid, True) as (db, session, _):
+            if retry and session["rtc_state"] == "compat_offering":
+                offering, answered = "compat_offering", "compat_answered"
             if session["rtc_state"] != offering:
                 return ""
             db.execute("UPDATE rtc SET state=? WHERE session_id=?",
                        (answered if answer else "fallback", sid))
-            return answer
+        if retry:
+            mode = ("legacy" if legacy else "browser-first") if answer else "unanswered"
+            print(f"WebRTC retry: helper={mode}", file=sys.stderr, flush=True)
+            if fields.get("describe") == "1":
+                return row("rtc", mode, answer)
+        return answer
 
     def dispatch(self, action, fields):
         if action == "login":

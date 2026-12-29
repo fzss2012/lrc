@@ -797,6 +797,31 @@ test("ICE 未连通只换一次探测顺序，两次失败后显示网关本机 
   assert.match($("statsPath").title, /浏览器未取得 STUN 公网候选/);
 });
 
+test("确认旧助手重试仍失败后，门户提示更新，不影响下次选机", async t => {
+  const { ws } = await rtcPage(t, { retry: true });
+  globalThis.location = new URL("https://118.24.79.47/lrc/");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const legacyHelper of [true, false]) {
+    deviceButton(0).emit("click");
+    await flush();
+    ws.reply(answer);
+    await flush();
+    t.mock.timers.tick(4500);
+    await flush();
+    ws.reply({ ...answer, attempt: "2", legacyHelper });
+    await flush();
+    t.mock.timers.tick(4500);
+    await flush();
+    ws.reply({ type: "fallback" });
+    ws.reply({ ...connected, path: "relay_udp" });
+    ws.binary(MSG.AUTH_RESULT, 1, 0);
+    assert.equal($("statsPath").title.includes("助手版本较旧"), legacyHelper);
+    $("disconnectBtn").emit("click");
+    ws.reply({ type: "ended" });
+    assert.equal($("helperUpdate").hidden, !legacyHelper);
+  }
+});
+
 test("ICE 已连通后只等待桌面认证，不启动第二次协商", async t => {
   const { peers, ws } = await rtcPage(t, { retry: true });
   t.mock.timers.enable({ apis: ["setTimeout"] });

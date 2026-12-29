@@ -279,6 +279,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 
 /* 账号设备列表 */
 .devices-card { width: min(580px, 100%); }
+#helperUpdate a { color: var(--accent); }
 .device-heading, .device-summary, .device-list li {
   display: flex;
   align-items: center;

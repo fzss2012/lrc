@@ -33,6 +33,31 @@ pub enum GatewayFallback {
     Udp,
 }
 
+pub struct RtcAnswer {
+    pub sdp: String,
+    pub legacy_helper: bool,
+}
+
+impl RtcAnswer {
+    fn decode(value: String) -> Result<Self> {
+        // Older directories always reply with plain SDP.
+        if value.starts_with("rtc\t") {
+            let [_, mode, sdp] = row(&value)?;
+            if !matches!(mode.as_str(), "legacy" | "browser-first" | "unanswered") {
+                return Err(DirectoryError::Unavailable);
+            }
+            return Ok(Self {
+                sdp,
+                legacy_helper: mode == "legacy",
+            });
+        }
+        Ok(Self {
+            sdp: value,
+            legacy_helper: false,
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct Login {
     pub token: String,
@@ -392,12 +417,13 @@ impl DirectoryClient {
         session_id: &str,
         offer: &str,
         retry: bool,
-    ) -> Result<String> {
+    ) -> Result<RtcAnswer> {
         let mut fields = vec![("token", token), ("session", session_id), ("offer", offer)];
         if retry {
             fields.push(("retry", "1"));
+            fields.push(("describe", "1"));
         }
-        self.request("rtcoffer", &fields)
+        RtcAnswer::decode(self.request("rtcoffer", &fields)?)
     }
     /// A directory without loopback support returns an empty UDP confirmation.
     pub fn rtc_fallback(
@@ -492,6 +518,24 @@ fn curl_post(endpoint: &str, action: &str, body: &[u8]) -> Result<(u32, String)>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decodes_plain_and_described_rtc_responses() {
+        let sdp = "v=0\r\na=ice-ufrag:ab+cd\r\n";
+        let plain = RtcAnswer::decode(sdp.into()).unwrap();
+        assert_eq!(plain.sdp, sdp);
+        assert!(!plain.legacy_helper);
+        for mode in ["legacy", "browser-first"] {
+            let answer = RtcAnswer::decode(encode_row(&["rtc", mode, sdp])).unwrap();
+            assert_eq!(answer.sdp, sdp);
+            assert_eq!(answer.legacy_helper, mode == "legacy");
+        }
+        assert!(RtcAnswer::decode("rtc\tunanswered\t".into())
+            .unwrap()
+            .sdp
+            .is_empty());
+        assert!(RtcAnswer::decode("rtc\tbad\tsdp".into()).is_err());
+    }
 
     #[test]
     fn snapshot_roundtrips_unicode_and_separators() {

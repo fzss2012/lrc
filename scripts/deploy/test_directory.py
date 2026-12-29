@@ -138,8 +138,9 @@ class DirectoryTests(unittest.TestCase):
         self.directory.configure_account("personal", "new password")
         self.assertEqual(self.stored_ids(), set(self.devices[:3]))
 
-    def rtc_waiter(self, pool, target=1):
-        waiting = pool.submit(self.act, target, "rtcwait")
+    def rtc_waiter(self, pool, target=1, *, legacy=False):
+        options = {} if legacy else {"can_retry": "1"}
+        waiting = pool.submit(self.act, target, "rtcwait", **options)
         signals = self.directory.rtc
         with signals.changed:
             self.assertTrue(signals.changed.wait_for(lambda: bool(signals.polls), 2))
@@ -190,6 +191,44 @@ class DirectoryTests(unittest.TestCase):
         with self.directory.connection() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM rtc").fetchone()[0], 0)
 
+    def test_rtc_retry_with_shipped_helpers_keeps_binary_id_and_checks_generation(self):
+        web = self.web_login(1)
+        # Both previously shipped helpers poll without a capability field.
+        # The earliest build doesn't send a retry field on answer/claim either.
+        for flags in ({}, {"retry": "1"}):
+            with patch("directory.secrets.token_hex", side_effect=["9" * 32, "ab" * 16]):
+                grant = self.negotiate(web)
+            sid = grant[0]
+            self.assertEqual(sid, "ab" * 16)
+            with self.assertRaises(Refusal):
+                self.act(1, "rtcclaim", session=sid.upper())
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                waiting = self.rtc_waiter(pool, legacy=True)
+                reply = pool.submit(self.act, web, "rtcoffer", session=sid, offer="new", retry="1", describe="1")
+                request = json.loads(waiting.result(2))
+                wire_id = request["session"]
+                self.assertNotEqual(sid, wire_id)
+                self.assertEqual(bytes.fromhex(sid), bytes.fromhex(wire_id))
+                self.assertEqual(request["offer"], "new")
+                for rejected in [sid, sid.capitalize()]:
+                    with self.assertRaises(Refusal):
+                        self.act(1, "rtcanswer", session=rejected, answer="late")
+                with self.assertRaises(Refusal):
+                    self.act(1, "rtcanswer", session=wire_id, answer="late", retry="0")
+                self.act(1, "rtcanswer", session=wire_id, answer="new-answer", **flags)
+                self.assertEqual(fields(reply.result(2)), ["rtc", "browser-first" if flags else "legacy", "new-answer"])
+            for who, wrong in [(1, sid), (2, wire_id), (web, wire_id)]:
+                with self.assertRaises(Refusal):
+                    self.act(who, "rtcclaim", session=wrong)
+            self.assertEqual(self.act(1, "rtcclaim", session=wire_id, **flags), grant[1])
+            with self.assertRaises(Refusal):
+                self.act(1, "rtcclaim", session=wire_id, **flags)
+            self.assertEqual(fields(self.act(1, "incoming", session=sid)), grant)
+            self.act(1, "active", session=sid, path="tcp")
+            self.assertIn(["session", sid, *grant[2:4], "active", "webrtc"],
+                          self.beat(1, active_session=sid, active_path="tcp"))
+            self.act(web, "end", session=sid)
+
     def test_rtc_retry_is_once_and_rejects_late_first_answer_and_claim(self):
         web = self.web_login(1)
         grant = self.negotiate(web)
@@ -201,6 +240,8 @@ class DirectoryTests(unittest.TestCase):
             waiting = self.rtc_waiter(pool)
             reply = pool.submit(self.act, web, "rtcoffer", session=sid, offer="second", retry="1")
             self.assertEqual(json.loads(waiting.result(2)), {"session": sid, "offer": "second", "retry": True})
+            with self.assertRaises(Refusal):
+                self.act(1, "rtcanswer", session=sid.upper(), answer="unexpected alias")
             with self.assertRaises(Refusal):
                 self.act(1, "rtcanswer", session=sid, answer="late")
             with self.assertRaises(Refusal):

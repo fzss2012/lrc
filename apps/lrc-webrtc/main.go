@@ -108,7 +108,7 @@ func (p *peer) run(ctx context.Context) {
 	defer p.client.CloseIdleConnections()
 	var lastStatus string
 	for ctx.Err() == nil {
-		body, err := p.post(ctx, "rtcwait", url.Values{})
+		body, err := p.post(ctx, "rtcwait", url.Values{"can_retry": {"1"}})
 		if ctx.Err() != nil {
 			return
 		}

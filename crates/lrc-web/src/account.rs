@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use lrc_directory::{
     display_name, DeviceStatus, DirectoryClient, DirectoryError, GatewayFallback, Grant, Report,
-    Snapshot,
+    RtcAnswer, Snapshot,
 };
 use lrc_proto::message::{Message as Lrc, MSG_SESSION_ENDED};
 use lrc_transport::link::LinkWriter;
@@ -122,7 +122,7 @@ enum Event {
     Browser(ws::Message),
     Closed,
     Snapshot(Instant, Result<Snapshot, DirectoryError>),
-    Answer(String, String, Result<String, DirectoryError>),
+    Answer(String, String, Result<RtcAnswer, DirectoryError>),
     Ready(String, Result<managed::Connected, String>),
     Ended(String),
 }
@@ -154,6 +154,28 @@ fn ice_counts(sdp: &str) -> (usize, usize) {
     (host, mapped)
 }
 
+fn mapped_ips(sdp: &str) -> impl Iterator<Item = std::net::IpAddr> + '_ {
+    sdp.lines().filter_map(|line| {
+        let mut fields = line.strip_prefix("a=candidate:")?.split_ascii_whitespace();
+        let address = fields.nth(4)?;
+        if fields.nth(1)? != "typ" || fields.next()? != "srflx" {
+            return None;
+        }
+        address.parse().ok()
+    })
+}
+
+// Only expose whether two STUN mappings share an IP. A shared address
+// alone does not tell us whether the users share a LAN or a VPN.
+fn shared_egress(offer: &str, answer: &str) -> Option<bool> {
+    let peer: Vec<_> = mapped_ips(answer).collect();
+    let mut browser = mapped_ips(offer).peekable();
+    if peer.is_empty() || browser.peek().is_none() {
+        return None;
+    }
+    Some(browser.any(|ip| peer.contains(&ip)))
+}
+
 impl DirectAttempt {
     fn can_retry(&self, attempt: &str) -> bool {
         !self.retried
@@ -173,10 +195,16 @@ impl DirectAttempt {
         thread::spawn(move || {
             let result = client.rtc_offer(&token, &id, &offer, retry);
             if let Ok(answer) = &result {
-                if !answer.is_empty() {
+                if !answer.sdp.is_empty() {
                     let (bh, bs) = ice_counts(&offer);
-                    let (ph, ps) = ice_counts(answer);
-                    log::info!("WebRTC ICE retry={retry} browser_host={bh} browser_srflx={bs} peer_host={ph} peer_srflx={ps}");
+                    let (ph, ps) = ice_counts(&answer.sdp);
+                    let legacy = answer.legacy_helper;
+                    let shared = match shared_egress(&offer, &answer.sdp) {
+                        Some(true) => "yes",
+                        Some(false) => "no",
+                        None => "unknown",
+                    };
+                    log::info!("WebRTC ICE retry={retry} legacy_helper={legacy} shared_egress={shared} browser_host={bh} browser_srflx={bs} peer_host={ph} peer_srflx={ps}");
                 }
             }
             let _ = reply.send(Event::Answer(id, attempt, result));
@@ -584,14 +612,15 @@ impl Account<'_> {
                         continue;
                     };
                     match result {
-                        Ok(answer) if !answer.is_empty() && answer.len() <= 12 * 1024 => {
+                        Ok(answer) if !answer.sdp.is_empty() && answer.sdp.len() <= 12 * 1024 => {
                             // Allow 4.5s of checks plus 2.4s to gather a new offer and
                             // some time for a mobile browser's signaling round trip.
                             rtc.phase =
                                 RtcPhase::Negotiating(Instant::now() + Duration::from_secs(8));
                             send(
                                 self.socket,
-                                json!({"type":"rtcanswer","answer":answer,"attempt":rtc.attempt}),
+                                json!({"type":"rtcanswer","answer":answer.sdp,"attempt":rtc.attempt,
+                                    "legacyHelper":answer.legacy_helper}),
                             )?;
                         }
                         Err(DirectoryError::Unauthorized) => {
@@ -775,6 +804,17 @@ mod tests {
         );
         assert!(parse_command(br#"{"type":"refresh","token":"injected"}"#).is_none());
         assert!(parse_command(&vec![b'x'; 16 * 1024 + 1]).is_none());
+    }
+
+    #[test]
+    fn compares_only_mapped_ips_and_treats_missing_addresses_as_unknown() {
+        let a = "a=candidate:a 1 udp 1 192.0.2.10 1000 typ srflx\r\n";
+        let b = "a=candidate:b 1 udp 1 192.0.2.10 2000 typ srflx\r\n";
+        let c = "a=candidate:c 1 udp 1 192.0.2.20 1000 typ srflx\r\n";
+        assert_eq!(shared_egress(a, &format!("{c}{b}")), Some(true));
+        assert_eq!(shared_egress(a, c), Some(false));
+        assert_eq!(shared_egress(a, &b.replace("srflx", "host")), None);
+        assert_eq!(shared_egress("", b), None);
     }
 
     #[test]
