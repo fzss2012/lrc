@@ -74,20 +74,30 @@ func (n *pinnedNet) ListenUDP(network string, addr *net.UDPAddr) (transport.UDPC
 	return conn, nil
 }
 
-func configureNetwork(s *webrtc.SettingEngine, stun string) {
+// Report whether STUN is restricted to a single IPv4 source. Pion gathers
+// once per URL *per address*, including aliases on the same interface.
+func configureNetwork(s *webrtc.SettingEngine, stun string) bool {
 	s.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeUDP6})
 	s.SetRemoteIPFilter(net.IP.IsGlobalUnicast)
 	mode := strings.TrimSpace(os.Getenv("LRC_UDP_INTERFACE"))
 	if mode == "" || strings.EqualFold(mode, "off") {
-		return
+		return false
 	}
 	iface := preferredInterface(mode, stun)
 	base, err := stdnet.NewNet()
 	if err != nil || iface == nil || iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 		log.Print("WebRTC interface unavailable; using default ICE candidates")
-		return
+		return false
 	}
 	s.SetInterfaceFilter(func(name string) bool { return name == iface.Name })
 	s.SetNet(&pinnedNet{base, iface.Index})
 	log.Printf("WebRTC ICE interface index=%d", iface.Index)
+	addrs, err := iface.Addrs()
+	ipv4 := 0
+	for _, addr := range addrs {
+		if n, ok := addr.(*net.IPNet); ok && n.IP.To4() != nil {
+			ipv4++
+		}
+	}
+	return err == nil && ipv4 == 1
 }

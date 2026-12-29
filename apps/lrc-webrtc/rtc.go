@@ -40,7 +40,7 @@ func validOffer(raw string) bool {
 	return true
 }
 
-func newConnection(stun string) (*webrtc.PeerConnection, error) {
+func newConnection(stun string, retry bool) (*webrtc.PeerConnection, error) {
 	var s webrtc.SettingEngine
 	// Never log SDP, candidate addresses or credentials from malformed offers.
 	s.LoggerFactory = &logging.DefaultLoggerFactory{Writer: io.Discard}
@@ -50,10 +50,17 @@ func newConnection(stun string) (*webrtc.PeerConnection, error) {
 	s.SetICEMaxBindingRequests(26)
 	s.SetICETimeouts(4*time.Second, 4*time.Second, time.Second)
 	s.SetSCTPMaxMessageSize(chunkSize)
-	configureNetwork(&s, stun)
+	singleIPv4 := configureNetwork(&s, stun)
 	var cfg webrtc.Configuration
 	if stun != "" {
-		cfg.ICEServers = []webrtc.ICEServer{{URLs: []string{stun}}}
+		urls := []string{stun}
+		if retry && singleIPv4 {
+			// Pion ICE v4 opens a distinct UDP socket for each URL and
+			// keeps it for connectivity checks. Reuse the one configured
+			// IPv4 server so only its actual mappings are advertised.
+			urls = append(urls, stun, stun)
+		}
+		cfg.ICEServers = []webrtc.ICEServer{{URLs: urls}}
 	}
 	return webrtc.NewAPI(webrtc.WithSettingEngine(s)).NewPeerConnection(cfg)
 }
@@ -190,7 +197,7 @@ func (p *peer) serve(parent context.Context, r request) {
 		_, err := p.post(parent, "rtcanswer", fields)
 		return err
 	}
-	pc, err := newConnection(p.STUN)
+	pc, err := newConnection(p.STUN, r.Retry)
 	if err != nil {
 		cancel()
 		_ = postAnswer("")
@@ -226,14 +233,30 @@ func (p *peer) serve(parent context.Context, r request) {
 			}
 		}
 	}
+	// Release a failed first attempt before the browser retries at 4.5s.
+	// A connected ICE path may still be completing DTLS and SCTP.
+	wait := 4100 * time.Millisecond
+	if r.Retry {
+		wait = 4500 * time.Millisecond
+	}
 	var dc *webrtc.DataChannel
 	select {
 	case dc = <-ready:
 	case <-ctx.Done():
 		return
-	case <-time.After(4100 * time.Millisecond):
-		logTimeout(pc, r.Retry)
-		return
+	case <-time.After(wait):
+		if state := pc.ICEConnectionState(); state != webrtc.ICEConnectionStateConnected && state != webrtc.ICEConnectionStateCompleted {
+			logTimeout(pc, r.Retry)
+			return
+		}
+		select {
+		case dc = <-ready:
+		case <-ctx.Done():
+			return
+		case <-time.After(6200*time.Millisecond - wait):
+			logTimeout(pc, r.Retry)
+			return
+		}
 	}
 	pair, err := pc.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
 	if err != nil || pair == nil || pair.Local.Typ == webrtc.ICECandidateTypeRelay || pair.Remote.Typ == webrtc.ICECandidateTypeRelay {

@@ -391,7 +391,7 @@ function startRateControl() {
     + (state.accountSession?.directReason || "");
   els.statsPath.title = {
     local_tcp: reason + "网关与被控端在同一台电脑。画面和输入通过网页连接转发到本机，无需 UDP 中继。",
-    webrtc: "画面和输入在浏览器与被控电脑之间直接传输。网关只处理账号和信令。",
+    webrtc: state.accountSession?.localIce ? LOCAL_ICE_DETAIL : "画面和输入在浏览器与被控电脑之间直接传输。网关只处理账号和信令。",
     direct_udp: reason + "网关已通过 UDP 直连被控电脑。",
     relay_udp: reason + "网关也未能维持 UDP 直连，正在使用中继。",
     tcp: "本机密码模式使用网关指定的 TCP 连接。",
@@ -1509,6 +1509,7 @@ function sendAccount(command) {
   return false;
 }
 
+const LOCAL_ICE_DETAIL = "WebRTC 通过浏览器所在电脑的指定网卡直连被控电脑。本机转发加密数据包，画面和输入不经过公网中继。";
 const DEVICE_STATUS = {
   available: "可连接", preparing: "准备中", disabled: "未开启被控", busy: "使用中", offline: "离线",
 };
@@ -1576,6 +1577,7 @@ function connectAccountDevice(id) {
   session.target = device;
   session.requested = false;
   session.legacyHelper = false;
+  session.localIce = false;
   session.directReason = "当前浏览器或网关未启用 WebRTC。";
   state.phase = "connecting";
   els.sessionTitle.textContent = device.name || device.id;
@@ -1712,6 +1714,10 @@ function accountMessage(message) {
       beginDesktop(message);
       break;
     case "path":
+      if (session.path === "webrtc" && message.path === "webrtc" && message.localIce === true) {
+        session.localIce = true;
+        els.statsPath.title = LOCAL_ICE_DETAIL;
+      }
       if (session.path === "webrtc" || session.path === "local_tcp") return;
       if (state.phase !== "connected" && state.phase !== "handshake") return;
       if (!["direct_udp", "relay_udp"].includes(message.path) || message.path === session.path) return;

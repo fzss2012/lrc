@@ -263,7 +263,7 @@ pub fn connect_udp(
     deadline: Option<std::time::Instant>,
 ) -> Result<(LinkWriter, LinkReader), String> {
     use std::time::Instant;
-    let mut candidate = None;
+    let mut pairing = None;
     let established = match deadline {
         None => lrc_relay::establish(false, relay, room, None, Duration::from_secs(2), punch),
         Some(until) => {
@@ -274,7 +274,7 @@ pub fn connect_udp(
                 until.min(Instant::now() + Duration::from_secs(3)),
             )
             .map_err(|e| e.to_string())?;
-            candidate = Some(client.host_addr());
+            pairing = Some((client.host_addr(), client.tag()));
             let result = client
                 .punch(punch.min(until.saturating_duration_since(Instant::now())))
                 .map_err(|e| e.to_string())?;
@@ -305,8 +305,13 @@ pub fn connect_udp(
     let peer = established.conn_peer();
     let peer_mode = established.mode;
     log::info!("UDP 链路建立：{}（peer={peer}）", peer_mode.kind());
-    let conn = lrc_udp::UdpConn::new(established.socket, candidate.unwrap_or(peer), peer_mode)
+    let conn = lrc_udp::UdpConn::new(established.socket, pairing.map_or(peer, |p| p.0), peer_mode)
         .map_err(|e| format!("UdpConn 初始化失败：{e}"))?;
+    if let Some((_, tag)) = pairing {
+        // Old relays treat this as an ordinary keepalive. New relays stop
+        // replaying our endpoint to a newly registered host after authentication.
+        conn.set_pairing_notice(relay, lrc_relay::RelayMsg::Keepalive { room, tag }.encode());
+    }
     Ok(from_udp(conn))
 }
 
@@ -317,6 +322,65 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
     use std::time::Instant;
+
+    #[test]
+    fn rapid_room_reconnect_uses_the_new_controller_port() {
+        use lrc_relay::server::{Server, ServerConfig};
+        use lrc_relay::{HostSession, PunchResult, RELAY_DST_TAG_ROOM};
+        use lrc_udp::PeerMode;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut relay = Server::bind(ServerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            ..ServerConfig::default()
+        })
+        .unwrap();
+        let address = relay.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let worker = thread::spawn(move || relay.run(&flag));
+        let timeout = Duration::from_secs(2);
+        let room = 121;
+        // Retain the old sockets to guarantee distinct ports and reproduce
+        // rapid reconnects well inside the relay's pending pairing window.
+        let mut old = Vec::new();
+        for direct in [true, false, true] {
+            let mut host = HostSession::register(address, room, None).unwrap();
+            let client = thread::spawn(move || {
+                let punch = if direct { timeout } else { Duration::ZERO };
+                connect_udp(address, room, punch, false, Some(Instant::now() + timeout)).unwrap()
+            });
+            let peer = host.wait_peer(timeout).unwrap().unwrap();
+            let mode = if direct {
+                assert_eq!(
+                    host.punch(peer, timeout).unwrap(),
+                    PunchResult::Direct(peer)
+                );
+                PeerMode::Direct
+            } else {
+                PeerMode::Relay {
+                    relay: address,
+                    src_tag: host.tag(),
+                    dst_tag: RELAY_DST_TAG_ROOM,
+                }
+            };
+            let (tx, mut rx) = client.join().unwrap();
+            let LinkWriter::Udp(conn) = &tx else {
+                unreachable!()
+            };
+            assert_eq!(conn.local_addr().unwrap().port(), peer.port());
+            assert_eq!(tx.path(), mode.kind());
+            let host = UdpConn::new(host.take_socket(), peer, mode).unwrap();
+            host.send(b"proof").unwrap();
+            let mut buf = Vec::new();
+            assert_eq!(rx.recv_timeout(&mut buf, timeout).unwrap(), Some(5));
+            assert_eq!(buf, b"proof");
+            rx.confirm_udp_peer();
+            old.push((host, tx, rx));
+        }
+        stop.store(true, Ordering::Relaxed);
+        worker.join().unwrap().unwrap();
+    }
 
     fn bind_local() -> (TcpListener, String) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

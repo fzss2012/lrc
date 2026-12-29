@@ -63,10 +63,11 @@ pub fn enable_reprobe(
     route: SessionRoute,
 ) {
     let crate::link::LinkReader::Udp(conn) = reader else { return };
+    // A direct managed controller must also retire its pending room request.
+    conn.confirm_peer();
     if route != SessionRoute::RelayUdp {
         return;
     }
-    conn.confirm_peer();
     let key = |direction: Role| -> [u8; 32] {
         let mut mac = transcript(secret, direction, client, server, route);
         mac.update(b"LRC/session/path-check/v1");

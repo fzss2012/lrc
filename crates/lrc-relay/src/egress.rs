@@ -12,6 +12,19 @@ const ENV: &str = "LRC_UDP_INTERFACE";
 /// Leave time for the default route within a managed client's 3 s discovery budget.
 const PINNED_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// Use only the explicitly configured interface. A caller adding an optional
+/// ICE candidate must omit it if pinning fails, never silently change routes.
+pub fn bind_pinned_v4(signal: SocketAddrV4) -> io::Result<UdpSocket> {
+    let setting = std::env::var(ENV).unwrap_or_default();
+    let setting = setting.trim();
+    if setting.is_empty() || setting.eq_ignore_ascii_case("off") {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    let socket = UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))?;
+    platform::pin(&socket, resolve(signal, setting)?)?;
+    Ok(socket)
+}
+
 pub(super) struct Signaling<'a> {
     socket: &'a UdpSocket,
     relay: SocketAddr,

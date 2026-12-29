@@ -49,9 +49,9 @@ struct RoomState {
     client: Option<SocketAddr>,
     client_tag: u32,
     last_seen: Instant,
-    /// 最近一次收到这个客户端包的时刻：只给"还活着的客户端"补发 PeerWants。
-    /// 客户端放弃后 relay 里会留下幽灵登记，否则 host 会一直跟它对上、白等 6 秒。
-    client_seen: Instant,
+    /// Replay a missed PEER_WANTS only while pairing is pending. Traffic from
+    /// an established session must not re-arm it on the next host registration.
+    pending_client_seen: Option<Instant>,
 }
 
 impl RoomState {
@@ -62,7 +62,7 @@ impl RoomState {
             client: None,
             client_tag: 0,
             last_seen: Instant::now(),
-            client_seen: Instant::now(),
+            pending_client_seen: None,
         }
     }
 }
@@ -162,8 +162,8 @@ impl Server {
         if let Some((room, _tag)) = self.addr_info.get(&from).copied() {
             if let Some(st) = self.rooms.get_mut(&room) {
                 st.last_seen = Instant::now();
-                if st.client == Some(from) {
-                    st.client_seen = Instant::now();
+                if st.client == Some(from) && st.pending_client_seen.is_some() {
+                    st.pending_client_seen = Some(Instant::now());
                 }
             }
         }
@@ -197,7 +197,10 @@ impl Server {
                 // 这里在每次（重新）登记时补发一次，配对最多晚一个登记周期。
                 if let Some(st) = self.rooms.get(&room) {
                     if let Some(client) = st.client {
-                        if st.client_seen.elapsed() <= GHOST_CLIENT_TTL {
+                        if st
+                            .pending_client_seen
+                            .is_some_and(|t| t.elapsed() <= GHOST_CLIENT_TTL)
+                        {
                             self.send_msg(&RelayMsg::PeerWants { room, client }, from);
                         }
                     }
@@ -228,7 +231,7 @@ impl Server {
                             st.client = Some(from);
                             st.client_tag = tag;
                             st.last_seen = Instant::now();
-                            st.client_seen = Instant::now();
+                            st.pending_client_seen = Some(Instant::now());
                         }
                         self.tag_addr.insert(tag, from);
                         self.addr_info.insert(from, (room, tag));
@@ -260,9 +263,15 @@ impl Server {
                 }
             }
             T_KEEPALIVE => {
-                if let Some(room) = read_room_u32(buf) {
-                    if let Some(st) = self.rooms.get_mut(&room) {
-                        st.last_seen = Instant::now();
+                // A managed controller sends this once after verifying the host.
+                // It only retires a pending notification. Keep the relay route
+                // intact, and ignore late acknowledgments for an older CONNECT.
+                let Ok(RelayMsg::Keepalive { room, tag }) = RelayMsg::decode(buf) else {
+                    return;
+                };
+                if let Some(st) = self.rooms.get_mut(&room) {
+                    if st.client == Some(from) && st.client_tag == tag {
+                        st.pending_client_seen = None;
                     }
                 }
             }
@@ -589,6 +598,43 @@ mod tests {
         assert!(client_tag > 0 && host_tag > 0 && client_tag != host_tag);
         stop.store(true, Ordering::Relaxed);
         let _ = h.join();
+    }
+
+    #[test]
+    fn only_the_current_controller_can_retire_its_pending_notification() {
+        let mut relay = Server::bind(ServerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            ..ServerConfig::default()
+        })
+        .unwrap();
+        let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let h = host.local_addr().unwrap();
+        let c = client.local_addr().unwrap();
+        let room = 81;
+        let connect = RelayMsg::Connect { room }.encode();
+        let notice = |tag| RelayMsg::Keepalive { room, tag }.encode();
+        relay.handle(&RelayMsg::Register { room, role: 1 }.encode(), h);
+        relay.handle(&connect, c);
+        let previous = relay.rooms[&room].client_tag;
+        relay.handle(&connect, c);
+        let current = relay.rooms[&room].client_tag;
+        relay.handle(&notice(previous), c);
+        relay.handle(&notice(current), h);
+        assert!(relay.rooms[&room].pending_client_seen.is_some());
+        relay.handle(&notice(current), c);
+        relay.handle(
+            &RelayMsg::RelayOut {
+                dst_tag: 0,
+                payload: vec![1],
+            }
+            .encode(),
+            c,
+        );
+        assert!(relay.rooms[&room].pending_client_seen.is_none());
+        assert_eq!(relay.room_other(room, h), Some((c, current)));
+        relay.handle(&connect, c);
+        assert!(relay.rooms[&room].pending_client_seen.is_some());
     }
 
     #[test]

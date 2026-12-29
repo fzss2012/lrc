@@ -19,7 +19,7 @@ use lrc_transport::link::LinkWriter;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::{managed, ws};
+use crate::{local_ice, managed, ws};
 
 const REFRESH: Duration = Duration::from_secs(8);
 const MIN_REFRESH: Duration = Duration::from_secs(1);
@@ -122,7 +122,12 @@ enum Event {
     Browser(ws::Message),
     Closed,
     Snapshot(Instant, Result<Snapshot, DirectoryError>),
-    Answer(String, String, Result<RtcAnswer, DirectoryError>),
+    Answer(
+        String,
+        String,
+        Result<RtcAnswer, DirectoryError>,
+        Option<local_ice::LocalPath>,
+    ),
     Ready(String, Result<managed::Connected, String>),
     Ended(String),
 }
@@ -139,6 +144,7 @@ struct DirectAttempt {
     attempt: String,
     phase: RtcPhase,
     retried: bool,
+    local_path: Option<local_ice::LocalPath>,
 }
 
 // Log counts only. An SDP may contain local addresses and ICE credentials.
@@ -187,27 +193,35 @@ impl DirectAttempt {
         &self,
         client: &DirectoryClient,
         token: &str,
-        offer: String,
+        mut offer: String,
         reply: SyncSender<Event>,
     ) {
         let (client, token) = (client.clone(), token.to_owned());
         let (id, attempt, retry) = (self.grant.id.clone(), self.attempt.clone(), self.retried);
         thread::spawn(move || {
-            let result = client.rtc_offer(&token, &id, &offer, retry);
-            if let Ok(answer) = &result {
+            let original = offer.clone();
+            let pending = if retry {
+                local_ice::Pending::prepare(&mut offer)
+            } else {
+                None
+            };
+            let mut result = client.rtc_offer(&token, &id, &offer, retry);
+            let mut local_path = None;
+            if let Ok(answer) = &mut result {
                 if !answer.sdp.is_empty() {
-                    let (bh, bs) = ice_counts(&offer);
+                    let (bh, bs) = ice_counts(&original);
                     let (ph, ps) = ice_counts(&answer.sdp);
                     let legacy = answer.legacy_helper;
-                    let shared = match shared_egress(&offer, &answer.sdp) {
+                    let shared = match shared_egress(&original, &answer.sdp) {
                         Some(true) => "yes",
                         Some(false) => "no",
                         None => "unknown",
                     };
                     log::info!("WebRTC ICE retry={retry} legacy_helper={legacy} shared_egress={shared} browser_host={bh} browser_srflx={bs} peer_host={ph} peer_srflx={ps}");
+                    local_path = pending.and_then(|p| p.attach(&mut answer.sdp));
                 }
             }
-            let _ = reply.send(Event::Answer(id, attempt, result));
+            let _ = reply.send(Event::Answer(id, attempt, result, local_path));
         });
     }
 }
@@ -506,7 +520,17 @@ impl Account<'_> {
                         {
                             if let Some(rtc) = &mut session.rtc {
                                 rtc.phase = RtcPhase::Direct;
-                                log::info!("Web 账号会话已建立 path=webrtc");
+                                let local = rtc
+                                    .local_path
+                                    .as_ref()
+                                    .is_some_and(local_ice::LocalPath::used);
+                                log::info!("Web 账号会话已建立 path=webrtc local_ice={local}");
+                                if local {
+                                    send(
+                                        self.socket,
+                                        json!({"type":"path","path":"webrtc","localIce":true}),
+                                    )?;
+                                }
                             }
                         }
                     }
@@ -579,6 +603,7 @@ impl Account<'_> {
                                 attempt: generation.to_string(),
                                 phase: RtcPhase::Offering,
                                 retried: false,
+                                local_path: None,
                             };
                             rtc.send_offer(self.client, &self.token, sdp, tx.clone());
                             session.rtc = Some(rtc);
@@ -599,7 +624,7 @@ impl Account<'_> {
                     _ => return error(self.socket, "账号操作顺序无效，请重新登录", true),
                 },
                 Event::Browser(_) => (),
-                Event::Answer(id, attempt, result) => {
+                Event::Answer(id, attempt, result, local_path) => {
                     let Some(rtc) = self
                         .session
                         .as_mut()
@@ -613,6 +638,7 @@ impl Account<'_> {
                     };
                     match result {
                         Ok(answer) if !answer.sdp.is_empty() && answer.sdp.len() <= 12 * 1024 => {
+                            rtc.local_path = local_path;
                             // Allow 4.5s of checks plus 2.4s to gather a new offer and
                             // some time for a mobile browser's signaling round trip.
                             rtc.phase =
@@ -843,6 +869,7 @@ mod tests {
             attempt: "12".into(),
             phase: RtcPhase::Offering,
             retried: false,
+            local_path: None,
         };
         assert!(!rtc.can_retry("12"));
         rtc.phase = RtcPhase::Direct;

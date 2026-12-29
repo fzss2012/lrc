@@ -99,7 +99,7 @@ func TestDirect(t *testing.T) {
 }
 
 func exercise(t *testing.T, allowed, retry bool) {
-	browser, err := newConnection("")
+	browser, err := newConnection("", false)
 	if err != nil {
 		t.Fatal(err)
 	}

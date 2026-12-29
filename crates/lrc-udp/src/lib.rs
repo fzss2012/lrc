@@ -336,6 +336,9 @@ struct Inner {
     peer: SocketAddr,
     mode: PeerMode,
     probes: Option<reprobe::Probes>,
+    /// A managed controller acknowledges pairing on the original signaling
+    /// socket only after the application has verified the host proof.
+    pairing_notice: Option<(SocketAddr, Vec<u8>)>,
     conn_id: u32,
 
     // ---- 发送侧 ----
@@ -400,6 +403,10 @@ struct Inner {
 }
 
 impl Inner {
+    fn current_peer(&self) -> SocketAddr {
+        self.probes.as_ref().map_or(self.peer, |p| p.peer())
+    }
+
     fn live_mode(&self) -> PeerMode {
         if self.probes.as_ref().is_some_and(|p| p.direct) {
             PeerMode::Direct
@@ -455,7 +462,7 @@ impl Inner {
 
     fn flush(&mut self) {
         let active = self.live_mode();
-        let addr = active.send_addr(self.peer);
+        let addr = active.send_addr(self.current_peer());
         // Queued fragments (including retransmissions) retain their relay
         // envelopes. Choose the wire format at send time, not enqueue time.
         let skip = if active != self.mode { RELAY_HDR } else { 0 };
@@ -1208,6 +1215,7 @@ impl UdpConn {
             peer,
             mode,
             probes: None,
+            pairing_notice: None,
             conn_id,
             next_seq: 0,
             unacked: BTreeMap::new(),
@@ -1431,6 +1439,11 @@ impl UdpConn {
         }
     }
 
+    /// Queue one relay keepalive for the first authenticated peer confirmation.
+    pub fn set_pairing_notice(&self, relay: SocketAddr, keepalive: Vec<u8>) {
+        self.lock().pairing_notice = Some((relay, keepalive));
+    }
+
     /// Bind incoming packets to the sender of the last message delivered to the caller.
     /// Call once after that message has passed application authentication. A newly
     /// registered relay client must not prolong this connection or acknowledge its data.
@@ -1444,6 +1457,9 @@ impl UdpConn {
         };
         let now = Instant::now();
         g.confirmed_peer = Some(conn_id);
+        if let Some((relay, keepalive)) = g.pairing_notice.take() {
+            let _ = g.socket.send_to(&keepalive, relay);
+        }
         g.last_recv_any = now;
         g.recv_msgs.retain(|_, msg| msg.conn_id == conn_id);
         g.nack_times.clear();
@@ -1527,11 +1543,11 @@ impl UdpConn {
     }
 
     pub fn peer_addr(&self) -> Option<SocketAddr> {
-        let g = self.lock();
-        if g.peer.ip().is_unspecified() && g.peer.port() == 0 {
+        let peer = self.lock().current_peer();
+        if peer.ip().is_unspecified() && peer.port() == 0 {
             None
         } else {
-            Some(g.peer)
+            Some(peer)
         }
     }
 }
@@ -2002,6 +2018,53 @@ mod tests {
     }
 
     // ---------------------------------------------------------------- 6) relay 信封
+
+    #[test]
+    fn authenticated_reprobe_recovers_a_stale_signaling_port_and_delivers_data() {
+        let (relay, stale, host, controller) = (bind(), bind(), bind(), bind());
+        let address = relay.local_addr().unwrap();
+        let actual = controller.local_addr().unwrap();
+        let host_addr = host.local_addr().unwrap();
+        let mode = |src_tag| PeerMode::Relay {
+            relay: address,
+            src_tag,
+            dst_tag: 0,
+        };
+        let a = UdpConn::new(host, stale.local_addr().unwrap(), mode(1)).unwrap();
+        let b = UdpConn::new(controller, host_addr, mode(2)).unwrap();
+        a.lock().confirmed_peer = Some(b.lock().conn_id);
+        b.lock().confirmed_peer = Some(a.lock().conn_id);
+        a.enable_reprobe([1; 32], [2; 32]);
+        b.enable_reprobe([2; 32], [1; 32]);
+        relay
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        // Relay only the two signed capability offers. Subsequent traffic
+        // must flow between the actual loopback sockets to pass the test.
+        for (conn, dest) in [(&a, actual), (&b, host_addr)] {
+            conn.tick().unwrap();
+            let mut buf = [0; 128];
+            let n = relay.recv(&mut buf).unwrap();
+            assert_eq!(buf[0], RELAY_OUT);
+            buf[0] = RELAY_IN;
+            relay.send_to(&buf[..n], dest).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while a.mode() != PeerMode::Direct || b.mode() != PeerMode::Direct {
+            assert!(Instant::now() < deadline, "both peers must promote");
+            a.tick().unwrap();
+            b.tick().unwrap();
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(a.peer_addr(), Some(actual));
+        a.send(b"frame").unwrap();
+        let mut buf = Vec::new();
+        assert_eq!(
+            b.recv_timeout(&mut buf, Duration::from_secs(1)).unwrap(),
+            Some(5)
+        );
+        assert_eq!(buf, b"frame");
+    }
 
     /// 假 relay：把 [0x10][dst_tag] 换成 [0x90][src_tag] 后转给对方。
     #[test]

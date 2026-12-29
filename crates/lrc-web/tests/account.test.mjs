@@ -714,6 +714,9 @@ test("WebRTC 先发一次报价，桌面数据双向直连，分片与背压保�
   assert.equal($("statsPath").textContent, "WebRTC 浏览器直连");
   $("statsPath").emit("click");
   assert.match($("toast").textContent, /直接传输/);
+  ws.reply({ type: "path", path: "webrtc", localIce: true });
+  $("statsPath").emit("click");
+  assert.match($("toast").textContent, /指定网卡直连/);
   assert.equal(snapshot().targetFps, 60);
   ws.reply({ type: "path", path: "relay_udp" });
   assert.equal(snapshot().path, "webrtc");

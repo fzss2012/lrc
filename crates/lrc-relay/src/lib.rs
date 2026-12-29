@@ -40,6 +40,7 @@
 //! 由 windows-gfx 实现。
 
 mod egress;
+pub use egress::bind_pinned_v4;
 pub mod server;
 
 use std::fmt;

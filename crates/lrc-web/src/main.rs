@@ -4,6 +4,7 @@
 mod account;
 mod assets;
 mod http;
+mod local_ice;
 mod managed;
 mod proxy;
 mod ws;
