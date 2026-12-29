@@ -36,6 +36,7 @@
 | 9 | VIEW_ONLY | 被控端只投屏/协助，不接收远程控制（仅 HostCaps 有意义） |
 | 10 | TEXT_COMMIT | 支持整段文本输入及回执 0x21、0x22，见 PROTOCOL.md §4.1 |
 | 11 | WINDOW_KEY | 支持带目标的单窗口按键 0x23，复用 0x22，见 PROTOCOL.md §4.2 |
+| 12 | FRESH_FULL | HostCaps 声明被控端可在块模式响应 RequestFull 时主动重采静止桌面。客户端可直接读取此位，旧端仍可按原协议请求整帧。 |
 
 codec_mask：bit0 LOSSLESS，bit1 JPEG，bit2 RAW，bit3 H264，bit4 HEVC。
 audio_mask：bit0 Opus。

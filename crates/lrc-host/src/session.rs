@@ -144,6 +144,8 @@ pub(crate) struct Shared {
     udp_loss_permille: AtomicU32,
     /// 客户端请求整帧。
     request_full: AtomicBool,
+    /// 合并普通操作，供块模式在 DXGI 静默时核对一次桌面。
+    input_pending: AtomicBool,
     /// 当前采集输出在虚拟桌面里的原点（输入坐标换算用）。
     origin_x: AtomicI32,
     origin_y: AtomicI32,
@@ -206,6 +208,7 @@ impl Shared {
             udp_rtt_x10: AtomicU32::new(0),
             udp_loss_permille: AtomicU32::new(0),
             request_full: AtomicBool::new(false),
+            input_pending: AtomicBool::new(false),
             origin_x: AtomicI32::new(origin.0),
             origin_y: AtomicI32::new(origin.1),
             select_display: AtomicI32::new(-1),
@@ -1112,7 +1115,7 @@ pub fn run(
     };
 
     // 2) 采集器：ServerHello 里的屏幕尺寸必须来自真实输出
-    let (mut capturer, mut info) = match open_capturer(args.display) {
+    let (capturer, mut info) = match open_capturer(args.display) {
         Ok(v) => v,
         Err(e) => {
             log::error!("初始化采集失败：{e}");
@@ -1440,7 +1443,7 @@ pub fn run(
     let session_clock = Instant::now();
     let result = capture_loop(
         args,
-        &mut capturer,
+        capturer,
         &mut info,
         Arc::clone(&shared),
         video_startup,
@@ -1758,7 +1761,7 @@ fn local_caps(args: &Args, v2: bool) -> Caps {
         | feature_bits::CLIPBOARD
         | feature_bits::FRAME_RATE_HINT;
     if !v2 {
-        features |= feature_bits::TEXT_COMMIT | feature_bits::WINDOW_KEY;
+        features |= feature_bits::TEXT_COMMIT | feature_bits::WINDOW_KEY | feature_bits::FRESH_FULL;
     }
     let mut codec_mask = codec_bits::BLOCKS;
     match args.video {
@@ -2140,7 +2143,9 @@ fn handle_incoming(payload: &[u8], shared: &Shared) {
                         log::warn!("{hint}");
                     }
                 }
-                log::warn!("输入注入失败 {ev:?}：{e}");
+                log::warn!("输入注入失败：{e}");
+            } else if !matches!(ev, InputEvent::MouseMove { .. }) {
+                shared.input_pending.store(true, Ordering::Relaxed);
             }
         }
         Message::TextCommit(req) => {
@@ -2774,7 +2779,7 @@ fn next_capture_deadline(scheduled: Instant, started: Instant, interval: Duratio
 /// 采集/差分/编码/发送主循环。
 fn capture_loop(
     args: &Args,
-    capturer: &mut Capturer,
+    capturer: Capturer,
     info: &mut ScreenInfo,
     shared: Arc<Shared>,
     mut video_startup: Option<VideoStartup>,
@@ -2782,6 +2787,7 @@ fn capture_loop(
     integrity: crate::integrity::Integrity,
     window: Option<WindowHost<Win32Source>>,
 ) -> Result<(), String> {
+    let mut capturer = Some(capturer);
     let mut track = Track::new(info.width, info.height)
         .ok_or_else(|| format!("采集尺寸非法 {}x{}", info.width, info.height))?;
     let mut opts = Options {
@@ -3108,6 +3114,9 @@ fn capture_loop(
         // 上一轮采集失败：在这里重建采集器（此时没有任何帧借用存活）
         if let Some(err) = pending_reopen.take() {
             shared.set_text_target(None);
+            // DuplicateOutput permits only one duplication per output in
+            // this process. Release the lost object before any reopen attempt.
+            drop(capturer.take());
             // 锁屏 / UAC 安全桌面 / 切换用户时 DXGI 必然 ACCESS_LOST，重建也一定失败。
             // 环境暂时不可采不是故障：不能靠连败 N 次结束会话，否则锁屏一分钟就把
             // 用户的远程会话踢掉（B3）。改成进入挂起态，每 SUSPEND_POLL 重试一次，
@@ -3115,7 +3124,7 @@ fn capture_loop(
             if suspend::is_environment_lost(&err) {
                 match suspend::park(&shared, &err, cur_display, &mut cursor, &mut sec) {
                     suspend::Outcome::Resumed(fresh, fresh_info) => {
-                        *capturer = fresh;
+                        capturer = Some(fresh);
                         *info = fresh_info;
                         track =
                             Track::new(fresh_info.width, fresh_info.height).ok_or_else(|| {
@@ -3157,7 +3166,7 @@ fn capture_loop(
             std::thread::sleep(Duration::from_millis(backoff));
             match open_capturer(cur_display) {
                 Ok((fresh, fresh_info)) => {
-                    *capturer = fresh;
+                    capturer = Some(fresh);
                     *info = fresh_info;
                     track = Track::new(fresh_info.width, fresh_info.height).ok_or_else(|| {
                         format!("重建后尺寸非法 {}x{}", fresh_info.width, fresh_info.height)
@@ -3182,7 +3191,10 @@ fn capture_loop(
                         fresh_info.origin_y
                     );
                 }
-                Err(e2) => log::warn!("重建采集器失败：{e2}"),
+                Err(e2) => {
+                    log::warn!("重建采集器失败：{e2}");
+                    pending_reopen = Some(e2);
+                }
             }
             next_grab_at = Instant::now() + frame_interval;
             continue;
@@ -3193,13 +3205,15 @@ fn capture_loop(
             let exists = lrc_capture::list_outputs()
                 .map(|v| usize::from(idx) < v.len())
                 .unwrap_or(true);
-            if !exists {
+            if usize::from(idx) == cur_display {
+                shared.request_full.store(true, Ordering::Relaxed);
+            } else if !exists {
                 log::warn!("显示输出 #{} 不存在，忽略切换请求", idx);
             } else {
                 match open_capturer(usize::from(idx)) {
                     Ok((fresh, fresh_info)) => {
                         let mapping = DisplayMapping::from_screen(usize::from(idx), &fresh_info);
-                        *capturer = fresh;
+                        capturer = Some(fresh);
                         *info = fresh_info;
                         cur_display = mapping.index;
                         track =
@@ -3519,6 +3533,13 @@ fn capture_loop(
         let v2_patch_resend = v2_tracker.as_ref().is_some_and(|tracker| {
             !tracker.is_empty() && v2_resend.due(shared.elapsed_ms(), false)
         });
+        // Consume the request before acquiring the frame. A request arriving
+        // during capture belongs to the next iteration, not an older cache.
+        let request_full_now = shared.request_full.swap(false, Ordering::Relaxed);
+        let v1_desktop = v2.is_none() && window.is_none();
+        let v1_refresh = v1_desktop && request_full_now;
+        let v1_snapshot = v1_desktop && (request_full_now || track.scan_all);
+        let capturer = capturer.as_mut().expect("reopen must finish before capture");
         let grabbed: Result<Grabbed<'_>, CaptureError> = if want_owned {
             capturer.grab().map(|o| match o {
                 Some(f) => Grabbed::Owned(f),
@@ -3526,7 +3547,11 @@ fn capture_loop(
             })
         } else {
             capturer
-                .grab_view_with_idle_snapshot(v2_patch_resend)
+                .grab_block_view(
+                    v2_patch_resend || v1_snapshot,
+                    v1_refresh,
+                    v1_desktop && shared.input_pending.swap(false, Ordering::Relaxed),
+                )
                 .map(|o| match o {
                     Some(v) => Grabbed::Borrowed(v),
                     None => Grabbed::Idle,
@@ -3556,6 +3581,9 @@ fn capture_loop(
                 sec.idle += 1;
             }
             Err(e @ (CaptureError::Lost | CaptureError::Runtime(_))) => {
+                if request_full_now {
+                    shared.request_full.store(true, Ordering::Relaxed);
+                }
                 // 此刻帧视图还借用着 capturer，不能直接重建：记下来下一轮开头建
                 log::warn!("采集出错：{e}");
                 pending_reopen = Some(e);
@@ -3610,8 +3638,6 @@ fn capture_loop(
             }
             _ => {}
         }
-
-        let request_full_now = shared.request_full.swap(false, Ordering::Relaxed);
 
         // ---------- 视频模式：整帧丢给编码线程，块路径不发 ----------
         if mode_switch.mode() == Mode::Video {
@@ -4282,6 +4308,11 @@ fn capture_loop(
         }
 
         if changed.is_empty() {
+            // A deferred V1 rescan can find no changes. Do not keep hashing
+            // an idle desktop after that successful comparison.
+            if v2.is_none() {
+                track.scan_all = false;
+            }
             // 采集到了帧，但候选块内容没变：依然一个字节的画面数据都不发
             sec.idle += 1;
             if let Err(e) = cursor.poll_and_send(&shared, &mut sec) {
@@ -5471,6 +5502,8 @@ mod tests {
         let mut args = test_args();
         args.fps = 30;
         assert_eq!(local_caps(&args, false).max_fps, 30);
+        assert_ne!(local_caps(&args, false).features & feature_bits::FRESH_FULL, 0);
+        assert_eq!(local_caps(&args, true).features & feature_bits::FRESH_FULL, 0);
         assert_eq!(
             u32::from(local_caps(&args, true).max_fps),
             V2_ADVERTISED_MIN_FPS

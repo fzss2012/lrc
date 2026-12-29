@@ -4,7 +4,7 @@
 #![cfg(windows)]
 
 use std::fmt;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::core::Interface;
 use windows::Win32::Foundation::{HMODULE, RECT};
@@ -28,6 +28,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 
 pub mod cursor;
+mod idle;
 
 pub use cursor::{CursorShape, CursorState, CursorWatcher, CursorWatcherStats};
 pub use lrc_proto::Rect;
@@ -38,6 +39,50 @@ const FULL_DIRTY_RATIO_PCT: u64 = 60;
 /// 兜底也失败才把（仍然是黑的）帧交出去。
 const BLANK_RETRY_BUDGET_MS: u64 = 150;
 const BLANK_RETRY_MAX: u32 = 40;
+const REFRESH_INTERVAL: Duration = Duration::from_millis(500);
+
+fn may_skip_empty_update(first: bool, resized: bool, info: &DXGI_OUTDUPL_FRAME_INFO) -> bool {
+    !first && !resized && info.AccumulatedFrames == 0 && info.LastPresentTime == 0
+}
+
+// GDI must only read this thread's ordinary, currently active desktop.
+// A locked session, secure desktop or failed query never authorizes a read.
+fn on_input_desktop() -> bool {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::StationsAndDesktops::{
+        GetThreadDesktop, GetUserObjectInformationW, UOI_IO, UOI_NAME,
+    };
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    let mut active = 0i32;
+    let mut name = [0u16; 32];
+    // SAFETY: GetThreadDesktop returns a borrowed handle. Both output buffers
+    // remain valid for the calls and their sizes are expressed in bytes.
+    unsafe {
+        let Ok(desktop) = GetThreadDesktop(GetCurrentThreadId()) else {
+            return false;
+        };
+        let handle = HANDLE(desktop.0);
+        GetUserObjectInformationW(
+            handle,
+            UOI_IO,
+            Some(std::ptr::addr_of_mut!(active).cast()),
+            std::mem::size_of_val(&active) as u32,
+            None,
+        )
+        .is_ok()
+            && active != 0
+            && GetUserObjectInformationW(
+                handle,
+                UOI_NAME,
+                Some(name.as_mut_ptr().cast()),
+                std::mem::size_of_val(&name) as u32,
+                None,
+            )
+            .is_ok()
+            && String::from_utf16_lossy(name.split(|c| *c == 0).next().unwrap_or_default())
+                .eq_ignore_ascii_case("Default")
+    }
+}
 
 /// GDI 兜底：直接从屏幕 DC BitBlt 出一张 BGRA（DXGI 首帧没有桌面图像时用）。
 ///
@@ -51,6 +96,9 @@ fn grab_gdi(origin_x: i32, origin_y: i32, width: u32, height: u32) -> CaptureRes
     };
     if width == 0 || height == 0 {
         return Err(CaptureError::Runtime("GDI 兜底：尺寸为 0".into()));
+    }
+    if !on_input_desktop() {
+        return Err(CaptureError::Lost);
     }
     let w = width.min(i32::MAX as u32) as i32;
     let h = height.min(i32::MAX as u32) as i32;
@@ -97,6 +145,8 @@ fn grab_gdi(origin_x: i32, origin_y: i32, width: u32, height: u32) -> CaptureRes
             },
             ..BITMAPINFO::default()
         };
+        // GetDIBits requires the bitmap to be deselected first.
+        let _ = SelectObject(mem, old);
         let lines = GetDIBits(
             mem,
             bmp,
@@ -107,14 +157,16 @@ fn grab_gdi(origin_x: i32, origin_y: i32, width: u32, height: u32) -> CaptureRes
             DIB_RGB_COLORS,
         );
 
-        let _ = SelectObject(mem, old);
         let _ = DeleteObject(HGDIOBJ(bmp.0));
         let _ = DeleteDC(mem);
         let _ = ReleaseDC(None, screen);
 
         blt.map_err(|e| CaptureError::Runtime(format!("GDI 兜底 BitBlt 失败: {}", hr_text(&e))))?;
-        if lines == 0 {
-            return Err(CaptureError::Runtime("GDI 兜底 GetDIBits 返回 0 行".into()));
+        if !on_input_desktop() {
+            return Err(CaptureError::Lost);
+        }
+        if lines != h {
+            return Err(CaptureError::Runtime("GDI 兜底 GetDIBits 未返回完整画面".into()));
         }
         // GDI 不写 alpha 通道，补成不透明（否则客户端可能当全透明）
         for px in buf.chunks_exact_mut(4) {
@@ -452,6 +504,9 @@ pub struct Capturer {
     info: ScreenInfo,
     timeout_ms: u32,
     first_frame: bool,
+    full_read_pending: bool,
+    last_refresh: Option<Instant>,
+    idle_check: idle::IdleCheck,
     tex_w: u32,
     tex_h: u32,
     tex_format: DXGI_FORMAT,
@@ -579,6 +634,9 @@ impl Capturer {
             info,
             timeout_ms,
             first_frame: true,
+            full_read_pending: false,
+            last_refresh: None,
+            idle_check: idle::IdleCheck::default(),
             tex_w,
             tex_h,
             tex_format,
@@ -609,30 +667,41 @@ impl Capturer {
 
     /// 用 GDI BitBlt 把一帧填成当前桌面内容（DXGI 首帧没有桌面图像时的兜底）。
     /// 成功返回 true，并把这帧标成 full、清掉 dirty/moves。
-    fn try_gdi_fill_buf(&mut self) -> bool {
+    fn try_gdi_fill_buf(&mut self, only_changed: bool) -> CaptureResult<bool> {
+        if self.debug.protected_content {
+            return Ok(false);
+        }
         let t0 = Instant::now();
         match grab_gdi(self.info.origin_x, self.info.origin_y, self.tex_w, self.tex_h) {
             Ok(buf) if buf.len() == self.full_buf.len() => {
-                self.full_buf.copy_from_slice(&buf);
+                if only_changed && !self.first_frame && buf == self.full_buf {
+                    return Ok(false);
+                }
+                self.full_buf = buf;
                 self.dirty.clear();
                 self.moves.clear();
+                self.first_frame = false;
+                // GDI may be ahead of DXGI. Rebase on the next real desktop
+                // update before applying any more incremental DXGI regions.
+                self.full_read_pending = true;
                 self.last_full = true;
                 self.last_ts = now_ms();
                 self.debug.sampled_blank = false;
                 self.debug.gdi_fallback = true;
-                log::info!(
+                log::debug!(
                     "capture: DXGI 帧无桌面图像，已用 GDI BitBlt 兜底（{}us）",
                     t0.elapsed().as_micros()
                 );
-                true
+                Ok(true)
             }
             Ok(_) => {
                 log::warn!("capture: GDI 兜底数据尺寸不匹配");
-                false
+                Ok(false)
             }
+            Err(CaptureError::Lost) => Err(CaptureError::Lost),
             Err(e) => {
                 log::warn!("capture: GDI 兜底失败: {e}");
-                false
+                Ok(false)
             }
         }
     }
@@ -704,8 +773,35 @@ impl Capturer {
         &mut self,
         include_idle: bool,
     ) -> CaptureResult<Option<FrameView<'_>>> {
-        let fresh = self.grab_core()?;
-        if !fresh && (!include_idle || self.first_frame) {
+        self.grab_block_view(include_idle, false, false)
+    }
+
+    /// V1 RequestFull refreshes the desktop even if DXGI stops reporting
+    /// dirty rectangles. A deferred delta only needs the latest backing image.
+    pub fn grab_block_view(
+        &mut self,
+        include_idle: bool,
+        request_full: bool,
+        input: bool,
+    ) -> CaptureResult<Option<FrameView<'_>>> {
+        let refresh = request_full
+            && self.last_refresh.is_none_or(|t| t.elapsed() >= REFRESH_INTERVAL);
+        if refresh {
+            self.last_refresh = Some(Instant::now());
+            self.full_read_pending = true;
+        }
+        let mut fresh = self.grab_core()?;
+        if fresh {
+            self.idle_check = idle::IdleCheck::default();
+        } else if self.info.rotation == 0
+            && (self.tex_w, self.tex_h) == (self.info.width, self.info.height)
+            && self.idle_check.due(Instant::now(), input, refresh)
+            && self.try_gdi_fill_buf(true)?
+        {
+            self.idle_check.missed_change(Instant::now());
+            fresh = true;
+        }
+        if !fresh && (!(include_idle || request_full) || self.first_frame) {
             return Ok(None);
         }
         self.debug.clone_us = 0;
@@ -756,7 +852,7 @@ impl Capturer {
                         continue;
                     }
                     if blank_fallback {
-                        if !self.try_gdi_fill_buf() {
+                        if !self.try_gdi_fill_buf(false)? {
                             log::warn!(
                                 "capture: 首帧连续 {} 次全零、等不到新帧且 GDI 兜底也失败，照常返回",
                                 attempts.saturating_sub(1)
@@ -779,6 +875,9 @@ impl Capturer {
             let built = self.build_frame(&info, resource);
             // 无论成功与否都必须 ReleaseFrame，否则下一次 AcquireNextFrame 直接失败。
             if let Err(e) = unsafe { self.dupl.ReleaseFrame() } {
+                if e.code() == DXGI_ERROR_ACCESS_LOST {
+                    return Err(CaptureError::Lost);
+                }
                 log::warn!("capture: ReleaseFrame 失败: {}", hr_text(&e));
             }
 
@@ -803,7 +902,7 @@ impl Capturer {
                             continue;
                         }
                         // 重试预算用完：改用 GDI BitBlt 直接抓桌面（静止桌面也能拿到内容）
-                        if self.try_gdi_fill_buf() {
+                        if self.try_gdi_fill_buf(false)? {
                             return Ok(true);
                         }
                         log::warn!(
@@ -815,6 +914,11 @@ impl Capturer {
                         log::info!("capture: 首帧第 {} 次 acquire 才拿到有效图像", attempts);
                     }
                     return Ok(true);
+                }
+                // A pointer update can follow the initial blank image. Keep
+                // the first-frame recovery path alive after ReleaseFrame.
+                Ok(false) if blank_fallback || self.first_frame => {
+                    return self.try_gdi_fill_buf(false);
                 }
                 Ok(false) => return Ok(false),
                 Err(err) => return Err(err),
@@ -845,9 +949,10 @@ impl Capturer {
         // 分辨率/模式变化是不看元数据的例外：这时哪怕没有 dirty rect 也必须整帧重建。
         let dims_changed = self.desktop_dims_changed(resource.as_ref(), is_first);
 
-        // 【零变化零发送的核心】DXGI 的 TotalMetadataBufferSize 覆盖 dirty/move/pointer 全部可见元数据，
-        // 非首帧为 0 就说明「presented 但没有任何可见变化」→ 直接丢，连 CopyResource 都不做。
-        if !is_first && info.TotalMetadataBufferSize == 0 && !dims_changed {
+        // Cursor-only updates have neither a present nor dirty regions. A
+        // desktop present without usable metadata still needs a full read.
+        let may_skip = may_skip_empty_update(is_first, dims_changed, info);
+        if (may_skip && info.TotalMetadataBufferSize == 0) || (is_first && resource.is_none()) {
             return Ok(false);
         }
 
@@ -864,8 +969,7 @@ impl Capturer {
         self.debug.meta_us = t_meta.elapsed().as_micros() as u64;
 
         // AccumulatedFrames == 0 且没有矩形 ⇒ 这一帧只更新了鼠标/元数据，桌面像素没变。
-        if !is_first && info.AccumulatedFrames == 0 && dirty.is_empty() && moves.is_empty() && !dims_changed
-        {
+        if may_skip && dirty.is_empty() && moves.is_empty() {
             return Ok(false);
         }
 
@@ -936,6 +1040,7 @@ impl Capturer {
         let screen_area = u64::from(width) * u64::from(height);
         let dirty_area: u64 = dirty.iter().map(|r| r.area()).sum();
         let full = is_first
+            || self.full_read_pending
             || dims_changed
             || info.AccumulatedFrames > FULL_ACCUMULATED_FRAMES
             || no_rects
@@ -994,6 +1099,7 @@ impl Capturer {
         self.last_full = use_full;
         self.last_ts = now_ms();
         self.first_frame = false;
+        self.full_read_pending = false;
         Ok(true)
     }
 
@@ -1298,6 +1404,19 @@ pub fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_skip_pointer_updates_after_a_complete_image() {
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        assert!(!may_skip_empty_update(true, false, &info));
+        assert!(!may_skip_empty_update(false, true, &info));
+        assert!(may_skip_empty_update(false, false, &info));
+        info.AccumulatedFrames = 1;
+        assert!(!may_skip_empty_update(false, false, &info));
+        info.AccumulatedFrames = 0;
+        info.LastPresentTime = 1;
+        assert!(!may_skip_empty_update(false, false, &info));
+    }
 
     fn pattern(w: usize, h: usize) -> Vec<u8> {
         let stride = w * 4;

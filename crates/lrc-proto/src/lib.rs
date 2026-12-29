@@ -119,6 +119,8 @@ pub mod feature_bits {
     pub const TEXT_COMMIT: u32 = 1 << 10;
     /// v1 窗口按键需要主机检查前台焦点，使用与整段输入相同的回执和编号空间。
     pub const WINDOW_KEY: u32 = 1 << 11;
+    /// 被控端响应 RequestFull 时支持重新采集静止桌面，而非只重发旧缓存。
+    pub const FRESH_FULL: u32 = 1 << 12;
 }
 
 /// WINDOW_LIST 条目的 flags。
