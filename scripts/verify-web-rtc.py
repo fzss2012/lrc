@@ -1,7 +1,7 @@
 """Exercise WebRTC and both UDP fallbacks with Chrome and an isolated X11 desktop.
 
 Run from the workspace root with the release binaries in target/release (including
-lrc-webrtc). Requires Playwright for Node, Chrome, openssl, Xvfb and xdotool.
+lrc-webrtc). Requires Playwright for Node, Chrome, openssl, Xvfb, Tk and xdotool.
 Optionally set LRC_TEST_STUN=stun:IPv4:port to check a real STUN server and
 the helper's signaling interface. Accounts and desktop stay local.
 """
@@ -29,6 +29,23 @@ def free_address(kind=socket.SOCK_STREAM):
     with socket.socket(type=kind) as sock:
         sock.bind(("127.0.0.1", 0))
         return f"127.0.0.1:{sock.getsockname()[1]}"
+
+
+# A click must travel to the test host and cause *new pixels* in Chrome.
+# Keep the desktop completely idle between clicks, including after a lost delta.
+CLICK_DESKTOP = """
+import tkinter as tk
+root = tk.Tk()
+root.overrideredirect(True)
+root.geometry(f'{root.winfo_screenwidth()}x{root.winfo_screenheight()}+0+0')
+root.configure(bg='#157ea6')
+def clicked(event):
+    root.configure(bg='#bb5511' if root.cget('bg') == '#157ea6' else '#157ea6')
+root.bind('<ButtonPress-1>', clicked)
+root.update()
+print('ready', flush=True)
+root.mainloop()
+"""
 
 
 def exercise(mode, temp, stack):
@@ -63,12 +80,14 @@ def exercise(mode, temp, stack):
         stack.callback(child.terminate)
         return child
 
-    display = start("Xvfb", "-displayfd", "1", "-screen", "0", "800x600x24", "-nolisten", "tcp",
+    size = "1920x1080x24" if mode == "legacy" else "800x600x24"
+    display = start("Xvfb", "-displayfd", "1", "-screen", "0", size, "-nolisten", "tcp",
                     "-noreset", stdout=subprocess.PIPE)
     num = display.stdout.readline().strip()
     assert num.isdigit()
     env["DISPLAY"] = ":" + num
-    subprocess.run(["xsetroot", "-solid", "#157ea6"], check=True, env=env)
+    surface = start(sys.executable, "-c", CLICK_DESKTOP, stdout=subprocess.PIPE)
+    assert surface.stdout.readline().strip() == "ready"
     start(bins / "lrc-relay", "--udp", signal)
     # Same host for direct/local cases. Even a working loopback listener
     # must be ignored if the chosen target is a different machine.

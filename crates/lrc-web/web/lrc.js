@@ -45,6 +45,7 @@ export const FEATURE = Object.freeze({
   CLIPBOARD: 1 << 7,
   FRAME_RATE_HINT: 1 << 8,
   VIEW_ONLY: 1 << 9,
+  FRESH_FULL: 1 << 12,
 });
 
 export const CODEC_BITS = Object.freeze({

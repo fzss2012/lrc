@@ -25,9 +25,21 @@ const [url, mode] = process.argv.slice(2);
       window.WebSocket = class extends OriginalWS {
         constructor(...args) {
           super(...args);
-          this.addEventListener("message", ({data}) => {
-            if (typeof data !== "string") window.counts.wsBytes += data.byteLength;
+          this.addEventListener("message", event => {
+            const {data} = event;
+            if (typeof data === "string") return;
+            window.counts.wsBytes += data.byteLength;
+            // Suppress only video until the Web client actually asks for a
+            // full frame. Pongs, ACKs and cursor updates remain live.
+            if (window.freeze && new Uint8Array(data)[4] === 0x10) {
+              window.suppressed++;
+              event.stopImmediatePropagation();
+            }
           });
+        }
+        send(data) {
+          if (window.freeze && data[4] === 0x30) window.freeze = false;
+          return super.send(data);
         }
       };
       const create = RTCPeerConnection.prototype.createDataChannel;
@@ -92,12 +104,48 @@ const [url, mode] = process.argv.slice(2);
     const [r,g,b] = await getPixel();
     assert.ok(Math.abs(r-21)+Math.abs(g-126)+Math.abs(b-166) < 20, [r,g,b].join());
     const box = await page.locator("#screen").boundingBox();
-    await page.mouse.click(box.x + box.width / 4, box.y + box.height / 4);
-    await page.waitForTimeout(350);
+    const click = () => page.mouse.click(box.x + box.width / 4, box.y + box.height / 4);
+    const waitPixel = red => page.waitForFunction(expected => {
+      const ctx = document.querySelector("#screen").getContext("2d");
+      return Math.abs(ctx.getImageData(25, 25, 1, 1).data[0] - expected) < 10;
+    }, red, { timeout: 6000 });
+    const snapshot = () => page.evaluate(() => window.__lrcWeb.snapshot());
+    const before = await snapshot();
+    for (const red of [187, 21, 187]) {
+      await click();
+      await waitPixel(red);
+    }
+    await page.waitForFunction(() => window.__lrcWeb.snapshot().stats.fps > 0);
+    const after = await snapshot();
+    assert.ok(after.stats.frames >= before.stats.frames + 3);
+    assert.equal(after.stats.decodeErrors, 0);
     const pos = execFileSync("xdotool", ["getmouselocation", "--shell"], { encoding:"utf8" });
     const [x,y] = [...pos.matchAll(/^[XY]=(\d+)/gm)].map(m => Number(m[1]));
-    assert.ok(Math.abs(x-200) <= 2 && Math.abs(y-150) <= 2, pos);
-    console.log(mode, counts, "pixel", r,g,b, "pointer", x,y);
+    assert.ok(Math.abs(x-after.remoteW/4) <= 2 && Math.abs(y-after.remoteH/4) <= 2, pos);
+    if (mode === "legacy") {
+      assert.deepEqual([after.remoteW, after.remoteH], [1920, 1080]);
+      assert.equal(after.stats.fullRequests, 0);
+      await page.evaluate(() => { window.freeze = true; window.suppressed = 0; });
+      await click();
+      await waitPixel(21);
+      const recovered = await snapshot();
+      assert.ok(await page.evaluate(() => window.suppressed > 0 && !window.freeze));
+      assert.equal(recovered.stats.fullRequests, 1);
+      assert.equal(recovered.stats.fullFrames, after.stats.fullFrames + 1);
+      await page.waitForTimeout(2000);
+      assert.equal((await snapshot()).stats.fullRequests, 1);
+      console.log("recovered lost update");
+    }
+    if (mode === "legacy" || mode === "direct") {
+      const prev = await snapshot();
+      await page.click("#refreshScreen");
+      await page.waitForFunction(n => window.__lrcWeb.snapshot().stats.fullFrames > n,
+        prev.stats.fullFrames, { timeout: 5000 });
+      assert.equal((await snapshot()).stats.fullRequests, prev.stats.fullRequests + 1);
+      await waitPixel(mode === "legacy" ? 21 : 187);
+      console.log("manual refresh OK");
+    }
+    console.log(mode, counts, "pixel", r,g,b, "pointer", x,y, "frames", after.stats.frames);
     await page.click("#disconnectBtn");
     await page.waitForSelector("#devicesView", { state: "visible" });
     await page.click("#logoutBtn");

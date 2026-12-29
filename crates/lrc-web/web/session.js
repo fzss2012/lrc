@@ -15,7 +15,8 @@ export function createDesktopState() {
     blocksX: 0,
     blocksY: 0,
     lastFrameSeq: null,
-    lastFullRequestAt: 0,
+    lastFullRequestAt: -Infinity,
+    recovery: createFrameRecovery(),
     blockTokens: new Map(),
     jpeg: { active: 0, pending: new Map() },
     rate: null,
@@ -23,7 +24,7 @@ export function createDesktopState() {
     frameWindow: { start: now, frames: 0 },
     sample: { at: now, bytes: 0 },
     stats: {
-      frames: 0, fullFrames: 0, blocks: 0, jpeg: 0, lossless: 0, raw: 0, decodeErrors: 0,
+      frames: 0, fullFrames: 0, fullRequests: 0, blocks: 0, jpeg: 0, lossless: 0, raw: 0, decodeErrors: 0,
       fps: 0, bytesPerSec: 0, totalBytes: 0, rtt: null, unicodeSent: 0, keysSent: 0,
     },
     cursor: { shape: null, shapeCanvas: null, x: 0, y: 0, visible: false, drawn: null },
@@ -35,6 +36,38 @@ export function createDesktopState() {
     composing: false,
     lastRemoteClipboard: "",
     toastTimer: null,
+  };
+}
+
+// 静止桌面不发增量。只在等待首帧或操作后没有新画面时补帧。
+// 持续输入不能推迟检查，也不能在整帧传输期间不断触发重发。
+export function createFrameRecovery() {
+  let due = null, attempts = 0, nextAllowed = 0;
+  return {
+    expect(now, delay = 1500) {
+      if (due === null) {
+        due = Math.max(now + delay, nextAllowed);
+        attempts = 0;
+      }
+    },
+    received() {
+      due = null;
+      attempts = 0;
+    },
+    requested(now) {
+      attempts++;
+      due = now + 4000;
+      nextAllowed = now + 5000;
+    },
+    tick(now, request) {
+      if (due === null || now < due) return;
+      if (attempts >= 2) {
+        due = null;
+        nextAllowed = now + 10000;
+        return "timeout";
+      }
+      if (request()) this.requested(now);
+    },
   };
 }
 

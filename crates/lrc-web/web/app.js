@@ -39,6 +39,7 @@ const els = {
   signedInAs: $("signedInAs"),
   logoutBtn: $("logoutBtn"),
   refreshBtn: $("refreshBtn"),
+  refreshScreen: $("refreshScreen"),
   deviceCount: $("deviceCount"),
   deviceList: $("deviceList"),
   deviceMessage: $("deviceMessage"),
@@ -497,11 +498,12 @@ function drawCursor() {
 // ─────────────────────────── 帧解码 ───────────────────────────
 
 function requestFullThrottled() {
-  if (state.phase !== "connected") return;
+  if (state.phase !== "connected") return false;
   const now = performance.now();
-  if (now - state.lastFullRequestAt < 800) return;
+  if (now - state.lastFullRequestAt < 800 || !sendPayload(encodeRequestFull())) return false;
   state.lastFullRequestAt = now;
-  sendPayload(encodeRequestFull());
+  state.stats.fullRequests++;
+  return true;
 }
 
 function decodeLosslessBlock(data, x, y) {
@@ -656,7 +658,8 @@ function handleVideoFrame(payload) {
   }
   const newFrame = frame.seq !== state.lastFrameSeq;
   if (newFrame) {
-    if (state.lastFrameSeq !== null && frame.seq !== ((state.lastFrameSeq + 1) >>> 0)) {
+    if (frame.entries.length) state.recovery.received();
+    if (!(frame.flags & FRAME_FLAG.FULL) && state.lastFrameSeq !== null && frame.seq !== ((state.lastFrameSeq + 1) >>> 0)) {
       requestFullThrottled();
     }
     state.lastFrameSeq = frame.seq;
@@ -753,6 +756,8 @@ function handleAuthResult(payload) {
   setStatus("已连接", "ok");
   sendPayload(encodeClientCaps(CLIENT_CAPS));
   startRateControl();
+  state.frameWindow.start = performance.now();
+  state.recovery.expect(state.frameWindow.start, 2500);
   connection.startMonitoring(ping, tickStats);
   setKeyboardAvailable(true);
   focusDesktop();
@@ -762,6 +767,9 @@ function handleHostCaps(payload) {
   const caps = decodeCaps(payload);
   if (!state.readOnly && (caps.features & FEATURE.VIEW_ONLY)) releaseAllInputs();
   state.hostCaps = caps;
+  els.refreshScreen.title = (caps.features & FEATURE.FRESH_FULL)
+    ? "请求被控端重新采集并发送完整画面"
+    : "请求完整画面。此被控端未声明支持重新采集，可能返回缓存画面";
   state.readOnly = (caps.features & FEATURE.VIEW_ONLY) !== 0;
   setKeyboardAvailable(!state.readOnly);
   if (state.readOnly) {
@@ -973,6 +981,7 @@ function resetDesktop() {
   els.disconnectBtn.disabled = false;
   els.disconnectBtn.textContent = "断开";
   els.imeInput.value = "";
+  els.refreshScreen.title = "向被控端请求一张完整画面";
   els.displaySelect.hidden = true;
   els.displaySelect.innerHTML = "";
   cursorCtx.clearRect(0, 0, els.cursorLayer.width, els.cursorLayer.height);
@@ -1030,6 +1039,9 @@ function startConnect(password, { isReconnect = false } = {}) {
 function tickStats() {
   if (state.phase !== "connected" || !state.parser) return;
   const now = performance.now();
+  if (!document.hidden && state.recovery.tick(now, requestFullThrottled) === "timeout") {
+    showToast("未收到新画面，请检查被控电脑是否已解锁，或点击「刷新画面」重试。", 6000);
+  }
   const elapsed = Math.max(1, now - state.frameWindow.start);
   state.stats.fps = (state.frameWindow.frames * 1000) / elapsed;
   state.frameWindow.start = now;
@@ -1088,20 +1100,26 @@ function focusPassword() {
   });
 }
 
+function sendInput(event) {
+  if (sendPayload(encodeInput(event)) && event.type !== "mouseMove") {
+    state.recovery.expect(performance.now());
+  }
+}
+
 function sendKey(scancode, extended, down) {
   if (state.phase !== "connected" || state.readOnly) return;
   if (down) state.stats.keysSent++;
-  sendPayload(encodeInput({ type: "key", scancode, extended, down }));
+  sendInput({ type: "key", scancode, extended, down });
 }
 
 function releaseAllInputs() {
   if (connection.ready && state.phase === "connected") {
     for (const [code, mapped] of state.pressedKeys) {
-      sendPayload(encodeInput({ type: "key", scancode: mapped.scancode, extended: mapped.extended, down: false }));
+      sendInput({ type: "key", scancode: mapped.scancode, extended: mapped.extended, down: false });
       void code;
     }
     for (const [, pointer] of state.activePointers) {
-      sendPayload(encodeInput({ type: "mouseButton", button: pointer.button, down: false, x: pointer.x, y: pointer.y }));
+      sendInput({ type: "mouseButton", button: pointer.button, down: false, x: pointer.x, y: pointer.y });
     }
   }
   clearInputState();
@@ -1149,10 +1167,10 @@ function sendUnicodeText(text) {
       const codepoint = ch.codePointAt(0);
       if (codepoint === undefined || codepoint < 0x20 || codepoint === 0x7f) continue;
       state.stats.unicodeSent++;
-      sendPayload(encodeInput({ type: "keyUnicode", codepoint, down: true }));
+      sendInput({ type: "keyUnicode", codepoint, down: true });
       await sleep(30);
       if (!sessionActive(generation) || state.readOnly) break;
-      sendPayload(encodeInput({ type: "keyUnicode", codepoint, down: false }));
+      sendInput({ type: "keyUnicode", codepoint, down: false });
       await sleep(20);
     }
   }).catch((error) => console.warn("Unicode 输入失败", error));
@@ -1222,7 +1240,7 @@ function queueMouseMove(point) {
     if (state.readOnly) return;
     const pointer = state.lastPointer;
     if (!pointer) return;
-    sendPayload(encodeInput({ type: "mouseMove", x: pointer.x, y: pointer.y }));
+    sendInput({ type: "mouseMove", x: pointer.x, y: pointer.y });
   });
 }
 
@@ -1233,18 +1251,18 @@ const touch = createTouchInput({
   move(event) {
     if (state.phase !== "connected" || state.readOnly) return;
     const point = eventToRemote(event);
-    if (point) sendPayload(encodeInput({ type: "mouseMove", ...point }));
+    if (point) sendInput({ type: "mouseMove", ...point });
   },
   button(event, name, down) {
     if (state.phase !== "connected" || state.readOnly) return;
     const point = eventToRemote(event);
     const button = name === "right" ? MOUSE_BUTTON.RIGHT : MOUSE_BUTTON.LEFT;
-    if (point) sendPayload(encodeInput({ type: "mouseButton", button, down, ...point }));
+    if (point) sendInput({ type: "mouseButton", button, down, ...point });
   },
   wheel(event, dx, dy) {
     if (state.phase !== "connected" || state.readOnly) return;
     const point = eventToRemote(event);
-    if (point) sendPayload(encodeInput({ type: "wheel", dx, dy, ...point }));
+    if (point) sendInput({ type: "wheel", dx, dy, ...point });
   },
 });
 
@@ -1266,8 +1284,8 @@ function onPointerDown(event) {
   if (isTouch(event)) return touch.down(event, dismissKeyboard || state.readOnly || event.target === els.stage);
   const button = pointerButton(event.button);
   state.activePointers.set(event.pointerId, { button, ...point });
-  sendPayload(encodeInput({ type: "mouseMove", x: point.x, y: point.y }));
-  sendPayload(encodeInput({ type: "mouseButton", button, down: true, x: point.x, y: point.y }));
+  sendInput({ type: "mouseMove", x: point.x, y: point.y });
+  sendInput({ type: "mouseButton", button, down: true, x: point.x, y: point.y });
 }
 
 function onPointerMove(event) {
@@ -1291,7 +1309,7 @@ function endPointer(event, cancelled = false) {
   state.activePointers.delete(event.pointerId);
   if (state.phase !== "connected" || state.readOnly) return;
   const point = (!cancelled && eventToRemote(event)) || active;
-  sendPayload(encodeInput({ type: "mouseButton", button: active.button, down: false, x: point.x, y: point.y }));
+  sendInput({ type: "mouseButton", button: active.button, down: false, x: point.x, y: point.y });
   try {
     els.screen.releasePointerCapture(event.pointerId);
   } catch {
@@ -1312,7 +1330,7 @@ function onWheel(event) {
   if (stepsY === 0 && stepsX === 0) return;
   state.wheelAccum.y -= stepsY * 100;
   state.wheelAccum.x -= stepsX * 100;
-  sendPayload(encodeInput({ type: "wheel", dx: stepsX, dy: -stepsY, x: point.x, y: point.y }));
+  sendInput({ type: "wheel", dx: stepsX, dy: -stepsY, x: point.x, y: point.y });
 }
 
 function onWindowBlur() {
@@ -1447,6 +1465,7 @@ function onDisplayChange() {
     resizeRemote(display.width, display.height);
     sendPayload(encodeSelectDisplay(index));
     state.lastFrameSeq = null;
+    state.recovery.expect(performance.now(), 2500);
     showToast(`正在切换到显示器 ${index + 1}（${display.width}×${display.height}）`);
   }
 }
@@ -1864,6 +1883,14 @@ function bindEvents() {
   els.fullscreenBtn.addEventListener("click", () => {
     setToolsOpen(false);
     return toggleFullscreen();
+  });
+  els.refreshScreen.addEventListener("click", () => {
+    setToolsOpen(false);
+    if (requestFullThrottled()) {
+      state.recovery.requested(performance.now());
+      showToast("已请求完整画面");
+    }
+    focusDesktop();
   });
   els.toolsBtn.addEventListener("click", () => setToolsOpen(els.toolsShade.hidden));
   els.zoomBtn.addEventListener("click", toggleZoom);

@@ -3,7 +3,7 @@
 use std::io;
 use std::net::{Shutdown, TcpStream};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc::{self, RecvTimeoutError, SyncSender},
     Arc,
 };
@@ -15,6 +15,10 @@ use lrc_directory::{
     RtcAnswer, Snapshot,
 };
 use lrc_proto::message::{Message as Lrc, MSG_SESSION_ENDED};
+use lrc_proto::{
+    feature_bits, frame_flags, input::input_kind, MSG_CURSOR_POS, MSG_HOST_CAPS, MSG_INPUT_EVENT,
+    MSG_PONG, MSG_REQUEST_FULL, MSG_VIDEO_ACK, MSG_VIDEO_FRAME,
+};
 use lrc_transport::link::LinkWriter;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -226,11 +230,81 @@ impl DirectAttempt {
     }
 }
 
+// Only count successfully forwarded messages. Never log input values, screen
+// content, session IDs or addresses. Direct WebRTC media bypasses the gateway.
+#[derive(Default)]
+struct Controls {
+    actions: AtomicU64,
+    requests: AtomicU64,
+    acks: AtomicU64,
+}
+
+impl Controls {
+    fn sent(&self, data: &[u8]) {
+        let counter = match data {
+            [MSG_INPUT_EVENT, kind, ..] if *kind != input_kind::MOUSE_MOVE => &self.actions,
+            [MSG_REQUEST_FULL] => &self.requests,
+            [MSG_VIDEO_ACK, ..] => &self.acks,
+            _ => return,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Default)]
+struct PictureStats {
+    last: Option<(u32, Instant)>,
+    frames: u64,
+    full: u64,
+    pongs: u64,
+    cursors: u64,
+}
+
+impl PictureStats {
+    fn forwarded(&mut self, data: &[u8]) {
+        match data {
+            // V1 splits a picture into multiple messages sharing the sequence.
+            // Read only the fixed prefix, without parsing every tile twice.
+            [MSG_VIDEO_FRAME, a, b, c, d, flags, ..] if data.len() >= 18 => {
+                let seq = u32::from_le_bytes([*a, *b, *c, *d]);
+                if self.last.is_none_or(|(previous, _)| previous != seq) {
+                    self.frames += 1;
+                    self.full += u64::from(flags & frame_flags::FULL != 0);
+                    self.last = Some((seq, Instant::now()));
+                }
+            }
+            [MSG_PONG, ..] => self.pongs += 1,
+            [MSG_CURSOR_POS, ..] => self.cursors += 1,
+            [MSG_HOST_CAPS, ..] => {
+                if let Ok(Lrc::HostCaps(caps)) = Lrc::decode(data) {
+                    log::info!(
+                        "Web 被控端 fresh_full={} view_only={}",
+                        caps.features & feature_bits::FRESH_FULL != 0,
+                        caps.features & feature_bits::VIEW_ONLY != 0
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn report(&self, path: &str, controls: &Controls) {
+        let age = self
+            .last
+            .map_or(-1, |(_, at)| at.elapsed().as_millis() as i64);
+        log::info!("Web 画面 path={path} frames={} full={} last_frame_ms={age} pongs={} cursors={} actions={} requests={} acks={}",
+            self.frames, self.full, self.pongs, self.cursors,
+            controls.actions.load(Ordering::Relaxed), controls.requests.load(Ordering::Relaxed),
+            controls.acks.load(Ordering::Relaxed));
+    }
+}
+
 struct Session {
     id: String,
     allocated: Instant,
     rtc: Option<DirectAttempt>,
     link: Option<LinkWriter>,
+    controls: Arc<Controls>,
     stop: Arc<AtomicBool>,
     down: Option<thread::JoinHandle<()>>,
 }
@@ -329,11 +403,13 @@ impl Session {
         let done = self.stop.clone();
         let id = self.id.clone();
         self.link = Some(writer);
+        let controls = self.controls.clone();
         self.down = Some(thread::spawn(move || {
             let mut buf = Vec::new();
             let mut current = path.as_str();
             log::info!("Web 账号会话已建立 path={current}");
             let mut report = Instant::now();
+            let mut pictures = PictureStats::default();
             while !done.load(Ordering::Acquire) {
                 let result = reader.recv_timeout(&mut buf, Duration::from_millis(100));
                 let active = managed::web_path(reader.path());
@@ -346,6 +422,7 @@ impl Session {
                 }
                 if report.elapsed() >= Duration::from_secs(10) {
                     report = Instant::now();
+                    pictures.report(current, &controls);
                     if let Some(s) = reader.udp_stats() {
                         log::info!("Web 账号链路 path={current} rtt_ms={:.1} pending={} rx_fragments={} nacks={}",
                             s.rtt_ms, s.pending, s.recv_frags, s.nacks_sent);
@@ -357,10 +434,12 @@ impl Session {
                         if ws.send_binary(&frame(&buf)).is_err() {
                             break;
                         }
+                        pictures.forwarded(&buf);
                     }
                     _ => break,
                 }
             }
+            pictures.report(current, &controls);
             log::info!("Web 账号会话结束 path={current}");
             // 队列满时也要允许 owner 取消并 join 下行线程。
             let mut event = Event::Ended(id);
@@ -488,11 +567,18 @@ impl Account<'_> {
                 Event::Closed => break,
                 Event::Browser(ws::Message::Ping(bytes)) => self.socket.send_pong(&bytes)?,
                 Event::Browser(ws::Message::Binary(data)) => {
-                    if let Some(writer) = self.session.as_mut().and_then(|s| s.link.as_mut()) {
+                    if let Some(Session {
+                        link: Some(writer),
+                        controls,
+                        ..
+                    }) = self.session.as_mut()
+                    {
                         let Some(payload) = outbound(&data) else {
                             return error(self.socket, "无效的控制消息", true);
                         };
-                        if writer.send(payload).is_err() {
+                        if writer.send(payload).is_ok() {
+                            controls.sent(payload);
+                        } else {
                             self.finish("与设备的连接已中断")?;
                             next = Instant::now();
                         }
@@ -592,6 +678,7 @@ impl Account<'_> {
                             allocated: Instant::now(),
                             rtc: None,
                             link: None,
+                            controls: Arc::default(),
                             stop: Arc::new(AtomicBool::new(false)),
                             down: None,
                         };
@@ -830,6 +917,44 @@ mod tests {
         );
         assert!(parse_command(br#"{"type":"refresh","token":"injected"}"#).is_none());
         assert!(parse_command(&vec![b'x'; 16 * 1024 + 1]).is_none());
+    }
+
+    #[test]
+    fn picture_counts_ignore_heartbeats_and_deduplicate_split_frames() {
+        let mut stats = PictureStats::default();
+        let picture = |seq, flags| {
+            Lrc::VideoFrame(lrc_proto::VideoFrame {
+                seq,
+                flags,
+                base_seq: 0,
+                block_size: 64,
+                blocks_x: 30,
+                blocks_y: 17,
+                entries: vec![lrc_proto::BlockEntry {
+                    idx: 0,
+                    codec: 1,
+                    data: &[1],
+                }],
+            })
+            .encode()
+        };
+        stats.forwarded(&picture(u32::MAX, frame_flags::FULL));
+        stats.forwarded(&picture(u32::MAX, 0));
+        stats.forwarded(&[MSG_PONG]);
+        stats.forwarded(&[MSG_CURSOR_POS]);
+        stats.forwarded(&picture(0, 0));
+        assert_eq!(
+            (stats.frames, stats.full, stats.pongs, stats.cursors),
+            (2, 1, 1, 1)
+        );
+        let controls = Controls::default();
+        controls.sent(&[MSG_INPUT_EVENT, input_kind::MOUSE_MOVE]);
+        controls.sent(&[MSG_INPUT_EVENT, input_kind::MOUSE_BUTTON]);
+        controls.sent(&[MSG_VIDEO_ACK]);
+        controls.sent(&[MSG_REQUEST_FULL]);
+        assert_eq!(controls.actions.load(Ordering::Relaxed), 1);
+        assert_eq!(controls.acks.load(Ordering::Relaxed), 1);
+        assert_eq!(controls.requests.load(Ordering::Relaxed), 1);
     }
 
     #[test]
