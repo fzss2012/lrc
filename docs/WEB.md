@@ -4,7 +4,7 @@
 
 | 连接方式 | 何时使用 | 认证与链路 |
 |---|---|---|
-| **LRC 账号**（默认） | 从「我的电脑」选择同一账号下允许被控的电脑 | 网关申请短期授权，依次尝试 WebRTC 浏览器直连、网关 UDP 直连、UDP 中继 |
+| **LRC 账号**（默认） | 从「我的电脑」选择同一账号下允许被控的电脑 | 网关申请短期授权，依次尝试 WebRTC 浏览器直连、网关本机 TCP（可选）、网关 UDP 直连、UDP 中继 |
 | **本机密码** | 连接网关管理员指定的独立被控端 | `/ws` → 固定 TCP 上游 `--host`，浏览器用共享密码完成 HMAC 握手 |
 
 **账号密码会发送给当前 Web 网关。** 只在可信网关登录。账号入口限回环或明确配置的同源 HTTPS。WebRTC 直连时，浏览器与被控端助手之间的画面和输入由 DTLS 加密。若自动回退，网关到被控端的 UDP 流量为明文。部署前请阅读第 4 节的信任边界。
@@ -19,8 +19,11 @@
 | 状态栏 | 画面、键鼠和剪贴板的传输路径 |
 |---|---|
 | WebRTC 浏览器直连 | 浏览器直接连接目标电脑上的 `lrc-webrtc`。网关继续处理账号和会话管理 |
+| 网关本机 TCP | 浏览器通过 WebSocket 连接网关，网关通过 `127.0.0.1` 连接同一台电脑上的受管被控端 |
 | 网关 UDP 直连 | 浏览器通过 WebSocket 连接网关，网关与目标电脑通过 UDP 直连 |
 | UDP 中继 | 浏览器通过 WebSocket 连接网关，网关和目标电脑经 `lrc-relay` 转发数据 |
+
+**WebRTC 浏览器直连也使用 UDP。** 端口 `7801/UDP` 同时提供 STUN、信令和中继，看到 UDP 流量无法判断桌面是否经过中继。通过门户访问时，只有第一行的画面和输入绕过门户。其余三行都经过门户的 WSS 和 SSH 隧道到达网关，「网关本机 TCP」可省去网关到被控端之间的公网绕行。
 
 浏览器只能发起控制，不会出现在「我的电脑」中。换浏览器、清除网站数据或使用隐私窗口后重新登录，也不会留下离线的「Web 浏览器」记录。实际电脑离线时仍会保留在列表里。
 
@@ -50,7 +53,7 @@ cargo build --release --locked -p lrc-web
 ./target/release/lrc-web --listen 127.0.0.1:8088 --host 127.0.0.1:7810
 ```
 
-使用账号连接时无需运行本地被控端。自建目录可追加 `--directory https://directory.example.org`，填写目标电脑使用的 HTTPS 目录地址，可含端口，不附加路径、`/v1` 或结尾斜杠。
+使用账号连接其他电脑时无需运行本地被控端。自建目录可追加 `--directory https://directory.example.org`，填写目标电脑使用的 HTTPS 目录地址，可含端口，不附加路径、`/v1` 或结尾斜杠。
 
 如需同时使用「本机密码」，在目标 Linux X11 桌面的另一个 Bash 终端启动独立被控端。下面的命令从终端隐藏输入共享密码，使用当前 `DISPLAY`。
 
@@ -75,23 +78,34 @@ cargo build --release --locked -p lrc-linux --bin lrc-host-linux
 | `--max-sessions` | `4` | 两个入口共用的 WebSocket 并发上限，范围 1–64。登录后停留在设备列表也占用一个名额 |
 | `--title` | `lrc Web 远程桌面` | 自定义页面标题 |
 
-`GET /healthz` 返回 `ok`，只表示网关可响应请求。`GET /api/info` 返回标题、版本、协议、`accountEnabled` 和浏览器使用的 `rtcStun`。若 `--directory` 与编译时的默认目录不同，`rtcStun` 为空，浏览器仍可尝试局域网直连。
+`GET /healthz` 返回 `ok`，只表示网关可响应请求。`GET /api/info` 返回标题、版本、协议、`accountEnabled`、浏览器使用的 `rtcStun` 和网关是否支持重试的 `rtcRetry`。若 `--directory` 与编译时的默认目录不同，`rtcStun` 为空，浏览器仍可尝试局域网直连。
 
 ### 启用 WebRTC 浏览器直连
 
 1. **账号目录**。更新[目录服务](../scripts/deploy/directory.py)。若反向代理按路径设置白名单，在保留原有账号接口的同时，允许向 `/v1/rtcwait`、`/v1/rtcoffer`、`/v1/rtcanswer`、`/v1/rtcclaim` 和 `/v1/rtcfallback` 发送 POST。让这五个接口使用同一目录进程，协商数据只保存在内存中。`rtcwait` 长轮询最长 18 秒，代理读取超时应大于 18 秒。
 2. **网关和信令服务**。更新 `lrc-web` 和 [`lrc-relay`](../crates/lrc-relay/src/server.rs)。默认的 `118.24.79.47:7801/UDP` 同时提供 STUN 地址发现、LRC 信令和 UDP 中继。浏览器和助手还需能通过 UDP 互访。WebRTC 未配置 TURN。
 3. **被控电脑**。将 [`lrc-webrtc`](../apps/lrc-webrtc/) 与新版面板放在同一目录，保持 `p2p=auto` 并允许本机被控。面板在受管被控端的 TCP 监听就绪后自动启动助手。助手通过 `127.0.0.1` 连接该端口，无需向公网开放。Windows 用户在托盘退出旧版 LRC，完整解压新版桌面包后运行包根目录的 [`start-lrc-p2p.cmd`](../scripts/start-lrc-p2p.cmd)。
-4. **浏览器**。使用支持 `RTCPeerConnection` 和有序可靠 DataChannel 的浏览器，刷新页面后重新选择电脑。浏览器不支持 WebRTC、助手缺失或协商超时时，网关会继续尝试 UDP 链路。
+4. **浏览器**。使用支持 `RTCPeerConnection` 和有序可靠 DataChannel 的浏览器，刷新页面后重新选择电脑。浏览器不支持 WebRTC、助手缺失或协商失败时，网关会接手连接。
 
 目录接口的 Nginx 配置见[线上白名单片段](../scripts/deploy/lrc-directory-locations.conf)。Linux 从源码构建助手时，在仓库根目录用 Go 1.24 或更新版本执行 `(cd apps/lrc-webrtc && go build -o ../../target/release/lrc-webrtc .)`。安装时将该文件复制到实际运行的面板所在目录。
+
+### 网关和被控端同机时启用回环 TCP
+
+仅当网关所在电脑也在「我的电脑」中时需要此设置。让网关与面板使用同一系统用户和配置目录。将 `LRC_WEB_LOCAL_PORT` 设为面板管理的被控端端口，默认不启用此回退。下面的示例保留了独立的密码入口。
+
+```bash
+LRC_WEB_LOCAL_PORT=7800 ./target/release/lrc-web --listen 127.0.0.1:8088 --host 127.0.0.1:7810
+```
+
+网关从面板维护的 `$XDG_CONFIG_HOME/lrc/personal-device.txt`（默认 `~/.config/lrc/personal-device.txt`，Windows 为 `%APPDATA%\lrc\personal-device.txt`）读取设备 ID 和「允许本机被控」状态。只有设备 ID 与授权目标一致、允许被控且目录确认可以回退时，网关才连接 `127.0.0.1:7800`。无需开放公网 TCP 端口。浏览器和目录都不能指定此连接的地址。
 
 ## 3. 架构与协议
 
 ```text
 账号信令    浏览器 ── /ws/account ── lrc-web ── HTTPS ── 账号目录 ── HTTPS ── 被控端面板和助手
 首选传输    浏览器 ── WebRTC DataChannel ── lrc-webrtc ── 回环 TCP ── 受管被控端
-回退传输    浏览器 ── /ws/account ── lrc-web ── UDP 直连或中继 ── 受管被控端
+同机回退    浏览器 ── /ws/account ── lrc-web ── 回环 TCP ── 本机受管被控端
+UDP 回退    浏览器 ── /ws/account ── lrc-web ── UDP 直连或中继 ── 受管被控端
 本机密码    浏览器 ── /ws ── lrc-web ── TCP ── 独立密码模式被控端
 ```
 
@@ -99,7 +113,8 @@ cargo build --release --locked -p lrc-linux --bin lrc-host-linux
 
 - **账号**。一条 WebSocket 对应一次目录登录。网关以「Web 浏览器」身份登录，约每 8 秒向目录发一次心跳。选机后，网关按设备 ID 申请授权，核对控制端与目标。直连期间保持这条 WebSocket，供心跳、断开和退出使用。
 - **浏览器直连**。浏览器与助手经网关和目录交换 SDP，由 ICE 选择可用的直连地址。DataChannel 建立后，助手向目录领取本次会话密钥，与本机受管被控端完成 `SessionHello` 和双向身份验证。被控端仍通过面板核实授权。
-- **回退**。WebRTC 建立失败或持续断开时，只要授权仍有效，网关就在同一会话内重新握手。网关按目录指定的 IPv4 信令地址和房间尝试 UDP 打洞，失败后使用 UDP 中继。它忽略设备自行上报的 TCP 和 SSH 地址。回退后重新选机才会再次尝试浏览器直连。
+- **首次 ICE 探测超时**。收到有效应答后约 4.5 秒仍未连通，支持重试的浏览器和网关会用同一授权发起一次新协商。助手发出第二次应答后延迟约 350 毫秒添加浏览器候选，让浏览器有机会先发探测包。此举有助于部分 NAT 建立映射，无法保证穿透。未收到应答、ICE 已连通或桌面已建立时跳过这次重试。重试不会延长授权有效期。
+- **回退**。WebRTC 建立失败或持续断开时，网关在原授权有效且旧连接释放后重新握手。同机时优先尝试已配置的回环 TCP。目标不匹配、未启用或回环传输失败时，网关可按目录指定的 IPv4 信令地址和房间尝试 UDP 打洞，失败后使用 UDP 中继。网关忽略设备上报的 TCP 和 SSH 地址。回环认证被拒或用户取消时停止连接。回退后重新选机才会再次尝试浏览器直连。
 - **本机密码**。网关在 `/ws` 和指定 TCP 连接之间透传二进制数据。网页发送 `ClientHello(version=1)`，用共享密码与双方随机数计算 HMAC-SHA256。受管被控端需要目录授权，只接受账号握手。
 
 账号目录将 `web-` 加 32 位小写十六进制数的 ID 视为临时控制端。登录期间目录保留认证和会话关联所需的记录，设备列表不返回这些记录。退出登录时目录立即回收临时记录。若网关异常退出，目录在同一账号后续登录或心跳时回收超过 30 秒未更新且没有有效授权的记录。已发给被控端的授权会保留到被控端确认会话状态或会话结束。旧版遗留的离线记录也随登录或心跳清理。部署此修复需更新[账号目录服务](../scripts/deploy/directory.py)。
@@ -123,6 +138,8 @@ cargo build --release --locked -p lrc-linux --bin lrc-host-linux
 点击画面后键盘事件发往远端。工具栏提供切换显示器、全屏和文本剪贴板操作。剪贴板需要浏览器权限、安全上下文和被控端支持。部分系统快捷键由浏览器或操作系统截获。Web 端暂不支持 v2 媒体、H.264/HEVC、音频、单窗口选择、相对鼠标及文件传输。每个被控端仍是单会话。
 
 ### 3.3 VPN 环境与会话内切换
+
+两端借同一个 VPS 出口上网时，VPN 可能隔离客户端或不支持同一公网地址下的 UDP 回流。即使双方都拿到 STUN 地址，仍可能互相收不到探测包。仅凭超时无法确定是 VPN 所致。先按第 7 节确认失败阶段。若网络策略允许，可让浏览器和被控端助手临时走各自的本地网络，再次连接对比。无需全局关闭 VPN，单独让门户域名绕过 HTTP 代理也无法控制发往对端的 ICE 探测。
 
 `LRC_UDP_INTERFACE` 控制网关和被控电脑上 LRC 进程的 UDP 出口。**浏览器的 WebRTC 出口由浏览器、操作系统和 VPN 策略决定**，网页无法指定网卡。该变量不会改写系统路由表、其他应用代理、DNS 或 HTTPS 目录配置。选择物理网卡可能让 LRC 流量绕过 VPN，对端可以看到实际出口地址。
 
@@ -149,7 +166,7 @@ WebRTC 助手在选定网卡上收集 ICE 候选，尝试固定 IPv4 UDP 出口�
 - **HTTPS 反向代理**。让代理终止 TLS 并支持 WebSocket 升级，保留浏览器原始 `Host`（含非默认端口）和 `Origin`。网关追加例如 `--allow-origin https://remote.example.org`，账号 WebSocket 仍要求同源。保持代理到网关的链路私有，限制外部直接访问网关端口。`--allow-origin` 不提供 TLS，也不会检查代理证书。对密码入口，此参数会额外放行所列来源。
 - **账号凭据**。网页把账号密码交给网关，网关在内存中短暂使用它向 HTTPS 目录登录。目录令牌和会话密钥不发给页面。面板通过标准输入将被控端令牌交给助手。协商时浏览器、网关、目录与助手会接触包含网络地址的 SDP。前端在 `localStorage` 中保存随机生成的浏览器设备 ID 和用户手动选择的设备模式。退出或 WebSocket 断开时网关尝试向目录注销。同一浏览器配置下多标签页共用设备 ID，重复登录可能使之前的会话失效。
 - **共享密码**。本机密码模式由浏览器计算认证应答，协议中不传共享密码。意外断线时页面使用内存中的密码重连。仍需信任提供网页脚本的网关。
-- **画面与输入**。WebRTC 的 DTLS 加密终止于目标电脑上的助手，助手到本机被控端走明文回环 TCP。回退后，HTTPS/WSS 或 SSH 转发只保护浏览器到网关这一段。网关到被控端的 UDP 直连、UDP 中继及密码模式 TCP 均传输明文 v1 消息。这一段应使用可信网络或另加保护。不要将明文 HTTP 或裸被控端端口直接暴露到公网。
+- **画面与输入**。WebRTC 的 DTLS 加密终止于目标电脑上的助手，助手到本机被控端走明文回环 TCP。回退后，HTTPS/WSS 或 SSH 转发只保护浏览器到网关这一段。网关到被控端的回环 TCP、UDP 直连、UDP 中继及密码模式 TCP 均传输明文 v1 消息。这一段应使用可信网络或另加保护。不要将明文 HTTP 或裸被控端端口直接暴露到公网。
 
 ## 5. yanfa2 部署
 
@@ -161,7 +178,7 @@ WebRTC 助手在选定网卡上收集 ICE 候选，尝试固定 IPv4 UDP 出口�
 
 公网入口依赖 yanfa2 在线。VPS 的 HTTPS 站点 `ip-minio` 引入 [Nginx 路由](../scripts/deploy/lrc-web-portal.nginx.conf)，对整个 `/lrc/` 应用 `portal-auth.inc`。认证后剥掉路径前缀、门户 Cookie 和 Authorization，再把 HTTP 和 WebSocket 转发到隧道。`/lrc` 会跳到带尾斜线的 `/lrc/`，页面资源、信息接口和两种 WebSocket 都相对于该目录解析。门户卡片由 VPS 的 `/usr/local/bin/dsh-portal-refresh` 在生成选择页时添加。
 
-yanfa2 的 [网关配置](../scripts/deploy/lrc-web-portal.conf) 安装在 `~/.config/systemd/user/lrc-web.service.d/90-portal.conf`，允许同源入口 `https://118.24.79.47`。[隧道服务](../scripts/deploy/lrc-web-tunnel.service) 使用 `~/.ssh/lrc-ssh-config` 中的 `lrc-vps`。无需开放公网 8088、7810 或 39090 端口。
+yanfa2 的 [网关配置](../scripts/deploy/lrc-web-portal.conf) 安装在 `~/.config/systemd/user/lrc-web.service.d/90-portal.conf`，允许同源入口 `https://118.24.79.47`。其中 `[Service]` 下的 `Environment=LRC_WEB_LOCAL_PORT=7800` 启用同机回退。更新配置后执行 `systemctl --user daemon-reload` 并重启 `lrc-web.service`。[隧道服务](../scripts/deploy/lrc-web-tunnel.service) 使用 `~/.ssh/lrc-ssh-config` 中的 `lrc-vps`。无需开放公网 8088、7800、7810 或 39090 端口。
 
 账号面板按需拉起的 `lrc-host-linux.real` 保持原有配置。`~/.config/lrc/web.env` 的 `LRC_PASSWORD` 只用于 `lrc-host-web`，文件权限保持 600。更改该配置后重启 `lrc-host-web.service`。只升级网关时重启 `lrc-web.service` 即可，已有 Web 会话会断开。
 
@@ -190,9 +207,17 @@ python3 -B scripts/deploy/test_directory.py
 (cd apps/lrc-webrtc && go test ./...)
 ```
 
-### WebRTC 与网关回退，2026-12-28
+### WebRTC 与网关回退
 
-[隔离验证脚本](../scripts/verify-web-rtc.py) 在 Linux 上启动临时 HTTPS 目录、测试账号、Chrome、独立 Xvfb 桌面和真实受管被控端。脚本模拟面板调度，检查浏览器直连、协商失败后回退网关 UDP 直连、直连中断后复用授权重连，以及无助手时使用 UDP 中继。它核对画面像素、鼠标坐标、数据传输路径和会话清理。尚未在真实 Windows 电脑和两端实际 VPN 环境验证。
+[隔离验证脚本](../scripts/verify-web-rtc.py) 在 Linux 上启动临时 HTTPS 目录、测试账号、Chrome、独立 Xvfb 桌面和真实受管被控端。[浏览器测试](../scripts/verify-web-rtc.cjs) 检查协商次数、DataChannel 与 WebSocket 的二进制流量、画面像素和鼠标坐标。脚本还核对目录记录、授权复用和会话清理。测试在同一主机上模拟故障，无法复现实际跨网 NAT 和 VPN 策略。
+
+| 用例 | 预期路径 |
+|---|---|
+| `direct` | 首次 WebRTC 直连成功，空闲后仍可操作 |
+| `retry` | 首轮 ICE 超时，第二轮 WebRTC 直连 |
+| `local_timeout`、`local_drop` | 两轮 ICE 超时或已建立的直连中断，回退到「网关本机 TCP」。网页显示 `local_tcp`，目录记录 `tcp` |
+| `broken`、`drop` | 目标 ID 与网关本机不同，协商失败或连接中断后使用网关 UDP 直连 |
+| `legacy` | 无助手且目标强制中继，使用 UDP 中继 |
 
 先安装 Chrome、Node.js 的 Playwright、OpenSSL、Xvfb、`xsetroot` 和 `xdotool`，按第 2 节构建助手，再在仓库根目录执行
 
@@ -201,7 +226,7 @@ cargo build --release --locked -p lrc-web -p lrc-relay -p lrc-linux --bin lrc-we
 python3 -B scripts/verify-web-rtc.py
 ```
 
-要同时检查公网 STUN 和助手的信令网卡，执行 `LRC_TEST_STUN=stun:118.24.79.47:7801 python3 -B scripts/verify-web-rtc.py`。此时浏览器和助手会向公网 STUN 发送地址发现请求，测试账号、信令目录及桌面仍在本机。
+可只运行部分用例，例如 `python3 -B scripts/verify-web-rtc.py retry local_timeout local_drop`。要同时检查公网 STUN 和助手的信令网卡，执行 `LRC_TEST_STUN=stun:118.24.79.47:7801 python3 -B scripts/verify-web-rtc.py`。此时浏览器和助手会向公网 STUN 发送地址发现请求，测试账号、信令目录及桌面仍在本机。
 
 ### 门户上线，2026-12-26
 
@@ -251,8 +276,11 @@ python3 -B scripts/verify-web-rtc.py
 | 只看见本机密码 | 检查 `/api/info` 中的 `accountEnabled`、浏览器安全上下文、网关版本和反向代理的 Host/Origin |
 | 账号登录失败 | 检查目标和网关是否使用同一个 HTTPS 目录、证书是否受信、Linux 网关能否调用 `curl` |
 | 设备未出现或不可选 | 确认目标面板登录同一账号、允许被控并保持在线，确认没有其他会话占用，然后刷新列表 |
-| 总是显示「网关 UDP 直连」或「UDP 中继」 | 确认目标面板已启动 `lrc-webrtc`、目录代理放行五个协商接口，检查浏览器 WebRTC 权限、STUN 可达性和两端 VPN 策略。网关日志中的「P2P 探测超时」指网关与被控端的原生 UDP 打洞超时 |
-| 账号可登录但连不上设备 | 检查网关和目标访问 UDP 信令与中继的能力。账号模式没有 TCP 回退，更改 `--host` 对它无效 |
+| 未收到 WebRTC 应答 | 确认目标面板已启动 `lrc-webrtc`，目录代理放行五个协商接口，网关、目录和助手均已更新 |
+| 收到应答后 ICE 超时 | 点击链路名称查看哪端缺少 STUN 公网候选。网关日志 `WebRTC ICE` 中的 `host`、`srflx` 分别统计本地和 STUN 映射候选，`retry=true` 表示第二轮。两端都有候选仍不通时检查 NAT、防火墙和第 3.3 节的 VPN 分流 |
+| ICE 已连通但仍回退 | 查看助手的 `WebRTC timeout` 日志中的 ICE、DTLS 状态。若数据通道已打开，检查本机受管端口、面板授权和桌面认证 |
+| 网关与目标同机却回退到 UDP | 检查网关服务的 `LRC_WEB_LOCAL_PORT`、面板配置目录、目标设备 ID 和允许被控状态，确认受管端口可从回环访问。`--host` 只影响本机密码模式 |
+| 网关日志提示「P2P 探测超时」 | 这是网关与被控端之间的原生 UDP 打洞超时。若连中继也不可用，检查这两端能否访问 UDP 信令与中继服务 |
 | 本机密码错误或 HTTP 502 | 检查独立被控端状态、共享密码配置及 `--host` 地址。不要向该入口输入账号密码 |
 | 键盘没反应 | 点击画面使其获得焦点，确认会话没有标为只读 |
 | HTTP 503 | 检查两种入口占用的 WebSocket 总数，退出闲置页面 |

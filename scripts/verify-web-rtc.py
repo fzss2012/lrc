@@ -43,8 +43,9 @@ def exercise(mode, temp, stack):
     directory = Directory(temp / "test.sqlite", signal)
     password = secrets.token_hex(12)
     directory.configure_account("test", password)
+    target_id = secrets.token_hex(16)
     token, room = directory.dispatch("login", dict(account="test", password=password,
-                                     device_id=secrets.token_hex(16), name="Xvfb")).split("\t")
+                                     device_id=target_id, name="Xvfb")).split("\t")
     server = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Handler))
     server.directory = directory
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -69,6 +70,13 @@ def exercise(mode, temp, stack):
     env["DISPLAY"] = ":" + num
     subprocess.run(["xsetroot", "-solid", "#157ea6"], check=True, env=env)
     start(bins / "lrc-relay", "--udp", signal)
+    # Same host for direct/local cases. Even a working loopback listener
+    # must be ignored if the chosen target is a different machine.
+    own_id = target_id if mode in ("direct", "retry", "local_timeout", "local_drop") else secrets.token_hex(16)
+    prefs = temp / ".config/lrc/personal-device.txt"
+    prefs.parent.mkdir(parents=True, exist_ok=True)
+    prefs.write_text(f"{own_id}\ntrue\nfalse\nfalse\n")
+    env["LRC_WEB_LOCAL_PORT"] = desktop.split(":")[1]
     start(bins / "lrc-web", "--listen", web, "--directory", endpoint)
     host = start(bins / "lrc-host-linux", "--managed", "--listen", desktop, "--display", env["DISPLAY"],
                  "--video", "off", "--p2p", "relay" if mode == "legacy" else "auto",
@@ -119,6 +127,7 @@ def exercise(mode, temp, stack):
                    env=dict(os.environ, DISPLAY=env["DISPLAY"], HOME=str(temp)))
     paths = [r["path"] for r in connected]
     assert paths == {"direct": ["webrtc"], "broken": ["direct_udp"], "drop": ["webrtc", "direct_udp"],
+                     "retry": ["webrtc"], "local_timeout": ["tcp"], "local_drop": ["webrtc", "tcp"],
                      "legacy": ["relay_udp"]}[mode], paths
     assert len({r["id"] for r in connected}) == 1
     with directory.connection() as db:
@@ -129,6 +138,6 @@ def exercise(mode, temp, stack):
 
 
 if __name__ == "__main__":
-    for case in sys.argv[1:] or ["direct", "broken", "drop", "legacy"]:
+    for case in sys.argv[1:] or ["direct", "retry", "local_timeout", "local_drop", "broken", "drop", "legacy"]:
         with tempfile.TemporaryDirectory() as folder, contextlib.ExitStack() as children:
             exercise(case, Path(folder), children)

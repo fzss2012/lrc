@@ -26,6 +26,13 @@ impl fmt::Display for DirectoryError {
 impl std::error::Error for DirectoryError {}
 type Result<T> = std::result::Result<T, DirectoryError>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GatewayFallback {
+    Draining,
+    LocalTcp,
+    Udp,
+}
+
 #[derive(Clone)]
 pub struct Login {
     pub token: String,
@@ -379,16 +386,36 @@ impl DirectoryClient {
     pub fn allocate(&self, token: &str, target_id: &str) -> Result<Grant> {
         Grant::decode(&self.request("allocate", &[("token", token), ("target", target_id)])?)
     }
-    pub fn rtc_offer(&self, token: &str, session_id: &str, offer: &str) -> Result<String> {
-        self.request(
-            "rtcoffer",
-            &[("token", token), ("session", session_id), ("offer", offer)],
-        )
+    pub fn rtc_offer(
+        &self,
+        token: &str,
+        session_id: &str,
+        offer: &str,
+        retry: bool,
+    ) -> Result<String> {
+        let mut fields = vec![("token", token), ("session", session_id), ("offer", offer)];
+        if retry {
+            fields.push(("retry", "1"));
+        }
+        self.request("rtcoffer", &fields)
     }
-    /// Cancel the WebRTC attempt. True when the previous transport is released.
-    pub fn rtc_fallback(&self, token: &str, session_id: &str) -> Result<bool> {
-        self.request("rtcfallback", &[("token", token), ("session", session_id)])
-            .map(|reply| reply != "draining")
+    /// A directory without loopback support returns an empty UDP confirmation.
+    pub fn rtc_fallback(
+        &self,
+        token: &str,
+        session_id: &str,
+        local: bool,
+    ) -> Result<GatewayFallback> {
+        let mut fields = vec![("token", token), ("session", session_id)];
+        if local {
+            fields.push(("local", "1"));
+        }
+        match self.request("rtcfallback", &fields)?.as_str() {
+            "draining" => Ok(GatewayFallback::Draining),
+            "local_tcp" if local => Ok(GatewayFallback::LocalTcp),
+            "" => Ok(GatewayFallback::Udp),
+            _ => Err(DirectoryError::Unavailable),
+        }
     }
     pub fn incoming(&self, token: &str, session_id: &str) -> Result<Grant> {
         Grant::decode(&self.request("incoming", &[("token", token), ("session", session_id)])?)

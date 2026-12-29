@@ -228,6 +228,7 @@ fn handle_connection(
                 "title": config.title, "version": VERSION, "protocol": "lrc-v1-block",
                 "accountEnabled": account_enabled(&request, config, stream.peer_addr()?),
                 "rtcStun": config.directory.rtc_stun(),
+                "rtcRetry": true,
             })
             .to_string();
             http::respond(

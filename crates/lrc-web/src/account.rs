@@ -11,7 +11,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use lrc_directory::{
-    display_name, DeviceStatus, DirectoryClient, DirectoryError, Grant, Report, Snapshot,
+    display_name, DeviceStatus, DirectoryClient, DirectoryError, GatewayFallback, Grant, Report,
+    Snapshot,
 };
 use lrc_proto::message::{Message as Lrc, MSG_SESSION_ENDED};
 use lrc_transport::link::LinkWriter;
@@ -42,6 +43,10 @@ enum Command {
     },
     RtcFailed {
         attempt: String,
+    },
+    RtcRetry {
+        attempt: String,
+        offer: String,
     },
     Disconnect {},
     Logout {},
@@ -117,7 +122,7 @@ enum Event {
     Browser(ws::Message),
     Closed,
     Snapshot(Instant, Result<Snapshot, DirectoryError>),
-    Answer(String, Result<String, DirectoryError>),
+    Answer(String, String, Result<String, DirectoryError>),
     Ready(String, Result<managed::Connected, String>),
     Ended(String),
 }
@@ -133,6 +138,50 @@ struct DirectAttempt {
     // WebSocket-local generation, independent of the directory session ID.
     attempt: String,
     phase: RtcPhase,
+    retried: bool,
+}
+
+// Log counts only. An SDP may contain local addresses and ICE credentials.
+fn ice_counts(sdp: &str) -> (usize, usize) {
+    let (mut host, mut mapped) = (0, 0);
+    for candidate in sdp.lines().filter(|line| line.starts_with("a=candidate:")) {
+        match candidate.split_ascii_whitespace().nth(7) {
+            Some("host") => host += 1,
+            Some("srflx") => mapped += 1,
+            _ => {}
+        }
+    }
+    (host, mapped)
+}
+
+impl DirectAttempt {
+    fn can_retry(&self, attempt: &str) -> bool {
+        !self.retried
+            && self.attempt == attempt
+            && matches!(self.phase, RtcPhase::Negotiating(until) if Instant::now() < until)
+    }
+
+    fn send_offer(
+        &self,
+        client: &DirectoryClient,
+        token: &str,
+        offer: String,
+        reply: SyncSender<Event>,
+    ) {
+        let (client, token) = (client.clone(), token.to_owned());
+        let (id, attempt, retry) = (self.grant.id.clone(), self.attempt.clone(), self.retried);
+        thread::spawn(move || {
+            let result = client.rtc_offer(&token, &id, &offer, retry);
+            if let Ok(answer) = &result {
+                if !answer.is_empty() {
+                    let (bh, bs) = ice_counts(&offer);
+                    let (ph, ps) = ice_counts(answer);
+                    log::info!("WebRTC ICE retry={retry} browser_host={bh} browser_srflx={bs} peer_host={ph} peer_srflx={ps}");
+                }
+            }
+            let _ = reply.send(Event::Answer(id, attempt, result));
+        });
+    }
 }
 
 struct Session {
@@ -161,24 +210,50 @@ impl Session {
     fn connect_gateway(
         &self,
         grant: Grant,
-        cancel_rtc: Option<(DirectoryClient, String)>,
+        client: &DirectoryClient,
+        token: &str,
+        cancel_rtc: bool,
         reply: SyncSender<Event>,
     ) {
         let stop = self.stop.clone();
+        let (client, token) = (client.clone(), token.to_owned());
         thread::spawn(move || {
             let connect = || {
-                if let Some((client, token)) = cancel_rtc {
+                let local = managed::LocalHost::for_grant(&grant);
+                if cancel_rtc || local.is_some() {
                     // The controller must still own this grant. Never allocate a
                     // new session automatically after the target has ended it.
                     let until = Instant::now() + Duration::from_secs(7);
-                    while !stop.load(Ordering::Acquire) {
-                        let released = client
-                            .rtc_fallback(&token, &grant.id)
-                            .map_err(|_| "远端会话已结束或目录不可用，请重新连接".to_owned())?;
-                        if released || Instant::now() >= until {
-                            break;
+                    let fallback = |want_local| {
+                        if stop.load(Ordering::Acquire) {
+                            return Err("连接已取消".to_owned());
                         }
-                        thread::sleep(Duration::from_millis(350));
+                        client
+                            .rtc_fallback(&token, &grant.id, want_local)
+                            .map_err(|_| "远端会话已结束或目录不可用，请重新连接".to_owned())
+                    };
+                    loop {
+                        match fallback(local.is_some())? {
+                            GatewayFallback::Draining if Instant::now() < until => {
+                                thread::sleep(Duration::from_millis(350));
+                            }
+                            GatewayFallback::Draining => {
+                                return Err("被控端尚未释放连接，请重试".into())
+                            }
+                            GatewayFallback::Udp => break,
+                            GatewayFallback::LocalTcp => {
+                                let host = local.as_ref().ok_or("网关未配置本机受管端口")?;
+                                if let Some(link) = host.connect(&grant, &stop)? {
+                                    return Ok(link);
+                                }
+                                log::info!("网关本机受管连接不可用，尝试 UDP 直连");
+                                // Reject late TCP activation before trying UDP.
+                                if fallback(false)? != GatewayFallback::Udp {
+                                    return Err("本机连接尚未释放，请重试".into());
+                                }
+                                break;
+                            }
+                        }
                     }
                 }
                 managed::connect(&grant, &stop)
@@ -219,7 +294,7 @@ impl Session {
             let mut report = Instant::now();
             while !done.load(Ordering::Acquire) {
                 let result = reader.recv_timeout(&mut buf, Duration::from_millis(100));
-                let active = reader.path();
+                let active = managed::web_path(reader.path());
                 if current != active {
                     log::info!("Web 账号会话链路切换 {current} → {active}");
                     current = active;
@@ -297,13 +372,10 @@ impl Account<'_> {
         let Some(rtc) = session.rtc.take() else {
             return Ok(());
         };
-        let cancel = match rtc.phase {
-            RtcPhase::Offering => None,
-            _ => Some((self.client.clone(), self.token.clone())),
-        };
+        let cancel = rtc.retried || !matches!(rtc.phase, RtcPhase::Offering);
         send(self.socket, json!({"type":"fallback"}))?;
-        log::info!("WebRTC 未建立或已断开，尝试网关 UDP 直连");
-        session.connect_gateway(rtc.grant, cancel, reply);
+        log::info!("WebRTC 未建立或已断开，尝试通过网关连接");
+        session.connect_gateway(rtc.grant, self.client, &self.token, cancel, reply);
         Ok(())
     }
 
@@ -419,6 +491,27 @@ impl Account<'_> {
                             self.fallback(tx.clone())?;
                         }
                     }
+                    Some(Command::RtcRetry { attempt, offer }) => {
+                        let Some(rtc) = self
+                            .session
+                            .as_mut()
+                            .and_then(|s| s.rtc.as_mut())
+                            .filter(|rtc| rtc.can_retry(&attempt))
+                        else {
+                            // Ignore stale, duplicate and post-connect retries.
+                            continue;
+                        };
+                        if offer.is_empty() || offer.len() > 12 * 1024 {
+                            self.fallback(tx.clone())?;
+                            continue;
+                        }
+                        generation += 1;
+                        rtc.attempt = generation.to_string();
+                        rtc.phase = RtcPhase::Offering;
+                        rtc.retried = true;
+                        log::info!("WebRTC 首次协商未连通，使用原授权重试一次");
+                        rtc.send_offer(self.client, &self.token, offer, tx.clone());
+                    }
                     Some(Command::Connect { target, offer }) if self.session.is_none() => {
                         let available = devices.devices.iter().any(|d| {
                             d.id == target
@@ -453,41 +546,49 @@ impl Account<'_> {
                         let requested = offer.is_some();
                         if let Some(sdp) = offer.filter(|s| !s.is_empty() && s.len() <= 12 * 1024) {
                             generation += 1;
-                            session.rtc = Some(DirectAttempt {
+                            let rtc = DirectAttempt {
                                 grant,
                                 attempt: generation.to_string(),
                                 phase: RtcPhase::Offering,
-                            });
-                            let (client, token, reply) =
-                                (self.client.clone(), self.token.clone(), tx.clone());
-                            thread::spawn(move || {
-                                let result = client.rtc_offer(&token, &id, &sdp);
-                                let _ = reply.send(Event::Answer(id, result));
-                            });
+                                retried: false,
+                            };
+                            rtc.send_offer(self.client, &self.token, sdp, tx.clone());
+                            session.rtc = Some(rtc);
                         } else {
                             if requested {
                                 send(self.socket, json!({"type":"fallback"}))?;
                             }
-                            session.connect_gateway(grant, None, tx.clone());
+                            session.connect_gateway(
+                                grant,
+                                self.client,
+                                &self.token,
+                                false,
+                                tx.clone(),
+                            );
                         }
                         self.session = Some(session);
                     }
                     _ => return error(self.socket, "账号操作顺序无效，请重新登录", true),
                 },
                 Event::Browser(_) => (),
-                Event::Answer(id, result) => {
+                Event::Answer(id, attempt, result) => {
                     let Some(rtc) = self
                         .session
                         .as_mut()
                         .filter(|s| s.id == id)
                         .and_then(|s| s.rtc.as_mut())
+                        .filter(|rtc| {
+                            rtc.attempt == attempt && matches!(rtc.phase, RtcPhase::Offering)
+                        })
                     else {
                         continue;
                     };
                     match result {
                         Ok(answer) if !answer.is_empty() && answer.len() <= 12 * 1024 => {
+                            // Allow 4.5s of checks plus 2.4s to gather a new offer and
+                            // some time for a mobile browser's signaling round trip.
                             rtc.phase =
-                                RtcPhase::Negotiating(Instant::now() + Duration::from_secs(7));
+                                RtcPhase::Negotiating(Instant::now() + Duration::from_secs(8));
                             send(
                                 self.socket,
                                 json!({"type":"rtcanswer","answer":answer,"attempt":rtc.attempt}),
@@ -674,6 +775,45 @@ mod tests {
         );
         assert!(parse_command(br#"{"type":"refresh","token":"injected"}"#).is_none());
         assert!(parse_command(&vec![b'x'; 16 * 1024 + 1]).is_none());
+    }
+
+    #[test]
+    fn retries_only_the_current_unexpired_negotiation_once() {
+        assert!(matches!(
+            parse_command(br#"{"type":"rtcretry","attempt":"12","offer":"v=0"}"#),
+            Some(Command::RtcRetry { attempt, offer }) if attempt == "12" && offer == "v=0"
+        ));
+        assert!(parse_command(
+            br#"{"type":"rtcretry","attempt":"12","offer":"v=0","target":"other"}"#
+        )
+        .is_none());
+        let mut rtc = DirectAttempt {
+            grant: Grant {
+                id: "00".repeat(16),
+                secret: String::new(),
+                controller_id: "web".into(),
+                target_id: "target".into(),
+                target_name: "local".into(),
+                signal: String::new(),
+                room: 1,
+                tcp: None,
+                tunnel: None,
+                ttl_secs: 30,
+            },
+            attempt: "12".into(),
+            phase: RtcPhase::Offering,
+            retried: false,
+        };
+        assert!(!rtc.can_retry("12"));
+        rtc.phase = RtcPhase::Direct;
+        assert!(!rtc.can_retry("12"));
+        rtc.phase = RtcPhase::Negotiating(Instant::now());
+        assert!(!rtc.can_retry("12"));
+        rtc.phase = RtcPhase::Negotiating(Instant::now() + Duration::from_secs(7));
+        assert!(!rtc.can_retry("11"));
+        assert!(rtc.can_retry("12"));
+        rtc.retried = true;
+        assert!(!rtc.can_retry("12"));
     }
 
     #[test]

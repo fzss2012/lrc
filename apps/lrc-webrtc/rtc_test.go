@@ -93,11 +93,12 @@ func TestDirect(t *testing.T) {
 		if !allowed {
 			name = "cancelled"
 		}
-		t.Run(name, func(t *testing.T) { exercise(t, allowed) })
+		t.Run(name, func(t *testing.T) { exercise(t, allowed, false) })
+		t.Run(name+"/browser-first", func(t *testing.T) { exercise(t, allowed, true) })
 	}
 }
 
-func exercise(t *testing.T, allowed bool) {
+func exercise(t *testing.T, allowed, retry bool) {
 	browser, err := newConnection("")
 	if err != nil {
 		t.Fatal(err)
@@ -134,6 +135,9 @@ func exercise(t *testing.T, allowed bool) {
 	token, session, key := strings.Repeat("a", 64), strings.Repeat("b", 32), strings.Repeat("c", 64)
 	claim := make(chan struct{}, 1)
 	directory := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if (r.PostFormValue("retry") == "1") != retry {
+			t.Error("incorrect negotiation generation")
+		}
 		if r.Method != "POST" || r.PostFormValue("token") != token || r.PostFormValue("session") != session {
 			t.Error("incorrect directory scope")
 			w.WriteHeader(403)
@@ -161,7 +165,7 @@ func exercise(t *testing.T, allowed bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	done := make(chan struct{})
-	go func() { defer close(done); p.serve(ctx, request{Session: session, Offer: offer.SDP}) }()
+	go func() { defer close(done); p.serve(ctx, request{Session: session, Offer: offer.SDP, Retry: retry}) }()
 	select {
 	case <-claim:
 	case <-time.After(5 * time.Second):

@@ -28,6 +28,15 @@ type config struct {
 type request struct {
 	Session string `json:"session"`
 	Offer   string `json:"offer"`
+	Retry   bool   `json:"retry"`
+}
+
+func (r request) fields() url.Values {
+	v := url.Values{"session": {r.Session}}
+	if r.Retry {
+		v.Set("retry", "1")
+	}
+	return v
 }
 
 func hexString(s string, size int) bool {

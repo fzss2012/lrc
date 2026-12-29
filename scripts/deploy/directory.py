@@ -22,7 +22,9 @@ WINDOW = 30
 MAX_BODY = 16_384
 RTC_WAIT = 18
 RTC_ANSWER = 2.8
-RTC_WINDOW = 9
+# Include answer delivery, ICE checks and gathering a fresh offer on retry.
+# Neither attempt can extend the original session grant.
+RTC_WINDOW = 12
 RTC_LIMIT = 128
 RTC_ACTIONS = {"rtcwait", "rtcoffer", "rtcanswer", "rtcclaim", "rtcfallback"}
 TRANSPORT_PATHS = {"direct_udp", "relay_udp", "tcp", "ssh_tunnel"}
@@ -122,10 +124,12 @@ class RtcSignals:
                 offer = self.polls.pop(target)
             return offer
 
-    def offer(self, target, sid, sdp):
+    def offer(self, target, sid, sdp, retry=False):
         with self.changed:
             # Cover the brief gap between consecutive long polls.
-            if not self.changed.wait_for(lambda: self.polls.get(target, False) is None, 0.2):
+            # A retry may arrive while the helper closes its first peer.
+            if not self.changed.wait_for(lambda: self.polls.get(target, False) is None,
+                                         0.9 if retry else 0.2):
                 return ""
             if len(self.answers) >= RTC_LIMIT:
                 return ""
@@ -316,6 +320,8 @@ class Directory:
         if path in ("tcp", "webrtc"):
             rtc = db.execute("SELECT state FROM rtc WHERE session_id=?", (sid,)).fetchone()
             if rtc:
+                if path == "tcp" and rtc["state"] == "local_tcp":
+                    return "tcp"
                 return "webrtc" if rtc["state"] == "claimed" else None
         return path if path in TRANSPORT_PATHS else None
 
@@ -384,46 +390,74 @@ class Directory:
             sid, sdp = offer
             # Recheck the token and consent after every potentially blocking wait.
             with self.rtc_session(token_hash, sid, False) as (_, session, _):
-                if session["rtc_state"] != "offering":
+                if session["rtc_state"] not in ("offering", "retry_offering"):
                     return ""
-                return json.dumps({"session": sid, "offer": sdp})
+                request = {"session": sid, "offer": sdp}
+                if session["rtc_state"] == "retry_offering":
+                    request["retry"] = True
+                return json.dumps(request)
 
         sid = fields["session"]
         controller = action in ("rtcoffer", "rtcfallback")
         with self.rtc_session(token_hash, sid, controller, action == "rtcfallback") as (db, session, now):
             state = session["rtc_state"]
             if action == "rtcfallback":
-                # Serialize against claim. A fallback is final even if the host
-                # is still reporting the previous transport as active.
-                db.execute("""INSERT INTO rtc VALUES(?, 'fallback', ?)
-                    ON CONFLICT(session_id) DO UPDATE SET state='fallback'""", (sid, now))
+                # A managed host accepts only one transport. Do not allow a
+                # late report from the WebRTC helper's TCP connection to count
+                # as a new local session while that connection is draining.
+                local = fields.get("local", "0")
+                if local not in ("0", "1"):
+                    raise Refusal(400, "无效的回退路径")
+                draining = session["phase"] == "active" and session["path"] == "webrtc"
+                use_local = local == "1" and not draining
+                if use_local:
+                    if session["phase"] == "active":
+                        raise Refusal(409, "会话已在使用中")
+                    target = db.execute("SELECT * FROM device WHERE owner=? AND id=?",
+                                        (session["owner"], session["target"])).fetchone()
+                    if self.status(target, False, now) != "available":
+                        raise Refusal(409, "被控设备未就绪")
+                # Require a fresh 'incoming' from the authenticated target
+                # before allowing a managed local TCP activation.
+                fallback = "local_pending" if use_local else "fallback"
+                db.execute("""INSERT INTO rtc VALUES(?, ?, ?)
+                    ON CONFLICT(session_id) DO UPDATE SET state=excluded.state""", (sid, fallback, now))
                 self.rtc.answer(sid, "")
-                # The managed host accepts one connection at a time. Its UDP
-                # worker can still answer probes before it can accept a hello.
-                return "draining" if session["phase"] == "active" and session["path"] == "webrtc" else ""
-            if action == "rtcclaim" and state == "answered":
+                if draining:
+                    return "draining"
+                return "local_tcp" if use_local else ""
+            if fields.get("retry", "0") not in ("0", "1"):
+                raise Refusal(400, "无效的直连重试标识")
+            retry = fields.get("retry") == "1"
+            offering = "retry_offering" if retry else "offering"
+            answered = "retry_answered" if retry else "answered"
+            if action == "rtcclaim" and state == answered:
                 # Only give the local helper the secret. The managed host must
                 # still fetch 'incoming' and complete its normal mutual proof.
                 db.execute("UPDATE rtc SET state='claimed' WHERE session_id=?", (sid,))
                 return self.session_secret(sid)
-            if action == "rtcanswer" and state == "offering":
+            if action == "rtcanswer" and state == offering:
                 if self.rtc.answer(sid, validate_sdp(fields["answer"])):
                     return ""
-            if action != "rtcoffer" or state is not None:
+            if action != "rtcoffer" or state != ("answered" if retry else None):
                 raise Refusal(409, "直连协商状态无效")
             target = db.execute("SELECT * FROM device WHERE owner=? AND id=?",
                                 (session["owner"], session["target"])).fetchone()
             if self.status(target, False, now) != "available":
                 raise Refusal(409, "被控设备未就绪")
             offer = validate_sdp(fields["offer"])
-            db.execute("INSERT INTO rtc VALUES(?, 'offering', ?)", (sid, now + RTC_WINDOW))
+            # Serialized with rtcclaim. Only the first, unclaimed answer can be
+            # replaced, with a fresh ICE deadline and the original grant expiry.
+            db.execute("""INSERT INTO rtc VALUES(?, ?, ?) ON CONFLICT(session_id)
+                DO UPDATE SET state=excluded.state, deadline=excluded.deadline""",
+                       (sid, offering, min(now + RTC_WINDOW, session["deadline"])))
 
-        answer = self.rtc.offer(target["token_hash"], sid, offer) if offer else ""
+        answer = self.rtc.offer(target["token_hash"], sid, offer, retry) if offer else ""
         with self.rtc_session(token_hash, sid, True) as (db, session, _):
-            if session["rtc_state"] != "offering":
+            if session["rtc_state"] != offering:
                 return ""
             db.execute("UPDATE rtc SET state=? WHERE session_id=?",
-                       ("answered" if answer else "fallback", sid))
+                       (answered if answer else "fallback", sid))
             return answer
 
     def dispatch(self, action, fields):
@@ -464,6 +498,7 @@ class Directory:
                     if not actor["allow"] or self.status(actor, True, now) == "offline":
                         raise Refusal(409, "设备不可用")
                     db.execute("UPDATE session SET issued=1 WHERE id=?", (sid,))
+                    db.execute("UPDATE rtc SET state='local_tcp' WHERE session_id=? AND state='local_pending'", (sid,))
                     return self.grant(session, actor, now)
                 elif action == "active":
                     path = self.active_path(db, sid, fields["path"])

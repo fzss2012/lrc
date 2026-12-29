@@ -1,6 +1,8 @@
 //! 账号模式下网关使用一次性目录授权与桌面 host 相互验证，浏览器只接收 v1 会话。
 
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
+use std::num::NonZeroU16;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -11,6 +13,7 @@ use lrc_proto::{
 };
 use lrc_transport::account::{self, Role};
 use lrc_transport::link::{self, LinkReader, LinkWriter};
+use lrc_transport::Conn;
 
 pub(crate) struct Connected {
     pub reader: LinkReader,
@@ -19,6 +22,75 @@ pub(crate) struct Connected {
     /// 主机从这条消息开始计算 VideoAck 的累计字节数，保留原始 payload。
     pub auth: Vec<u8>,
     pub path: String,
+}
+
+/// Only a locally configured managed port is eligible. Neither the browser
+/// nor the directory may tell this gateway which TCP address to dial.
+pub(crate) struct LocalHost(NonZeroU16);
+
+impl LocalHost {
+    pub(crate) fn for_grant(grant: &Grant) -> Option<Self> {
+        let port = std::env::var("LRC_WEB_LOCAL_PORT").ok()?.parse().ok()?;
+        #[cfg(windows)]
+        let root = PathBuf::from(std::env::var_os("APPDATA")?);
+        #[cfg(not(windows))]
+        let root = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))?;
+        if !root.is_absolute() {
+            return None;
+        }
+        let prefs = std::fs::read_to_string(root.join("lrc/personal-device.txt")).ok()?;
+        Self::matches(&grant.target_id, &prefs).then_some(Self(port))
+    }
+
+    fn matches(target: &str, prefs: &str) -> bool {
+        let mut lines = prefs.lines();
+        target.len() == 32
+            && target.bytes().all(|b| b.is_ascii_hexdigit())
+            && lines.next() == Some(target)
+            && lines.next() == Some("true")
+    }
+
+    /// Ok(None) is reserved for transport failures. An authentication error
+    /// or a user cancellation must not silently fall through to another route.
+    pub(crate) fn connect(
+        &self,
+        grant: &Grant,
+        stop: &AtomicBool,
+    ) -> Result<Option<Connected>, String> {
+        let (id, _) = validate(grant)?;
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, self.0.get()));
+        let until = Instant::now() + Duration::from_secs(grant.ttl_secs.min(6));
+        if stop.load(Ordering::Acquire) {
+            return Err(CANCELLED.into());
+        }
+        let link = TcpStream::connect_timeout(&addr, Duration::from_millis(500))
+            .and_then(Conn::from_tcp)
+            .and_then(link::from_tcp);
+        let Ok((writer, reader)) = link else {
+            return Ok(None);
+        };
+        if writer
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .is_err()
+        {
+            return Ok(None);
+        }
+        match handshake(writer, reader, id, &grant.secret, until, stop) {
+            Ok(connected) => Ok(Some(connected)),
+            Err(Failure::Transport) => Ok(None),
+            Err(Failure::Rejected(reason)) => Err(reason.into()),
+        }
+    }
+}
+
+pub(crate) fn web_path(path: &str) -> &str {
+    match path {
+        link::PATH_TCP => "local_tcp",
+        _ => path,
+    }
 }
 
 fn validate(grant: &Grant) -> Result<([u8; 16], SocketAddr), String> {
@@ -144,7 +216,8 @@ fn handshake(
     let route = match writer.path() {
         link::PATH_DIRECT_UDP => SessionRoute::DirectUdp,
         link::PATH_RELAY_UDP => SessionRoute::RelayUdp,
-        _ => return Err(Failure::Rejected("账号连接需要 UDP 链路")),
+        link::PATH_TCP => SessionRoute::Tcp,
+        _ => return Err(Failure::Rejected("未知的账号连接链路")),
     };
     let mut nonce_c = [0; 16];
     getrandom::getrandom(&mut nonce_c).map_err(|_| Failure::Rejected("无法生成会话随机数"))?;
@@ -189,7 +262,7 @@ fn handshake(
         writer,
         hello,
         auth: buf,
-        path: route.label().into(),
+        path: web_path(route.label()).into(),
     })
 }
 
@@ -215,6 +288,60 @@ mod tests {
             tunnel: None,
             ttl_secs: 8,
         }
+    }
+
+    #[test]
+    fn local_requires_exact_device_id_and_consent() {
+        let target = "f0".repeat(16);
+        let prefs = format!("{target}\ntrue\nfalse\nfalse\n");
+        assert!(LocalHost::matches(&target, &prefs));
+        assert!(!LocalHost::matches(&"ff".repeat(16), &prefs));
+        assert!(!LocalHost::matches(
+            &target,
+            &format!("{target}\nfalse\ntrue\ntrue")
+        ));
+        assert!(!LocalHost::matches("same-name", "same-name\ntrue\n"));
+        assert!(!LocalHost::matches(&target, &target));
+        assert_eq!(web_path(link::PATH_TCP), "local_tcp");
+        assert_eq!(web_path(link::PATH_DIRECT_UDP), "direct_udp");
+    }
+
+    #[test]
+    fn local_tcp_does_not_retry_a_bad_host_proof() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let host = LocalHost(NonZeroU16::new(port).unwrap());
+        let grant = grant("127.0.0.1:7801".parse().unwrap());
+        let stop = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let client = scope.spawn(|| host.connect(&grant, &stop));
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut socket = Conn::from_tcp(stream).unwrap();
+            let mut buf = Vec::new();
+            socket.recv(&mut buf).unwrap().unwrap();
+            let Message::SessionHello(hello, SessionRoute::Tcp) = Message::decode(&buf).unwrap()
+            else {
+                panic!("expected a managed loopback hello");
+            };
+            assert_eq!(hello.client_id, [0xab; 16]);
+            let server = ServerHello {
+                version: PROTO_VERSION_V1,
+                width: 800,
+                height: 600,
+                rotation: 0,
+                nonce_s: [9; 16],
+            };
+            socket.send(&Message::ServerHello(server).encode()).unwrap();
+            socket.send(&Message::HostProof([0; 32]).encode()).unwrap();
+            assert_eq!(
+                client.join().unwrap().err().unwrap(),
+                "目标设备身份验证失败"
+            );
+            assert!(socket.recv(&mut buf).unwrap().is_none());
+        });
     }
 
     #[test]

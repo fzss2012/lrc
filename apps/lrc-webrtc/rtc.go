@@ -5,7 +5,6 @@ import (
 	"io"
 	"log"
 	"net"
-	"net/url"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -46,8 +45,10 @@ func newConnection(stun string) (*webrtc.PeerConnection, error) {
 	// Never log SDP, candidate addresses or credentials from malformed offers.
 	s.LoggerFactory = &logging.DefaultLoggerFactory{Writer: io.Discard}
 	s.SetICEMulticastDNSMode(ice.MulticastDNSModeQueryOnly)
-	s.SetSTUNGatherTimeout(900 * time.Millisecond)
-	s.SetICETimeouts(3*time.Second, 3*time.Second, time.Second)
+	s.SetSTUNGatherTimeout(1500 * time.Millisecond)
+	// Keep connectivity checks running for the full negotiation budget.
+	s.SetICEMaxBindingRequests(26)
+	s.SetICETimeouts(4*time.Second, 4*time.Second, time.Second)
 	s.SetSCTPMaxMessageSize(chunkSize)
 	configureNetwork(&s, stun)
 	var cfg webrtc.Configuration
@@ -55,6 +56,24 @@ func newConnection(stun string) (*webrtc.PeerConnection, error) {
 		cfg.ICEServers = []webrtc.ICEServer{{URLs: []string{stun}}}
 	}
 	return webrtc.NewAPI(webrtc.WithSettingEngine(s)).NewPeerConnection(cfg)
+}
+
+// The first attempt lets this host send checks as soon as it has the offer.
+// On retry, give the browser the first opportunity to open its NAT mapping.
+// Only defer delivery of validated candidates, keeping the DTLS identity and
+// ICE credentials from the fresh offer unchanged.
+func splitCandidates(offer string) (string, []webrtc.ICECandidateInit) {
+	var kept []string
+	var candidates []webrtc.ICECandidateInit
+	for _, raw := range strings.Split(offer, "\n") {
+		line := strings.TrimSuffix(raw, "\r")
+		if strings.HasPrefix(line, "a=candidate:") {
+			candidates = append(candidates, webrtc.ICECandidateInit{Candidate: line[2:]})
+		} else if line != "a=end-of-candidates" {
+			kept = append(kept, line)
+		}
+	}
+	return strings.Join(kept, "\r\n"), candidates
 }
 
 func answer(ctx context.Context, pc *webrtc.PeerConnection, offer string) string {
@@ -76,7 +95,7 @@ func answer(ctx context.Context, pc *webrtc.PeerConnection, offer string) string
 	case <-ctx.Done():
 		return ""
 	case <-gathered:
-	case <-time.After(1100 * time.Millisecond):
+	case <-time.After(1700 * time.Millisecond):
 	}
 	if desc := pc.LocalDescription(); desc != nil && strings.Contains(desc.SDP, "a=candidate:") {
 		return desc.SDP
@@ -148,38 +167,80 @@ func (in *browserStream) listen(pc *webrtc.PeerConnection, cancel context.Cancel
 	return ready
 }
 
+func logTimeout(pc *webrtc.PeerConnection, retry bool) {
+	var sent, received, responses uint64
+	var pairs int
+	for _, stat := range pc.GetStats() {
+		if pair, ok := stat.(webrtc.ICECandidatePairStats); ok {
+			pairs++
+			sent += pair.RequestsSent
+			received += pair.RequestsReceived
+			responses += pair.ResponsesReceived
+		}
+	}
+	log.Printf("WebRTC timeout retry=%t ice=%s dtls=%s pairs=%d checks_sent=%d checks_received=%d responses=%d",
+		retry, pc.ICEConnectionState(), pc.SCTP().Transport().State(), pairs, sent, received, responses)
+}
+
 func (p *peer) serve(parent context.Context, r request) {
 	ctx, cancel := context.WithCancel(parent)
+	postAnswer := func(sdp string) error {
+		fields := r.fields()
+		fields.Set("answer", sdp)
+		_, err := p.post(parent, "rtcanswer", fields)
+		return err
+	}
 	pc, err := newConnection(p.STUN)
 	if err != nil {
 		cancel()
-		_, _ = p.post(parent, "rtcanswer", url.Values{"session": {r.Session}, "answer": {""}})
+		_ = postAnswer("")
 		return
 	}
 	defer pc.Close()
 	defer cancel()
 	input := &browserStream{ctx: ctx, packets: make(chan []byte, 64)}
 	ready := input.listen(pc, cancel)
-	sdpAnswer := answer(ctx, pc, r.Offer)
-	if _, err = p.post(parent, "rtcanswer", url.Values{"session": {r.Session}, "answer": {sdpAnswer}}); err != nil || sdpAnswer == "" {
+	offer := r.Offer
+	var delayed []webrtc.ICECandidateInit
+	if r.Retry {
+		if !validOffer(offer) {
+			_ = postAnswer("")
+			return
+		}
+		offer, delayed = splitCandidates(offer)
+	}
+	sdpAnswer := answer(ctx, pc, offer)
+	if err = postAnswer(sdpAnswer); err != nil || sdpAnswer == "" {
 		log.Print("WebRTC offer rejected or answer unavailable")
 		return
+	}
+	if r.Retry {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(350 * time.Millisecond):
+		}
+		for _, candidate := range delayed {
+			if err := pc.AddICECandidate(candidate); err != nil {
+				log.Print("WebRTC deferred candidate rejected")
+			}
+		}
 	}
 	var dc *webrtc.DataChannel
 	select {
 	case dc = <-ready:
 	case <-ctx.Done():
 		return
-	case <-time.After(5 * time.Second):
-		log.Print("WebRTC direct ICE/DTLS timed out")
+	case <-time.After(4100 * time.Millisecond):
+		logTimeout(pc, r.Retry)
 		return
 	}
 	pair, err := pc.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
 	if err != nil || pair == nil || pair.Local.Typ == webrtc.ICECandidateTypeRelay || pair.Remote.Typ == webrtc.ICECandidateTypeRelay {
 		return
 	}
-	log.Printf("WebRTC direct ICE %s / %s", pair.Local.Typ, pair.Remote.Typ)
-	secret, err := p.post(ctx, "rtcclaim", url.Values{"session": {r.Session}})
+	log.Printf("WebRTC direct ICE %s / %s retry=%t", pair.Local.Typ, pair.Remote.Typ, r.Retry)
+	secret, err := p.post(ctx, "rtcclaim", r.fields())
 	if err != nil || !hexString(secret, 64) || ctx.Err() != nil {
 		log.Print("WebRTC claim expired or cancelled")
 		return

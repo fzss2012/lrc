@@ -3,7 +3,7 @@ const CHUNK = 16 * 1024;
 const HIGH_WATER = 256 * 1024;
 const MAX_PENDING = 1024 * 1024;
 const GATHER_MS = 1200;
-const CONNECT_MS = 4500;
+const CHECK_MS = 4500;
 
 export function createDirect(stun, { onHello, onBytes, onFailure }) {
   if (typeof RTCPeerConnection !== "function" || typeof stun !== "string") return null;
@@ -20,7 +20,7 @@ export function createDirect(stun, { onHello, onBytes, onFailure }) {
   }
 
   let closed = false, welcomed = false;
-  let attempt, deadline, finishGathering, lossTimer;
+  let attempt, deadline, finishGathering, lossTimer, remoteSdp;
   let pendingBytes = 0;
   const pending = [];
 
@@ -37,10 +37,25 @@ export function createDirect(stun, { onHello, onBytes, onFailure }) {
     pc.close();
   }
 
-  function fail() {
+  // Only summarize candidate types. Do not put SDP, addresses or ICE credentials in the UI.
+  function failureReason() {
+    if (welcomed) return "";
+    if (pc.connectionState === "connected" && channel.readyState === "open") return "WebRTC 数据通道已打开，被控端未完成桌面认证。";
+    if (["connected", "completed"].includes(pc.iceConnectionState)) {
+      return "两端网络探测已互通，WebRTC 数据通道未能打开。";
+    }
+    if (!stun || !remoteSdp) return "";
+    const mapped = sdp => /^a=candidate:.*\btyp\s+srflx\b/im.test(sdp || "");
+    if (!mapped(pc.localDescription?.sdp)) return "已收到 WebRTC 应答，浏览器未取得 STUN 公网候选。请检查浏览器的 UDP 和 VPN 分流。";
+    if (!mapped(remoteSdp)) return "已收到 WebRTC 应答，被控端未取得 STUN 公网候选。请检查被控端的 UDP 出口。";
+    return "双方均取得 STUN 公网候选，ICE 未能连通。请检查两端 NAT、防火墙和 VPN 分流。";
+  }
+
+  function fail(retry = false) {
     if (closed) return;
+    const reason = failureReason();
     close();
-    onFailure(attempt);
+    onFailure(attempt, reason, retry === true);
   }
 
   function offer() {
@@ -52,7 +67,9 @@ export function createDirect(stun, { onHello, onBytes, onFailure }) {
         const sdp = !closed && pc.localDescription?.sdp;
         resolve(sdp && sdp.length <= 12 * 1024 ? sdp : undefined);
       };
-      deadline = setTimeout(finishGathering, GATHER_MS);
+      // Mobile networks may need a STUN retransmission. Complete immediately
+      // when gathering finishes, keeping the short LAN-only deadline.
+      deadline = setTimeout(finishGathering, stun ? 2400 : GATHER_MS);
       pc.onicegatheringstatechange = () => {
         if (pc.iceGatheringState === "complete") finishGathering?.();
       };
@@ -67,7 +84,15 @@ export function createDirect(stun, { onHello, onBytes, onFailure }) {
   async function accept(id, answer) {
     if (closed || attempt) return;
     attempt = id;
-    deadline = setTimeout(fail, CONNECT_MS);
+    deadline = setTimeout(() => {
+      // A connected ICE path may still be authenticating the managed desktop.
+      // Never launch a competing attempt once connectivity has been established.
+      if (["connected", "completed"].includes(pc.iceConnectionState) || pc.connectionState === "connected") {
+        deadline = setTimeout(fail, 1700);
+      } else {
+        fail(!!remoteSdp);
+      }
+    }, CHECK_MS);
     pc.onconnectionstatechange = pc.oniceconnectionstatechange = () => {
       if (pc.connectionState === "failed" || pc.iceConnectionState === "failed") fail();
       if (!welcomed || closed) return;
@@ -103,6 +128,7 @@ export function createDirect(stun, { onHello, onBytes, onFailure }) {
     if (typeof answer !== "string" || !answer || /^a=candidate:.*\btyp\s+relay\b/im.test(answer)) return fail();
     try {
       await pc.setRemoteDescription({ type: "answer", sdp: answer });
+      remoteSdp = answer;
     } catch {
       fail();
     }

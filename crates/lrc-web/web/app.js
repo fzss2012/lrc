@@ -155,7 +155,7 @@ const MAX_JPEG_DECODES = 8;
 const RELAY_FPS = [8, 12, 16, 20];
 
 const connection = createConnection();
-let rtcStun, direct;
+let rtcStun, direct, rtcRetry = false;
 const local = { password: "", reconnectAttempt: 0, nonceC: null };
 const state = {
   phase: "idle", // idle | login | devices | connecting | handshake | connected | disconnecting | reconnecting | error
@@ -382,10 +382,12 @@ function startRateControl() {
   state.rate = { fps, since: Date.now(), pendingPing: null, good: 0, bad: 0 };
   state.stats.rtt = null;
   els.statsPath.textContent = {
+    local_tcp: "网关本机 TCP",
     webrtc: "WebRTC 浏览器直连", direct_udp: "网关 UDP 直连", relay_udp: "UDP 中继", tcp: "本机 TCP",
   }[path];
   const reason = state.accountSession?.directReason || "";
   els.statsPath.title = {
+    local_tcp: reason + "网关与被控端在同一台电脑。画面和输入通过网页连接转发到本机，无需 UDP 中继。",
     webrtc: "画面和输入在浏览器与被控电脑之间直接传输。网关只处理账号和信令。",
     direct_udp: reason + "网关已通过 UDP 直连被控电脑。",
     relay_udp: reason + "网关也未能维持 UDP 直连，正在使用中继。",
@@ -1560,7 +1562,7 @@ function showDevices(message = "", error = false) {
   renderDevices();
 }
 
-async function connectAccountDevice(id) {
+function connectAccountDevice(id) {
   if (state.phase !== "devices") return;
   const session = state.accountSession;
   const device = session.devices.find(item => item.id === id);
@@ -1576,6 +1578,11 @@ async function connectAccountDevice(id) {
   setStatus("连接中", "connecting");
   updateStatsUI();
   showOverlay("正在建立连接", `正在连接 ${els.sessionTitle.textContent}…`, { spinner: true });
+  startDirect(session);
+}
+
+async function startDirect(session, previousAttempt = null) {
+  const retry = previousAttempt !== null;
   const rtc = createDirect(rtcStun, {
     onHello(hello, attempt) {
       if (direct === rtc && state.phase === "connecting" && beginDesktop(hello)) {
@@ -1586,20 +1593,27 @@ async function connectAccountDevice(id) {
       if (direct !== rtc || session.path !== "webrtc") return;
       try { state.parser.feed(bytes); } catch (error) { handleProtocolError(error); }
     },
-    onFailure(attempt) {
+    onFailure(attempt, reason, checkTimedOut) {
       // send() 也可能同步失败。等待当前消息处理完，尤其是主动断开时的按键释放。
       queueMicrotask(() => {
         if (direct !== rtc) return;
+        if (reason) session.directReason = reason;
+        if (!retry && rtcRetry && checkTimedOut && state.phase === "connecting") {
+          closeDirect();
+          startDirect(session, attempt);
+          return;
+        }
         fallbackToGateway();
         sendAccount({ type: "rtcfailed", attempt });
       });
     },
   });
-  const command = { type: "connect", target: id };
+  const command = retry ? { type: "rtcretry", attempt: previousAttempt }
+    : { type: "connect", target: session.target.id };
   if (rtc) {
     direct = rtc;
-    session.directReason = "未收到 WebRTC 应答，请检查被控端的 lrc-webrtc 助手和信令连接。";
-    showOverlay("正在尝试浏览器直连", els.sessionTitle.textContent, { spinner: true });
+    if (!retry) session.directReason = "未收到 WebRTC 应答，请检查被控端的 lrc-webrtc 助手和信令连接。";
+    showOverlay(retry ? "正在由浏览器先发起网络探测" : "正在尝试浏览器直连", els.sessionTitle.textContent, { spinner: true });
     const offer = await rtc.offer();
     if (direct !== rtc) return;
     if (offer) command.offer = offer;
@@ -1608,6 +1622,11 @@ async function connectAccountDevice(id) {
       closeDirect();
       showOverlay("正在通过网关连接", els.sessionTitle.textContent, { spinner: true });
     }
+  }
+  if (retry && !command.offer) {
+    fallbackToGateway();
+    sendAccount({ type: "rtcfailed", attempt: previousAttempt });
+    return;
   }
   session.requested = true;
   if (!sendAccount(command)) return;
@@ -1680,12 +1699,12 @@ function accountMessage(message) {
       break;
     case "connected":
       if (state.phase !== "connecting" || !session.requested) return;
-      if (!["direct_udp", "relay_udp"].includes(message.path)) throw new Error("未知网关链路");
+      if (!["local_tcp", "direct_udp", "relay_udp"].includes(message.path)) throw new Error("未知网关链路");
       closeDirect();
       beginDesktop(message);
       break;
     case "path":
-      if (session.path === "webrtc") return;
+      if (session.path === "webrtc" || session.path === "local_tcp") return;
       if (state.phase !== "connected" && state.phase !== "handshake") return;
       if (!["direct_udp", "relay_udp"].includes(message.path) || message.path === session.path) return;
       session.path = message.path;
@@ -1748,6 +1767,7 @@ async function loadInfo() {
     if (info.version) els.versionLabel.textContent = `v${info.version}`;
     if (info.accountEnabled === true && (globalThis.isSecureContext || location.protocol === "https:")) {
       rtcStun = info.rtcStun;
+      rtcRetry = info.rtcRetry === true;
       if (typeof rtcStun === "string" && typeof RTCPeerConnection === "function") {
         els.accountHint.textContent = "账号密码将经此网关提交，请仅信任自己的网关。浏览器会优先直连，被控端可见你的网络地址。";
       }

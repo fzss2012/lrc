@@ -45,6 +45,13 @@ const [url, mode] = process.argv.slice(2);
       };
       if (mode === "broken") {
         RTCPeerConnection.prototype.setRemoteDescription = () => Promise.reject(new Error("test failure"));
+      } else if (mode === "local_timeout" || mode === "retry") {
+        // Leave ICE unconnected on the first attempt, or on both attempts.
+        const apply = RTCPeerConnection.prototype.setRemoteDescription;
+        RTCPeerConnection.prototype.setRemoteDescription = function(...args) {
+          if (mode === "local_timeout" || window.counts.attempts === 1) return Promise.resolve();
+          return apply.apply(this, args);
+        };
       }
     }, mode);
     await page.goto(url);
@@ -56,24 +63,29 @@ const [url, mode] = process.argv.slice(2);
       const s = window.__lrcWeb.snapshot();
       return s.phase === "connected" && s.path === expected && s.stats.frames > 0 && s.stats.rtt !== null;
     }, path, { timeout: 16000 });
-    await waitFor(({direct:"webrtc", drop:"webrtc", broken:"direct_udp", legacy:"relay_udp"})[mode]);
+    await waitFor(({direct:"webrtc", retry:"webrtc", drop:"webrtc", local_drop:"webrtc", local_timeout:"local_tcp",
+      broken:"direct_udp", legacy:"relay_udp"})[mode]);
     if (mode === "direct") {
       // Stay idle across account refresh and the helper's 12s read deadline.
       await page.waitForTimeout(13500);
       await waitFor("webrtc");
     }
     const counts = await page.evaluate(() => window.counts);
-    assert.equal(counts.attempts, 1);
+    assert.equal(counts.attempts, ["retry", "local_timeout"].includes(mode) ? 2 : 1);
     if (stun) assert.ok(counts.candidates.includes("srflx"), JSON.stringify(counts.candidates));
-    if (["direct", "drop"].includes(mode)) {
+    if (["direct", "retry", "drop", "local_drop"].includes(mode)) {
       assert.equal(counts.wsBytes, 0);
       assert.ok(counts.rtcBytes > 0);
     } else {
       assert.ok(counts.wsBytes > 0);
     }
-    if (mode === "drop") {
+    if (mode === "drop" || mode === "local_drop") {
       await page.evaluate(() => window.dropDirect());
-      await waitFor("direct_udp");
+      await waitFor(mode === "local_drop" ? "local_tcp" : "direct_udp");
+    }
+    if (mode.startsWith("local_")) {
+      assert.equal(await page.textContent("#statsPath"), "网关本机 TCP");
+      assert.ok(await page.evaluate(() => window.counts.wsBytes > 0));
     }
     const getPixel = () => page.evaluate(() => Array.from(document.querySelector("#screen")
       .getContext("2d").getImageData(25, 25, 1, 1).data).slice(0, 3));

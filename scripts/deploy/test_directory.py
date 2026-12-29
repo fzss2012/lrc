@@ -190,6 +190,120 @@ class DirectoryTests(unittest.TestCase):
         with self.directory.connection() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM rtc").fetchone()[0], 0)
 
+    def test_rtc_retry_is_once_and_rejects_late_first_answer_and_claim(self):
+        web = self.web_login(1)
+        grant = self.negotiate(web)
+        sid = grant[0]
+        with self.assertRaises(Refusal):
+            self.act(1, "rtcclaim", session=sid, retry="1")
+        self.now += RTC_WINDOW - 1
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            waiting = self.rtc_waiter(pool)
+            reply = pool.submit(self.act, web, "rtcoffer", session=sid, offer="second", retry="1")
+            self.assertEqual(json.loads(waiting.result(2)), {"session": sid, "offer": "second", "retry": True})
+            with self.assertRaises(Refusal):
+                self.act(1, "rtcanswer", session=sid, answer="late")
+            with self.assertRaises(Refusal):
+                self.act(1, "rtcclaim", session=sid)
+            with self.assertRaises(Refusal):
+                self.act(web, "rtcoffer", session=sid, offer="third", retry="1")
+            self.act(1, "rtcanswer", session=sid, answer="second-answer", retry="1")
+            self.assertEqual(reply.result(2), "second-answer")
+        self.now += 2  # The first negotiation expired. The original grant did not.
+        with self.assertRaises(Refusal):
+            self.act(1, "rtcclaim", session=sid)
+        with self.assertRaises(Refusal):
+            self.act(web, "rtcoffer", session=sid, offer="third", retry="1")
+        self.assertEqual(self.act(1, "rtcclaim", session=sid, retry="1"), grant[1])
+        with self.assertRaises(Refusal):
+            self.act(1, "rtcclaim", session=sid, retry="1")
+        incoming = fields(self.act(1, "incoming", session=sid))
+        self.assertEqual(incoming[:-1], grant[:-1])
+        self.assertEqual(int(incoming[-1]), int(grant[-1]) - RTC_WINDOW - 1)
+        self.act(1, "active", session=sid, path="tcp")
+        self.assertIn(["session", sid, *grant[2:4], "active", "webrtc"],
+                      self.beat(1, active_session=sid, active_path="tcp"))
+
+    def test_rtc_retry_requires_unclaimed_unexpired_first_answer(self):
+        web = self.web_login(1)
+        for state in ("unanswered", "claimed", "issued", "expired", "fallback"):
+            grant = self.allocate(web) if state == "unanswered" else self.negotiate(web)
+            sid = grant[0]
+            if state == "claimed":
+                self.act(1, "rtcclaim", session=sid)
+            elif state == "issued":
+                self.act(1, "incoming", session=sid)
+            elif state == "expired":
+                self.now += RTC_WINDOW
+            elif state == "fallback":
+                self.act(web, "rtcfallback", session=sid)
+            with self.assertRaises(Refusal, msg=state):
+                self.act(web, "rtcoffer", session=sid, offer="second", retry="1")
+            self.act(web, "end", session=sid)
+
+    def test_rtc_retry_declined_still_allows_gateway(self):
+        web = self.web_login(1)
+        sid = self.negotiate(web)[0]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            waiting = self.rtc_waiter(pool)
+            reply = pool.submit(self.act, web, "rtcoffer", session=sid, offer="second", retry="1")
+            self.assertTrue(json.loads(waiting.result(2))["retry"])
+            self.act(1, "rtcanswer", session=sid, answer="", retry="1")
+            self.assertEqual(reply.result(2), "")
+        self.assertEqual(self.act(web, "rtcfallback", session=sid, local="1"), "local_tcp")
+        self.act(1, "incoming", session=sid)
+        self.act(1, "active", session=sid, path="tcp")
+
+    def test_local_fallback_needs_fresh_target_admission_after_webrtc(self):
+        web = self.web_login(1)
+        grant = self.negotiate(web)
+        sid = grant[0]
+        self.act(1, "rtcclaim", session=sid)
+        self.act(1, "incoming", session=sid)
+        self.act(1, "active", session=sid, path="tcp")
+        self.assertEqual(self.act(web, "rtcfallback", session=sid, local="1"), "draining")
+        self.act(1, "disconnected", session=sid)
+        self.assertEqual(self.act(web, "rtcfallback", session=sid, local="1"), "local_tcp")
+        with self.assertRaises(Refusal):
+            self.act(1, "active", session=sid, path="tcp")
+        with self.assertRaises(Refusal):
+            self.act(2, "incoming", session=sid)
+        self.act(1, "incoming", session=sid)
+        with self.assertRaises(Refusal):
+            self.act(1, "active", session=sid, path="webrtc")
+        self.act(1, "active", session=sid, path="tcp")
+        self.reopen()
+        self.assertIn(["session", sid, *grant[2:4], "active", "tcp"],
+                      self.beat(1, active_session=sid, active_path="tcp"))
+        self.act(web, "end", session=sid)
+        with self.assertRaises(Refusal):
+            self.act(web, "rtcfallback", session=sid, local="1")
+
+    def test_local_fallback_without_rtc_and_failed_local_retry(self):
+        web = self.web_login(1)
+        grant = self.allocate(web)
+        sid = grant[0]
+        with self.assertRaises(Refusal):
+            self.act(1, "rtcfallback", session=sid, local="1")
+        with self.assertRaises(Refusal):
+            self.act(web, "rtcfallback", session=sid, local="127.0.0.1:80")
+        self.assertEqual(self.act(web, "rtcfallback", session=sid, local="1"), "local_tcp")
+        with self.assertRaises(Refusal):
+            self.act(1, "rtcclaim", session=sid)
+        with self.assertRaises(Refusal):
+            self.act(1, "active", session=sid, path="tcp")
+        self.act(1, "incoming", session=sid)
+        self.assertEqual(self.act(web, "rtcfallback", session=sid), "")
+        with self.assertRaises(Refusal):
+            self.act(1, "active", session=sid, path="tcp")
+        self.act(1, "incoming", session=sid)
+        self.act(1, "active", session=sid, path="direct_udp")
+        self.assertIn(["session", sid, *grant[2:4], "active", "direct_udp"],
+                      self.beat(1, active_session=sid, active_path="direct_udp"))
+        self.beat(1, allow="0")
+        with self.assertRaises(Refusal):
+            self.act(web, "rtcfallback", session=sid, local="1")
+
     def test_rtc_unsupported_timeout_and_fallback_keep_udp_available(self):
         web = self.web_login(1)
         sid = self.allocate(web)[0]

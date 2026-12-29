@@ -649,7 +649,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
 const answer = { type: "rtcanswer", attempt: "1", answer: "v=0\r\n" };
 const directHello = JSON.stringify({ ...connected, path: "webrtc" });
 
-async function rtcPage(t, { stun = "stun:example.test:7801", gathering = "complete" } = {}) {
+async function rtcPage(t, { stun = "stun:example.test:7801", gathering = "complete", retry = false } = {}) {
   const peers = [];
   const previous = Object.getOwnPropertyDescriptor(globalThis, "RTCPeerConnection");
   t.after(() => {
@@ -679,7 +679,7 @@ async function rtcPage(t, { stun = "stun:example.test:7801", gathering = "comple
     async setRemoteDescription(remote) { this.remote = remote; }
     close() { this.closed = true; }
   };
-  await page({ accountEnabled: true, rtcStun: stun });
+  await page({ accountEnabled: true, rtcStun: stun, rtcRetry: retry });
   const ws = login();
   t.after(() => ws.close());
   ws.reply({ type: "devices", devices });
@@ -767,6 +767,51 @@ test("ICE 收集超时沿用局域网候选，取消或切换后不发送过期�
   ws.close();
   assert.equal(peers[1].closed, true);
   assert.equal(snapshot().phase, "idle");
+});
+
+test("ICE 未连通只换一次探测顺序，两次失败后显示网关本机 TCP", async t => {
+  const { peers, ws } = await rtcPage(t, { retry: true });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  deviceButton(0).emit("click");
+  await flush();
+  for (const attempt of ["1", "2"]) {
+    ws.reply({ ...answer, attempt });
+    await flush();
+    const peer = peers.at(-1);
+    t.mock.timers.tick(4500);
+    await flush();
+    assert.equal(peer.closed, true);
+    if (attempt === "1") {
+      assert.deepEqual(ws.sent.at(-1), { type: "rtcretry", attempt, offer: "v=0\r\n" });
+      assert.equal(peers.length, 2);
+    }
+  }
+  assert.deepEqual(ws.sent.at(-1), { type: "rtcfailed", attempt: "2" });
+  assert.equal(ws.sent.filter(msg => msg.type === "connect").length, 1);
+  assert.equal(peers.length, 2);
+  ws.reply({ type: "fallback" });
+  ws.reply({ ...connected, path: "local_tcp" });
+  ws.binary(MSG.AUTH_RESULT, 1, 0);
+  assert.equal(snapshot().path, "local_tcp");
+  assert.equal($("statsPath").textContent, "网关本机 TCP");
+  assert.match($("statsPath").title, /浏览器未取得 STUN 公网候选/);
+});
+
+test("ICE 已连通后只等待桌面认证，不启动第二次协商", async t => {
+  const { peers, ws } = await rtcPage(t, { retry: true });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  deviceButton(0).emit("click");
+  await flush();
+  ws.reply(answer);
+  await flush();
+  peers[0].iceConnectionState = "completed";
+  t.mock.timers.tick(4500);
+  await flush();
+  assert.equal(ws.sent.at(-1).type, "connect");
+  t.mock.timers.tick(1700);
+  await flush();
+  assert.deepEqual(ws.sent.at(-1), { type: "rtcfailed", attempt: "1" });
+  assert.equal(peers.length, 1);
 });
 
 test("直连超时、通道中断和中继候选均只请求一次回退，不重复申请会话", async t => {
