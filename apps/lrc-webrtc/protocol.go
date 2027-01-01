@@ -137,16 +137,41 @@ func control(data []byte) bool {
 	return false
 }
 
-func forwardControls(host net.Conn, fromBrowser io.Reader) {
-	for {
-		data, err := readFrame(fromBrowser, maxControl)
-		if err != nil || !control(data) {
+// Only this goroutine writes to the authenticated TCP stream. Wait for
+// native ICE liveness between complete frames, never inside a split control.
+func forwardControls(host net.Conn, in *browserStream, ticks <-chan time.Time, live func() bool) {
+	var lastPing time.Time
+	for in.authenticated.Load() && in.ctx.Err() == nil {
+		var data []byte
+		if len(in.current) == 0 {
+			select {
+			case <-in.ctx.Done():
+				return
+			case in.current = <-in.packets:
+			case <-ticks:
+				if !live() || time.Since(lastPing) < 2*time.Second {
+					continue
+				}
+				// Background tabs may suspend JS timers. A zero timestamp
+				// excludes this Pong from browser RTT, but its bytes still
+				// reach the browser for cumulative video acknowledgments.
+				data = []byte{0x40, 0, 0, 0, 0, 0, 0, 0, 0}
+			}
+		}
+		if data == nil {
+			var err error
+			data, err = readFrame(in, maxControl)
+			if err != nil || !control(data) {
+				return
+			}
+			if data[0] == 0x40 {
+				lastPing = time.Now()
+			}
+		}
+		if in.ctx.Err() != nil || host.SetWriteDeadline(time.Now().Add(4*time.Second)) != nil {
 			return
 		}
-		if host.SetWriteDeadline(time.Now().Add(4*time.Second)) != nil {
-			return
-		}
-		if _, err = host.Write(frame(data)); err != nil {
+		if _, err := host.Write(frame(data)); err != nil {
 			return
 		}
 	}

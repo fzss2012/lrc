@@ -189,6 +189,27 @@ func logTimeout(pc *webrtc.PeerConnection, retry bool) {
 		retry, pc.ICEConnectionState(), pc.SCTP().Transport().State(), pairs, sent, received, responses)
 }
 
+// The selected-pair report provides a cumulative STUN response count, not
+// the last response time. Require a new response on the same pair since a
+// recent sample. A stale "connected" state alone must not keep a host busy.
+func freshICE(previous, current webrtc.ICECandidatePairStats, now time.Time) bool {
+	age := now.Sub(previous.Timestamp.Time())
+	return previous.ID != "" && previous.ID == current.ID &&
+		current.ResponsesReceived > previous.ResponsesReceived && age >= 0 && age <= 3*time.Second
+}
+
+func iceProbe(pc *webrtc.PeerConnection, dc *webrtc.DataChannel) func() bool {
+	ice := pc.SCTP().Transport().ICETransport()
+	last, _ := ice.GetSelectedCandidatePairStats()
+	return func() bool {
+		previous := last
+		var ok bool
+		last, ok = ice.GetSelectedCandidatePairStats()
+		return ok && pc.ConnectionState() == webrtc.PeerConnectionStateConnected &&
+			dc.ReadyState() == webrtc.DataChannelStateOpen && freshICE(previous, last, time.Now())
+	}
+}
+
 func (p *peer) serve(parent context.Context, r request) {
 	ctx, cancel := context.WithCancel(parent)
 	postAnswer := func(sdp string) error {
@@ -289,7 +310,9 @@ func (p *peer) serve(parent context.Context, r request) {
 	log.Print("WebRTC managed session connected")
 	go func() {
 		defer cancel()
-		forwardControls(host, input)
+		tick := time.NewTicker(2 * time.Second)
+		defer tick.Stop()
+		forwardControls(host, input, tick.C, iceProbe(pc, dc))
 	}()
 	sendDesktop(ctx, dc, host)
 	log.Print("WebRTC managed session ended")
@@ -308,7 +331,7 @@ func sendDesktop(ctx context.Context, dc *webrtc.DataChannel, host net.Conn) {
 	})
 	buf := make([]byte, chunkSize)
 	for ctx.Err() == nil {
-		// v1 sends pings every second even when the picture is static.
+		// On a static desktop the host replies to controller pings.
 		if host.SetReadDeadline(time.Now().Add(12*time.Second)) != nil {
 			return
 		}

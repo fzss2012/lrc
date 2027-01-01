@@ -27,11 +27,83 @@ func TestControllerWireLimits(t *testing.T) {
 	full := frame([]byte{0x30})
 	go func() {
 		defer host.Close()
-		forwardControls(host, bytes.NewReader(bytes.Join([][]byte{full, frame([]byte{1}), full}, nil)))
+		input := &browserStream{ctx: context.Background(), current: bytes.Join([][]byte{full, frame([]byte{1}), full}, nil)}
+		input.authenticated.Store(true)
+		forwardControls(host, input, nil, nil)
 	}()
 	forwarded, err := io.ReadAll(reader)
 	if err != nil || !bytes.Equal(forwarded, full) {
 		t.Fatal("unexpected data after rejected frame")
+	}
+}
+
+func TestFreshICERequiresNewResponseOnSamePair(t *testing.T) {
+	now := time.Now()
+	previous := webrtc.ICECandidatePairStats{
+		ID: "selected", Timestamp: webrtc.StatsTimestamp(now.Add(-2 * time.Second).UnixMilli()),
+		ResponsesReceived: 5,
+	}
+	current := previous
+	current.RequestsSent++
+	if freshICE(previous, current, now) {
+		t.Fatal("outgoing checks alone must not keep a session alive")
+	}
+	current.ResponsesReceived++
+	if !freshICE(previous, current, now) {
+		t.Fatal("new ICE response ignored")
+	}
+	if freshICE(previous, current, now.Add(2*time.Second)) {
+		t.Fatal("response since a stale sample accepted")
+	}
+	current.ID = "different"
+	if freshICE(previous, current, now) {
+		t.Fatal("response on another candidate pair accepted")
+	}
+}
+
+func TestHeartbeatOnlyBetweenAuthenticatedControls(t *testing.T) {
+	for _, name := range []string{"unauthenticated", "idle", "browser-pinging"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			host, reader := net.Pipe()
+			defer reader.Close()
+			reader.SetReadDeadline(time.Now().Add(time.Second))
+			control := frame([]byte{0x30})
+			if name == "browser-pinging" {
+				control = frame([]byte{0x40, 1, 2, 3, 4, 5, 6, 7, 8})
+			}
+			// A tick is already due while the frame header is incomplete.
+			in := &browserStream{ctx: ctx, current: control[:2], packets: make(chan []byte, 1)}
+			in.packets <- control[2:]
+			in.authenticated.Store(name != "unauthenticated")
+			ticks := make(chan time.Time, 3)
+			for range cap(ticks) {
+				ticks <- time.Now()
+			}
+			go func() {
+				defer host.Close()
+				var samples int
+				forwardControls(host, in, ticks, func() bool {
+					samples++
+					if samples == 3 {
+						cancel() // Cancellation during the sample must prevent a write.
+					}
+					return samples != 1
+				})
+			}()
+			got, err := io.ReadAll(reader)
+			want := control
+			switch name {
+			case "unauthenticated":
+				want = nil
+			case "idle":
+				want = append(want, frame([]byte{0x40, 0, 0, 0, 0, 0, 0, 0, 0})...)
+			}
+			if err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("unexpected control stream %x, err=%v", got, err)
+			}
+		})
 	}
 }
 
@@ -222,6 +294,21 @@ func exercise(t *testing.T, allowed, retry bool) {
 	}
 	if !bytes.Equal(next().Data, frame([]byte{4, 1, 0})) {
 		t.Fatal("auth response")
+	}
+	if !retry {
+		// No JS traffic on an otherwise live connection. The native
+		// browser peer still answers Pion's consent checks.
+		ping, err := readFrame(host, 9)
+		if err != nil || !bytes.Equal(ping, []byte{0x40, 0, 0, 0, 0, 0, 0, 0, 0}) {
+			t.Fatal("missing heartbeat for idle browser")
+		}
+		ping[0] = 0x41
+		if _, err := host.Write(frame(ping)); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(next().Data, frame(ping)) {
+			t.Fatal("heartbeat Pong omitted from browser byte stream")
+		}
 	}
 	clipboard := make([]byte, 70006)
 	clipboard[0] = 0x37
