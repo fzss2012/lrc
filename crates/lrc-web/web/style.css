@@ -164,7 +164,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   gap: 8px;
 }
 
-#loginForm input {
+#loginForm input:not([type="checkbox"]) {
   min-width: 0;
   height: 44px;
   padding: 0 14px;
@@ -176,6 +176,27 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 }
 
 .password-row input { flex: 1; }
+
+#rememberOptions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+
+#rememberOptions label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  min-height: var(--hit, 32px);
+}
+
+#rememberLogin { margin: 0; width: 17px; height: 17px; accent-color: var(--accent); }
+#forgetAccount { padding: 0; color: var(--accent); border: 0; background: none; font-size: 13px; }
+#forgetAccount:hover { text-decoration: underline; }
+#rememberNote { flex-basis: 100%; margin: 0; color: var(--muted); font-size: 12px; line-height: 1.6; }
 
 #loginForm input::placeholder {
   color: #64748b;
@@ -659,7 +680,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 }
 #app[data-device="tablet"] { --hit: 46px; --control-font: 15px; }
 #app[data-device="mr"] { --hit: 52px; --control-font: 16px; }
-#app:not([data-device="desktop"]) :is(button, .toolbar-select, #deviceMode, #loginForm input) {
+#app:not([data-device="desktop"]) :is(button, .toolbar-select, #deviceMode, #loginForm input:not([type="checkbox"])) {
   min-height: var(--hit);
   font-size: var(--control-font);
   touch-action: manipulation;

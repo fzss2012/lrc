@@ -145,6 +145,41 @@ const [url, mode] = process.argv.slice(2);
       await waitPixel(mode === "legacy" ? 21 : 187);
       console.log("manual refresh OK");
     }
+    const idleSeconds = Number(process.env.LRC_TEST_IDLE_SECONDS || 0);
+    if (idleSeconds > 0) {
+      // A background tab can stop executing JS entirely. Keep the native
+      // browser networking stack running and verify the same desktop survives.
+      const cdp = await page.context().newCDPSession(page);
+      await cdp.send("Debugger.enable");
+      const visible = await snapshot();
+      await page.evaluate(() => {
+        Object.defineProperty(document, "hidden", { configurable: true, value: true });
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      const paused = new Promise(resolve => cdp.once("Debugger.paused", resolve));
+      await cdp.send("Debugger.pause");
+      await paused;
+      console.log("suspended JS", mode);
+      try {
+        await new Promise(resolve => setTimeout(resolve, idleSeconds * 1000));
+      } finally {
+        await cdp.send("Debugger.resume");
+        await cdp.detach();
+      }
+      await page.evaluate(() => {
+        delete document.hidden;
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await page.waitForFunction(n => window.__lrcWeb.snapshot().stats.fullFrames > n,
+        visible.stats.fullFrames, { timeout: 5000 });
+      const resumed = await snapshot();
+      assert.equal(resumed.path, visible.path);
+      assert.equal(resumed.phase, "connected");
+      assert.equal(resumed.targetFps, visible.targetFps);
+      await click();
+      await waitPixel(mode === "legacy" ? 187 : 21);
+      console.log("resumed", resumed.path, idleSeconds, "seconds, input OK");
+    }
     console.log(mode, counts, "pixel", r,g,b, "pointer", x,y, "frames", after.stats.frames);
     await page.click("#disconnectBtn");
     await page.waitForSelector("#devicesView", { state: "visible" });

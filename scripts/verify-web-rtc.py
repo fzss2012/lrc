@@ -3,7 +3,8 @@
 Run from the workspace root with the release binaries in target/release (including
 lrc-webrtc). Requires Playwright for Node, Chrome, openssl, Xvfb, Tk and xdotool.
 Optionally set LRC_TEST_STUN=stun:IPv4:port to check a real STUN server and
-the helper's signaling interface. Accounts and desktop stay local.
+the helper's signaling interface. Set LRC_TEST_IDLE_SECONDS=65 to suspend
+browser JS across host and gateway timeouts. Accounts and desktop stay local.
 """
 import contextlib
 import json
@@ -105,13 +106,17 @@ def exercise(mode, temp, stack):
     done = threading.Event()
 
     def supervise():
+        active = {}
         for line in host.stdout:
             if done.is_set():
                 return
             args = line.split()
             try:
                 if args == ["ready"]:
-                    directory.dispatch("heartbeat", dict(token=token, allow="1", ready="1"))
+                    # The relay periodically re-registers even while a TCP
+                    # desktop is active. Report that desktop like the panel
+                    # does, or the directory starts the recovery countdown.
+                    directory.dispatch("heartbeat", dict(token=token, allow="1", ready="1", **active))
                     ready.set()
                 elif args[:1] == ["lookup"]:
                     grant = directory.dispatch("incoming", dict(token=token, session=args[1]))
@@ -120,9 +125,11 @@ def exercise(mode, temp, stack):
                     host.stdin.flush()
                 elif args[:1] == ["connected"]:
                     directory.dispatch("active", dict(token=token, session=args[1], path=args[2]))
+                    active = dict(active_session=args[1], active_path=args[2])
                     with directory.connection() as db:
                         connected.append(db.execute("SELECT id,path FROM session").fetchone())
                 elif args[:1] == ["disconnected"]:
+                    active = {}
                     directory.dispatch("disconnected", dict(token=token, session=args[1]))
             except Refusal as exc:
                 if exc.status != 410:
@@ -142,7 +149,7 @@ def exercise(mode, temp, stack):
         with directory.rtc.changed:
             assert directory.rtc.changed.wait_for(lambda: bool(directory.rtc.polls), 6), "missing rtcwait"
     subprocess.run(["node", ROOT / "scripts/verify-web-rtc.cjs", "http://" + web, mode],
-                   input=password, text=True, check=True, timeout=50,
+                   input=password, text=True, check=True, timeout=50 + int(os.environ.get("LRC_TEST_IDLE_SECONDS", "0")),
                    env=dict(os.environ, DISPLAY=env["DISPLAY"], HOME=str(temp)))
     paths = [r["path"] for r in connected]
     assert paths == {"direct": ["webrtc"], "broken": ["direct_udp"], "drop": ["webrtc", "direct_udp"],

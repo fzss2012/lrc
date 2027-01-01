@@ -33,6 +33,10 @@ const els = {
   account: $("account"),
   accountLabel: $("accountLabel"),
   accountHint: $("accountHint"),
+  rememberOptions: $("rememberOptions"),
+  rememberLogin: $("rememberLogin"),
+  forgetAccount: $("forgetAccount"),
+  rememberNote: $("rememberNote"),
   localHints: $("localHints"),
   passwordLabel: $("passwordLabel"),
   devicesView: $("devicesView"),
@@ -215,6 +219,7 @@ function setConnecting(connecting) {
   els.connectBtn.disabled = connecting;
   els.accountMode.disabled = els.localMode.disabled = connecting;
   els.account.disabled = !state.accountMode || connecting;
+  els.rememberLogin.disabled = els.forgetAccount.disabled = !state.accountMode || connecting;
   els.password.disabled = connecting;
   els.togglePassword.disabled = connecting;
   els.connectBtn.textContent = state.accountMode
@@ -381,7 +386,7 @@ function updateStatsUI() {
 function startRateControl() {
   const path = state.accountSession?.path || "tcp";
   const fps = path === "relay_udp" ? RELAY_FPS.at(-1) : CLIENT_CAPS.maxFps;
-  state.rate = { fps, since: Date.now(), pendingPing: null, good: 0, bad: 0 };
+  state.rate = { fps, background: !!document.hidden, since: Date.now(), pendingPing: null, lastPing: 0, good: 0, bad: 0 };
   state.stats.rtt = null;
   els.statsPath.textContent = {
     local_tcp: "网关本机 TCP",
@@ -399,14 +404,14 @@ function startRateControl() {
   }[path];
   els.statsPath.dataset.path = path;
   els.statsPath.hidden = false;
-  sendPayload(encodeFrameRate(fps));
+  sendPayload(encodeFrameRate(state.rate.background ? 1 : fps));
   updateStatsUI();
 }
 
 // 每秒至多一个样本。连续拥塞两次降一档，连续五次平稳才升档，忽略中间的抖动。
 // 静止桌面本来就不会发画面，不能把低实测 FPS 当作拥塞。
 function tuneRelay(rtt) {
-  if (state.accountSession?.path !== "relay_udp") return;
+  if (state.rate.background || state.accountSession?.path !== "relay_udp") return;
   const rate = state.rate;
   const busy = rtt >= 250 || connection.current.bufferedAmount >= 65536 || state.jpeg.pending.size >= 64;
   rate.bad = busy ? rate.bad + 1 : 0;
@@ -427,13 +432,13 @@ function ping() {
   // 上一条 Ping 一秒内没有回复，及时降速，不等长队列消化完才响应。
   if (rate.pendingPing !== null) tuneRelay(1000);
   const now = Date.now();
-  if (sendPayload(encodePing(now))) rate.pendingPing = now;
+  if (sendPayload(encodePing(now))) rate.lastPing = rate.pendingPing = now;
 }
 
 function handlePong(payload) {
   const rate = state.rate;
   const { ts } = decodePong(payload);
-  if (!rate || ts < rate.since) return;
+  if (!rate || !ts || ts < rate.since) return;
   state.stats.rtt = Math.max(0, Date.now() - ts);
   // 迟到的回复已经按超时计入，仍显示实际 RTT，避免重复降档。
   if (ts === rate.pendingPing) {
@@ -1055,6 +1060,7 @@ function tickStats() {
 }
 
 function disconnectToLogin() {
+  if (state.phase === "login") return exitAccount();
   if (state.accountSession) {
     disconnectAccountDevice();
     return;
@@ -1338,7 +1344,23 @@ function onWindowBlur() {
 }
 
 function onVisibilityChange() {
-  if (document.hidden) releaseAllInputs();
+  const hidden = !!document.hidden;
+  if (hidden) releaseAllInputs();
+  const rate = state.rate;
+  if (state.phase !== "connected" || !rate || rate.background === hidden) return;
+  // Hide only throttles capture. A visible but unfocused window can still
+  // be watched on a second monitor and should keep its normal cadence.
+  rate.background = hidden;
+  rate.pendingPing = null;
+  rate.good = rate.bad = 0;
+  rate.since = Date.now();
+  sendPayload(encodeFrameRate(hidden ? 1 : rate.fps));
+  if (!hidden) {
+    state.frameWindow = { start: performance.now(), frames: 0 };
+    ping();
+    if (requestFullThrottled()) state.recovery.requested(performance.now());
+    fitViewport();
+  }
 }
 
 function onCompositionStart() {
@@ -1472,19 +1494,115 @@ function onDisplayChange() {
 
 // ─────────────────────────── 账号与设备 ───────────────────────────
 
+// Web Storage 只记账号。浏览器密码管理器按来源工作，另核对应用目录，避免本页脚本填入同源其他应用的口令。
+const loginScope = new URL("./", location.href).pathname;
+const accountKey = "lrc-web-account:" + loginScope;
+const credentialName = "LRC " + loginScope;
+const managerHint = "请使用浏览器的密码管理器保存或填写密码。";
+let fillGeneration = 0;
+let filledAccount = "";
+
+function rememberedAccount() {
+  try { return localStorage.getItem(accountKey) || ""; } catch { return ""; }
+}
+
+function rememberNote(message = "") {
+  els.rememberNote.textContent = message || "";
+  els.rememberNote.hidden = !message;
+}
+
+function passwordManagerAvailable() {
+  return globalThis.isSecureContext && typeof globalThis.PasswordCredential === "function"
+    && typeof nav.credentials?.store === "function";
+}
+
+async function restoreLogin({ initial = false } = {}) {
+  const generation = ++fillGeneration;
+  filledAccount = "";
+  const saved = rememberedAccount();
+  els.forgetAccount.hidden = !saved;
+  if (!initial) {
+    // 登录失败或退出后只恢复账号，不能再自动填写口令。
+    els.account.value = saved;
+    els.password.value = "";
+  } else if (!els.account.value && !els.password.value) {
+    // 保留浏览器在网关信息请求完成前已填好的表单。
+    els.account.value = saved;
+  }
+  els.rememberLogin.checked = !!saved && saved === els.account.value;
+  rememberNote(els.rememberLogin.checked && !els.password.value ? managerHint : "");
+  if (!initial || !els.rememberLogin.checked || els.password.value) return;
+  if (!passwordManagerAvailable() || typeof nav.credentials.get !== "function") return;
+  try {
+    const credential = await nav.credentials.get({ password: true, mediation: "silent" });
+    if (generation !== fillGeneration || !state.accountMode || state.phase !== "idle"
+        || !els.rememberLogin.checked || els.account.value !== saved || saved !== rememberedAccount()
+        || els.password.value || els.password.type !== "password") return;
+    if (credential?.id !== saved || credential.name !== credentialName || !credential.password) return;
+    els.password.value = credential.password;
+    filledAccount = saved;
+    rememberNote();
+  } catch { /* 用户未授权静默填写，仍可使用浏览器原生表单填充。 */ }
+}
+
+function forgetAccount(clearFields) {
+  fillGeneration++;
+  let removed = true;
+  try { localStorage.removeItem(accountKey); } catch { removed = false; }
+  if (clearFields) {
+    filledAccount = els.account.value = els.password.value = "";
+    els.password.type = "password";
+    els.togglePassword.textContent = "显示";
+  }
+  els.forgetAccount.hidden = removed;
+  els.rememberLogin.checked = false;
+  rememberNote(removed
+    ? "已忘记本页账号。如需删除已保存的密码，请在浏览器密码管理器中移除。"
+    : "无法清除保存的账号，请在浏览器中清理站点数据和已保存的密码。");
+}
+
+async function saveLogin(session) {
+  const { account, credential } = session.pendingLogin;
+  session.pendingLogin = null;
+  let saved = false;
+  try {
+    localStorage.setItem(accountKey, account);
+    saved = true;
+  } catch { /* 站点存储与浏览器密码管理器可分别禁用。 */ }
+  let stored = false;
+  if (credential) {
+    try {
+      await nav.credentials.store(credential);
+      stored = true;
+    } catch { /* 密码管理器被禁用或用户拒绝。 */ }
+  }
+  if (state.accountSession !== session || state.phase !== "devices" || !els.deviceMessage.hidden) return;
+  if (saved && stored) return;
+  els.deviceMessage.textContent = (saved ? "已记住账号。" : "浏览器未允许本页记住账号。") + managerHint;
+  els.deviceMessage.hidden = false;
+}
+
 function setLoginMode(account) {
   if (state.phase !== "idle") return;
+  fillGeneration++;
+  filledAccount = "";
   state.accountMode = account;
   els.accountMode.setAttribute("aria-pressed", String(account));
   els.localMode.setAttribute("aria-pressed", String(!account));
   els.accountLabel.hidden = els.account.hidden = els.accountHint.hidden = !account;
+  els.rememberOptions.hidden = !account;
+  els.loginForm.autocomplete = account ? "on" : "off";
+  els.password.name = account ? "password" : "host-password";
+  els.password.autocomplete = account ? "current-password" : "off";
   els.localHints.hidden = account;
   els.loginSubtitle.textContent = account ? "连接同一账号下的其他电脑" : "连接此网关配置的本机被控端";
   els.passwordLabel.textContent = account ? "账号密码" : "被控端密码";
   els.password.placeholder = account ? "输入 LRC 账号密码" : "输入 lrc-host 共享密码";
   els.password.type = "password";
   els.togglePassword.textContent = "显示";
-  els.password.value = local.password = "";
+  local.password = "";
+  if (account && els.loginForm.hidden) restoreLogin({ initial: true });
+  else els.password.value = "";
   setLoginError("");
   setConnecting(false);
 }
@@ -1510,7 +1628,8 @@ function exitAccount(message = "") {
   state.accountSession = null;
   state.phase = "idle";
   state.everConnected = false;
-  els.account.value = els.signedInAs.textContent = els.password.value = "";
+  els.signedInAs.textContent = "";
+  restoreLogin();
   els.deviceList.replaceChildren();
   els.deviceMessage.textContent = "";
   els.sessionTitle.textContent = els.loginTitle.textContent;
@@ -1710,11 +1829,19 @@ function beginDesktop({ version, width, height, rotation, path }) {
 function accountMessage(message) {
   const session = state.accountSession;
   switch (message.type) {
+    case "pulse":
+      // WebRTC media does not pass through the gateway. Use its live
+      // network event when the browser coalesces the regular ping timer.
+      if (session.path === "webrtc" && state.phase === "connected" &&
+          Date.now() - state.rate.lastPing >= 1500) ping();
+      break;
     case "devices":
       if (!Array.isArray(message.devices)) throw new Error("设备列表格式错误");
       session.devices = message.devices;
-      if (state.phase === "login") showDevices();
-      else if (state.phase === "devices") renderDevices();
+      if (state.phase === "login") {
+        showDevices();
+        if (session.pendingLogin) saveLogin(session);
+      } else if (state.phase === "devices") renderDevices();
       break;
     case "rtcanswer":
       if (state.phase === "connecting" && session.requested && message.attempt) {
@@ -1754,8 +1881,17 @@ function accountMessage(message) {
 }
 
 function loginAccount(account, password) {
+  fillGeneration++;
+  filledAccount = "";
   state.phase = "login";
   state.accountSession = { devices: [], target: null, path: "" };
+  if (els.rememberLogin.checked) {
+    let credential = null;
+    try {
+      if (passwordManagerAvailable()) credential = new PasswordCredential({ id: account, name: credentialName, password });
+    } catch { /* 仍可单独记住账号。 */ }
+    state.accountSession.pendingLogin = { account, credential };
+  }
   els.signedInAs.textContent = account;
   els.password.value = "";
   els.password.type = "password";
@@ -1810,6 +1946,7 @@ async function loadInfo() {
   } catch {
     // 信息接口失败不影响登录。
   } finally {
+    if (!state.accountMode) setLoginMode(false);
     els.loginForm.hidden = false;
     els.localHints.hidden = state.accountMode;
   }
@@ -1833,6 +1970,25 @@ function bindEvents() {
   els.localMode.addEventListener("click", () => {
     if (state.accountMode) setLoginMode(false);
   });
+  els.account.addEventListener("input", () => {
+    fillGeneration++;
+    if (filledAccount && filledAccount !== els.account.value) filledAccount = els.password.value = "";
+    if (!els.forgetAccount.hidden && els.account.value !== rememberedAccount()) {
+      els.rememberLogin.checked = false;
+      rememberNote();
+    }
+  });
+  els.password.addEventListener("input", () => {
+    fillGeneration++;
+    filledAccount = "";
+  });
+  els.rememberLogin.addEventListener("change", () => {
+    fillGeneration++;
+    if (!els.rememberLogin.checked && !els.forgetAccount.hidden) return forgetAccount(false);
+    rememberNote(els.rememberLogin.checked && (passwordManagerAvailable()
+      ? "密码由浏览器保管。登录成功后，如有提示，请选择保存。" : managerHint));
+  });
+  els.forgetAccount.addEventListener("click", () => forgetAccount(true));
   els.logoutBtn.addEventListener("click", () => {
     if (state.phase === "devices" && sendAccount({ type: "logout" })) exitAccount();
   });

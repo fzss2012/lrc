@@ -23,13 +23,18 @@
           <button id="accountMode" type="button" aria-pressed="true">LRC 账号</button>
           <button id="localMode" type="button" aria-pressed="false">本机密码</button>
         </div>
-        <form id="loginForm" autocomplete="off" method="post" hidden>
+        <form id="loginForm" autocomplete="on" method="post" hidden>
           <label id="accountLabel" for="account" hidden>LRC 账号</label>
-          <input id="account" type="text" placeholder="输入 LRC 账号" autocomplete="username" autocapitalize="none" spellcheck="false" required disabled hidden>
+          <input id="account" name="username" type="text" placeholder="输入 LRC 账号" autocomplete="username" autocapitalize="none" spellcheck="false" required disabled hidden>
           <label id="passwordLabel" for="password">被控端密码</label>
           <div class="password-row">
-            <input id="password" type="password" autocomplete="current-password" placeholder="输入 lrc-host 共享密码" required>
+            <input id="password" name="password" type="password" autocomplete="current-password" placeholder="输入 lrc-host 共享密码" required>
             <button type="button" id="togglePassword" class="ghost small">显示</button>
+          </div>
+          <div id="rememberOptions" hidden>
+            <label><input id="rememberLogin" type="checkbox" autocomplete="off" aria-describedby="rememberNote">记住账号和密码</label>
+            <button id="forgetAccount" type="button" hidden>忘记账号</button>
+            <p id="rememberNote" role="status" hidden></p>
           </div>
           <button type="submit" id="connectBtn" class="primary">连接远程桌面</button>
           <p id="loginError" class="error" role="alert" hidden></p>

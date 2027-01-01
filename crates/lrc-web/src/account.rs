@@ -27,6 +27,48 @@ use crate::{local_ice, managed, ws};
 
 const REFRESH: Duration = Duration::from_secs(8);
 const MIN_REFRESH: Duration = Duration::from_secs(1);
+// Native WebSocket pongs are independent of throttled page timers. The
+// managed TCP host times out after 7s, sooner than a directory heartbeat.
+const PROBE_INTERVAL: Duration = Duration::from_secs(2);
+
+struct BrowserProbe {
+    next: Instant,
+    sequence: u64,
+    pending: Option<[u8; 8]>,
+    last_control: Instant,
+}
+
+impl BrowserProbe {
+    fn new(now: Instant) -> Self {
+        Self {
+            next: now,
+            sequence: 0,
+            pending: None,
+            last_control: now,
+        }
+    }
+
+    fn issue(&mut self, now: Instant) -> [u8; 8] {
+        self.next = now + PROBE_INTERVAL;
+        self.sequence = self.sequence.wrapping_add(1);
+        let challenge = self.sequence.to_be_bytes();
+        self.pending = Some(challenge);
+        challenge
+    }
+
+    fn needs_keepalive(&mut self, reply: &[u8], now: Instant) -> bool {
+        if self
+            .pending
+            .as_ref()
+            .is_none_or(|expected| expected != reply)
+            || now >= self.next
+        {
+            return false;
+        }
+        self.pending = None;
+        now.saturating_duration_since(self.last_control) >= PROBE_INTERVAL
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
@@ -431,7 +473,8 @@ impl Session {
                 match result {
                     Ok(None) => continue,
                     Ok(Some(_)) if buf.first() != Some(&MSG_SESSION_ENDED) => {
-                        if ws.send_binary(&frame(&buf)).is_err() {
+                        if let Err(e) = ws.send_binary(&frame(&buf)) {
+                            log::info!("Web 画面写入结束 kind={:?}", e.kind());
                             break;
                         }
                         pictures.forwarded(&buf);
@@ -513,10 +556,20 @@ impl Account<'_> {
         let (tx, rx) = mpsc::sync_channel(32);
         let input = tx.clone();
         thread::spawn(move || {
-            while let Ok(Some(message)) = reader.read_message() {
-                if matches!(message, ws::Message::Close(_))
-                    || input.send(Event::Browser(message)).is_err()
-                {
+            loop {
+                let message = match reader.read_message() {
+                    Ok(Some(ws::Message::Close(detail))) => {
+                        log::info!("Web 浏览器关闭 code={}", detail.map_or(0, |(code, _)| code));
+                        break;
+                    }
+                    Ok(Some(message)) => message,
+                    Ok(None) => break,
+                    Err(e) => {
+                        log::info!("Web 账号连接读取结束 kind={:?}", e.kind());
+                        break;
+                    }
+                };
+                if input.send(Event::Browser(message)).is_err() {
                     break;
                 }
             }
@@ -528,7 +581,22 @@ impl Account<'_> {
         let mut outstanding = false;
         let mut failures = 0;
         let mut generation = 0u64;
+        let mut probe = BrowserProbe::new(Instant::now());
         loop {
+            let now = Instant::now();
+            if now >= probe.next {
+                self.socket.send(9, &probe.issue(now))?;
+                // Older WebRTC helpers rely on page pings. A network event
+                // can still wake a hidden page whose timers have been throttled.
+                if self
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.rtc.as_ref())
+                    .is_some_and(|rtc| matches!(rtc.phase, RtcPhase::Direct))
+                {
+                    send(self.socket, json!({"type":"pulse"}))?;
+                }
+            }
             if !outstanding && Instant::now() >= next {
                 outstanding = true;
                 let started = Instant::now();
@@ -558,6 +626,7 @@ impl Account<'_> {
                 }
                 wait = wait.min(remaining);
             }
+            wait = wait.min(probe.next.saturating_duration_since(Instant::now()));
             let event = match rx.recv_timeout(wait) {
                 Ok(e) => e,
                 Err(RecvTimeoutError::Timeout) => continue,
@@ -566,6 +635,24 @@ impl Account<'_> {
             match event {
                 Event::Closed => break,
                 Event::Browser(ws::Message::Ping(bytes)) => self.socket.send_pong(&bytes)?,
+                Event::Browser(ws::Message::Pong(bytes)) => {
+                    let now = Instant::now();
+                    if probe.needs_keepalive(&bytes, now) {
+                        if let Some(writer) = self.session.as_mut().and_then(|s| s.link.as_mut()) {
+                            // A zero timestamp cannot be mistaken for a browser RTT sample.
+                            // Forward its reply as usual to preserve cumulative byte ACKs.
+                            if writer
+                                .send(&Lrc::Ping(lrc_proto::Ping { ts_ms: 0 }).encode())
+                                .is_err()
+                            {
+                                self.finish("与设备的连接已中断")?;
+                                next = now;
+                            } else {
+                                probe.last_control = now;
+                            }
+                        }
+                    }
+                }
                 Event::Browser(ws::Message::Binary(data)) => {
                     if let Some(Session {
                         link: Some(writer),
@@ -577,6 +664,7 @@ impl Account<'_> {
                             return error(self.socket, "无效的控制消息", true);
                         };
                         if writer.send(payload).is_ok() {
+                            probe.last_control = Instant::now();
                             controls.sent(payload);
                         } else {
                             self.finish("与设备的连接已中断")?;
@@ -751,6 +839,8 @@ impl Account<'_> {
                     };
                     match result {
                         Ok(connected) => {
+                            probe.pending = None;
+                            probe.last_control = Instant::now();
                             session.start(connected, self.socket.clone(), tx.clone())?
                         }
                         Err(why) => {
@@ -798,7 +888,6 @@ impl Account<'_> {
                             }
                         }
                     }
-                    self.socket.send(9, b"lrc")?;
                 }
             }
         }
@@ -917,6 +1006,26 @@ mod tests {
         );
         assert!(parse_command(br#"{"type":"refresh","token":"injected"}"#).is_none());
         assert!(parse_command(&vec![b'x'; 16 * 1024 + 1]).is_none());
+    }
+
+    #[test]
+    fn host_keepalive_requires_a_fresh_unique_pong_and_a_quiet_controller() {
+        let start = Instant::now();
+        let mut probe = BrowserProbe::new(start);
+        let first = probe.issue(start);
+        assert!(!probe.needs_keepalive(&first, start));
+        let now = start + PROBE_INTERVAL;
+        let second = probe.issue(now);
+        assert!(!probe.needs_keepalive(&first, now));
+        assert!(probe.needs_keepalive(&second, now));
+        assert!(!probe.needs_keepalive(&second, now));
+        let now = now + PROBE_INTERVAL;
+        let third = probe.issue(now);
+        assert!(!probe.needs_keepalive(&third, now + PROBE_INTERVAL));
+        let now = now + PROBE_INTERVAL;
+        let fourth = probe.issue(now);
+        probe.last_control = now;
+        assert!(!probe.needs_keepalive(&fourth, now + Duration::from_millis(1)));
     }
 
     #[test]

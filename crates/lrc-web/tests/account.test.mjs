@@ -100,7 +100,7 @@ async function picoPage(t) {
   await page();
 }
 
-test("账号登录只保存浏览器设备 ID，按状态选择电脑，刷新、退出后可复用 ID", async () => {
+test("账号登录默认只保存浏览器设备 ID，按状态选择电脑，刷新、退出后可复用 ID", async () => {
   await page();
   assert.equal($("accountMode")["aria-pressed"], "true");
   assert.equal($("account").hidden, false);
@@ -135,6 +135,193 @@ test("账号登录只保存浏览器设备 ID，按状态选择电脑，刷新�
   assert.equal(again.url, "wss://example.test/ws/account");
   assert.equal(again.sent[0].deviceId, id);
   again.close();
+});
+
+const loginBase = "https://example.test/lrc/";
+const accountPage = (href = loginBase, secure = true) => page({ accountEnabled: true }, secure, href);
+function mockPasswordManager(t) {
+  const saved = [], reads = [];
+  const manager = {
+    store: async credential => saved.push(credential),
+    get: async options => { reads.push(options); return saved.at(-1); },
+  };
+  class PasswordCredential {
+    constructor(data) { Object.assign(this, data); }
+  }
+  for (const [key, value] of Object.entries({ navigator: { credentials: manager }, PasswordCredential })) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+    t.after(() => previous ? Object.defineProperty(globalThis, key, previous) : delete globalThis[key]);
+  }
+  t.after(() => {
+    for (const key of store.keys()) if (key.startsWith("lrc-web-account:")) store.delete(key);
+  });
+  return { saved, reads, manager };
+}
+
+function remember(checked = true) {
+  $("rememberLogin").checked = checked;
+  $("rememberLogin").emit("change");
+}
+
+test("勾选后只在认证成功时向浏览器保存一次，刷新只回填，忘记账号不影响设备 ID", async t => {
+  const { saved, reads } = mockPasswordManager(t);
+  await accountPage();
+  assert.match(html, /<form id="loginForm" autocomplete="on"/);
+  assert.match(html, /id="account" name="username"[^>]*autocomplete="username"/);
+  assert.match(html, /id="password" name="password"[^>]*autocomplete="current-password"/);
+  assert.equal($("rememberLogin").checked, false);
+  assert.equal($("forgetAccount").hidden, true);
+  remember();
+  const ws = login();
+  const id = store.get(storageKey);
+  assert.deepEqual(saved, []);
+  assert.deepEqual([...store.values()], [id]);
+  assert.equal($("rememberLogin").disabled, true);
+  ws.reply({ type: "devices", devices });
+  ws.reply({ type: "devices", devices });
+  assert.deepEqual(saved.map(c => [c.id, c.password]), [["alice", "test-only"]]);
+  assert.deepEqual([...store.values()], [id, "alice"]);
+  assert.equal(JSON.stringify(snapshot()).includes("test-only"), false);
+  $("logoutBtn").emit("click");
+  assert.equal($("account").value, "alice");
+  assert.equal($("password").value, "");
+  const count = sockets.length;
+  await accountPage(loginBase + "index.html?source=portal#login");
+  assert.deepEqual(reads, [{ password: true, mediation: "silent" }]);
+  assert.equal($("account").value, "alice");
+  assert.equal($("password").value, "test-only");
+  assert.equal($("rememberLogin").checked, true);
+  assert.equal(sockets.length, count);
+  $("forgetAccount").emit("click");
+  assert.equal($("account").value, "");
+  assert.equal($("password").value, "");
+  assert.equal($("rememberLogin").checked, false);
+  assert.match($("rememberNote").textContent, /浏览器密码管理器/);
+  assert.deepEqual([...store.values()], [id]);
+  await accountPage();
+  assert.equal(reads.length, 1);
+  assert.equal($("account").value, "");
+});
+
+test("未勾选、登录失败及取消登录不保存凭据，旧连接迟到的认证不能写入", async t => {
+  const { saved } = mockPasswordManager(t);
+  await accountPage();
+  remember();
+  login().reply({ type: "error", message: "认证失败" });
+  assert.equal($("password").value, "");
+  remember();
+  const ws = login();
+  const lateMessage = ws.onmessage;
+  window.__lrcWeb.disconnect();
+  lateMessage({ data: JSON.stringify({ type: "devices", devices }) });
+  assert.equal(snapshot().phase, "idle");
+  assert.equal($("password").value, "");
+  assert.equal($("rememberLogin").checked, false);
+  const next = login();
+  next.reply({ type: "devices", devices });
+  next.close();
+  assert.deepEqual(saved, []);
+  assert.deepEqual([...store.keys()], [storageKey]);
+});
+
+test("同源不同目录、不同账号及本机模式不会通过脚本回填其他密码", async t => {
+  const { manager, saved, reads } = mockPasswordManager(t);
+  await accountPage();
+  remember();
+  const ws = login();
+  ws.reply({ type: "devices", devices });
+  ws.close();
+  await accountPage("https://example.test/other/");
+  assert.equal($("account").value, "");
+  assert.equal(reads.length, 0);
+  await accountPage(loginBase, false);
+  assert.equal(reads.length, 0);
+  for (const mismatch of [{ id: "another" }, { name: "LRC /other/" }]) {
+    manager.get = async () => ({ ...saved[0], ...mismatch });
+    await accountPage();
+    assert.equal($("password").value, "");
+  }
+  manager.get = async () => saved[0];
+  await accountPage();
+  $("account").value = "another";
+  $("account").emit("input");
+  assert.equal($("password").value, "");
+  assert.equal($("rememberLogin").checked, false);
+  await accountPage();
+  $("localMode").emit("click");
+  assert.equal($("password").value, "");
+  assert.equal($("password").autocomplete, "off");
+  assert.equal($("rememberOptions").hidden, true);
+  const local = login();
+  local.close();
+  assert.equal(saved.length, 1);
+});
+
+test("异步取回密码时不覆盖已输入内容、切换的模式或忘记操作", async t => {
+  const { saved, manager } = mockPasswordManager(t);
+  await accountPage();
+  remember();
+  const ws = login();
+  ws.reply({ type: "devices", devices });
+  ws.close();
+  for (const action of ["typing", "switch", "forget"]) {
+    let finish;
+    manager.get = () => new Promise(resolve => { finish = resolve; });
+    await accountPage();
+    if (action === "typing") {
+      $("password").value = "typed";
+      $("password").emit("input");
+    } else if (action === "switch") {
+      $("localMode").emit("click");
+      $("accountMode").emit("click");
+    } else remember(false);
+    finish(saved[0]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal($("password").value, action === "typing" ? "typed" : "");
+  }
+  await accountPage();
+  assert.equal($("account").value, "");
+});
+
+test("浏览器拒绝或不支持保存密码时仍可记住账号，并提示使用密码管理器", async t => {
+  const { manager } = mockPasswordManager(t);
+  for (const api of [async () => { throw new Error("denied"); }, undefined]) {
+    manager.store = api;
+    await accountPage();
+    remember();
+    const ws = login();
+    ws.reply({ type: "devices", devices });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(snapshot().phase, "devices");
+    assert.match($("deviceMessage").textContent, /密码管理器/);
+    ws.close();
+    await accountPage();
+    assert.equal($("account").value, "alice");
+    assert.equal($("password").value, "");
+    $("forgetAccount").emit("click");
+  }
+});
+
+test("禁用站点存储不影响登录，密码管理器迟到的拒绝不覆盖下一次登录的提示", async t => {
+  const { manager } = mockPasswordManager(t);
+  for (const method of ["getItem", "setItem"]) {
+    t.mock.method(localStorage, method, () => { throw new Error("disabled"); });
+  }
+  let rejectSave;
+  manager.store = () => new Promise((_, reject) => { rejectSave = reject; });
+  await accountPage();
+  remember();
+  const first = login();
+  first.reply({ type: "devices", devices });
+  assert.equal(snapshot().phase, "devices");
+  $("logoutBtn").emit("click");
+  const second = login();
+  second.reply({ type: "devices", devices });
+  rejectSave(new Error("denied"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal($("deviceMessage").hidden, true);
+  second.close();
 });
 
 test("门户子路径下的静态资源、信息接口和两种 WebSocket 都留在同一目录", async () => {
@@ -560,6 +747,39 @@ test("老网关、未开启账号、非安全页面均保留本机入口，模�
 function hints(ws) {
   return ws.sent.filter(m => m[4] === MSG.FRAME_RATE).map(m => new DataView(m.buffer).getUint16(5, true));
 }
+
+test("失焦仍允许观看，切后台限帧，返回恢复原帧率、刷新一次且不重复登录", async t => {
+  await page();
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 10000 });
+  const ws = login();
+  t.after(() => ws.close());
+  ws.reply({ type: "devices", devices });
+  deviceButton(0).emit("click");
+  ws.reply({ ...connected, path: "relay_udp" });
+  ws.binary(MSG.AUTH_RESULT, 1, 0);
+  window.emit("blur");
+  assert.deepEqual(hints(ws), [20]);
+  document.hidden = true;
+  document.emit("visibilitychange");
+  document.emit("visibilitychange");
+  t.mock.timers.tick(60000);
+  assert.equal(snapshot().phase, "connected");
+  assert.deepEqual(hints(ws), [20, 1]);
+  ws.binary(MSG.PONG, ...Array(8).fill(0));
+  assert.equal(snapshot().stats.rtt, null);
+  document.hidden = false;
+  document.emit("visibilitychange");
+  document.emit("visibilitychange");
+  assert.deepEqual(hints(ws), [20, 1, 20]);
+  assert.equal(ws.sent.filter(data => data[4] === MSG.REQUEST_FULL).length, 1);
+  assert.equal(ws.sent.filter(data => data.type === "login").length, 1);
+  assert.equal(snapshot().target, "id-0");
+  $("disconnectBtn").emit("click");
+  const end = ws.sent.length;
+  document.hidden = true;
+  document.emit("visibilitychange");
+  assert.equal(ws.sent.length, end);
+});
 
 test("中继按连续拥塞降帧、稳定后逐档恢复，P2P 切换保持当前桌面", async t => {
   await page();
